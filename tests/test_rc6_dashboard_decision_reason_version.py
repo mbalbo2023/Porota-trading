@@ -34,10 +34,10 @@ class DecisionReasonVersionTests(unittest.TestCase):
             c.execute("PRAGMA journal_mode=WAL")
         self.features = json.dumps({"asset_class":"ACC","market":"BYMA","currency":"ARS","settlement":"24hs"})
 
-    def native(self, key="A", *, action="BUY", reason="NATIVE SIGNAL"):
+    def native(self, key="A", *, action="BUY", reason="NATIVE SIGNAL", source="PRODUCTION_PAPER"):
         with sqlite3.connect(self.db) as c:
             c.execute("INSERT INTO paper_decisions VALUES(NULL,?,?,?,?,?,?,?,?,?)",
-                      ("TEST","TEST1",key,T,key,action,"0.4",reason,self.features))
+                      (source,"TEST1",key,T,key,action,"0.4",reason,self.features))
 
     def gate(self, key="A", reason="FIRST_GATE", *, symbol=None):
         with sqlite3.connect(self.db) as c:
@@ -64,6 +64,20 @@ class DecisionReasonVersionTests(unittest.TestCase):
             self.assertFalse(s.errors)
             row=next(r for r in page.rows if r["decision_key"] == key)
             return row, definition_list(row, decision_detail(row))
+
+    def test_unknown_or_retired_source_never_blends_into_native_factual_decisions(self):
+        self.native("native")
+        self.gate("native")
+        self.native("retired", source="SHADOW", reason="NOT_NATIVE")
+        self.gate("retired", reason="NOT_NATIVE_GATE")
+        self.native("unknown", source="TEST", reason="NOT_ATTESTED")
+        self.native("legacy", source="LEGACY_IMPORT")
+        with Store(self.db) as s:
+            projection = Projection(s)
+            rows = projection.decisions().rows
+            self.assertEqual({r["decision_key"] for r in rows}, {"native", "legacy"})
+            self.assertEqual({r["decision_key"] for r in projection.decisions(paper_only=True).rows}, {"native"})
+            self.assertFalse(s.errors)
 
     def test_replace_same_clock_same_key_retains_pit_and_discloses_new_exact_version(self):
         self.native()

@@ -19,6 +19,8 @@ import stat
 import tempfile
 import threading
 
+from rc6_sqlite_snapshot_contract import SnapshotError
+
 
 # Normal readers retain the historical 512 MiB admission. A one-time copy
 # migration may opt in to a larger *separate* disk-backed scratch with an
@@ -35,10 +37,6 @@ SCHEMA = "RC6_SQLITE_DERIVED_SCRATCH_V1"
 MEMBERS = {MARKER, "snapshot.sqlite", "snapshot.sqlite-wal", "snapshot.sqlite-shm",
            "snapshot.sqlite-journal"}
 MAX_SESSIONS = 64
-
-
-class SnapshotError(ValueError):
-    """Sanitized failure reason, without private paths or SQLite details."""
 
 
 def snapshot_peak_bytes(main_bytes, wal_bytes=0, source_shm_bytes=0, *, allocation_unit=4096):

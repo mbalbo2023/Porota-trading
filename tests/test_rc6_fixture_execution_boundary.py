@@ -19,6 +19,48 @@ def test_unchanged_fixture_selection():
     assert len(selected) == len(set(selected))
 
 
+
+def test_focus_selectors_are_real_current_nodes_and_cover_every_paper_family():
+    import ast
+    selectors = set(focus._fixture_selection())
+    for domains in (focus.PAPER_CYCLES, focus.ACTIVE_PAPER_CYCLES):
+        assert set(domains) == set(focus.FAMILIES)
+        for cycle, patterns in domains.values():
+            assert cycle and patterns
+            # The deliberate partial parametrization matches a family only;
+            # the independent multi-instrument receipt checks exact IDs.
+            selectors.update(patterns)
+    assert "cold_fixture_storage" not in focus.DOMAINS
+    assert "connected_family_models" not in focus.DOMAINS
+    assert not any("rc6_shadow_runtime" in x for x in selectors)
+    for selector in sorted(selectors):
+        path, _, nested = selector.partition("::")
+        source = focus.ROOT / path
+        assert source.is_file(), selector
+        node = ast.parse(source.read_text())
+        for part in nested.split("::") if nested else ():
+            name = part.split("[", 1)[0]
+            found = [item for item in node.body if isinstance(item, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == name]
+            assert len(found) == 1, selector
+            node = found[0]
+    assert "tests/test_rc6_paper_selector_retirement.py" in selectors
+    assert "tests/test_rc6_selection_trace.py::test_incomplete_write_does_not_evict_the_last_valid_file" in selectors
+
+
+
+def test_focus_case_matching_is_exact_except_native_family_param_scope():
+    selector="tests/example.py::TestClass::test_exact"
+    assert focus._selected("tests.example.TestClass.test_exact", selector)
+    assert focus._selected("tests.example.TestClass.test_exact[valid]", selector)
+    assert not focus._selected("tests.example.TestClass.test_exact_other", selector)
+    assert not focus._selected("tests.example.TestClass.test_exact[x]other", selector)
+    assert not focus._selected("tests.example.TestClass.test_exact[other]", selector + "[valid]")
+    partial=focus.SPOT_MULTI_CASE+"[ACCIONES-"
+    assert focus._selected("tests.test_rc6_multi_replay_spot.test_iol_spot_gateway_paper_cycle[ACCIONES-GGAL]", partial)
+    assert not focus._selected("tests.test_rc6_multi_replay_spot.test_iol_spot_gateway_paper_cycle[ACCIONES-ggal]", partial)
+    assert not focus._selected("tests.test_rc6_multi_replay_spot.test_iol_spot_gateway_paper_cycle[CEDEARS-GGAL]", partial)
+
+
 @pytest.mark.parametrize("error, reason", [(subprocess.TimeoutExpired("private-secret", 360), "TIMEOUT"),
                                           (OSError("private-secret"), "PROCESS_UNAVAILABLE")])
 def test_fixture_failure_always_publishes_typed_failed_result(monkeypatch, error, reason):

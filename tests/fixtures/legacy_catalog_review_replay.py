@@ -291,7 +291,7 @@ def reviewed_candidates(connection, store, now, identity):
     """A failed or missing witness never falls back to yesterday's contract."""
     if not getattr(store, "path", None) or (identity and identity[3] not in VENUES):
         return {}
-    root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(store.path).parent.parent / "market"))
+    root = Path(os.getenv("POROTA_IOL_OBSERVATION_ROOT", Path(store.path).parent.parent / "market"))
     references = _load(root)
     selected, buckets = {}, {}
     for label in ("|".join(identity),) if identity else references:
@@ -325,7 +325,7 @@ def _excluded(connection):
 
 def collect_review(client, *, db_path, root, now=None):
     """Use at most one existing regular discovery slot, never a new client."""
-    from iol_shadow_collector_rc6 import _atomic_json, is_operational_market_window, exact_t1_observation_phase
+    from iol_market_collector_rc6 import _atomic_json, is_operational_market_window, exact_t1_observation_phase
 
     at = now or datetime.now(timezone.utc)
     if not is_operational_market_window(at) or exact_t1_observation_phase(at):
@@ -412,7 +412,7 @@ def collect_review(client, *, db_path, root, now=None):
 
 def catalog_review_status(connection, path, now, keys):
     """A page of independently corroborated variants. No market or entry grant."""
-    root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(path).parent.parent / "market"))
+    root = Path(os.getenv("POROTA_IOL_OBSERVATION_ROOT", Path(path).parent.parent / "market"))
     keys = tuple(tuple(key) for key in keys)
     result = visible(connection, root, now, keys)
     if not any(key[3] in VENUES for key in keys if len(key) == 5):

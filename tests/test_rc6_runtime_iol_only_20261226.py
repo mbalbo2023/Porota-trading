@@ -10,10 +10,10 @@ import bv_paper_runtime as runtime
 class RuntimeIOLOnlyTest(unittest.TestCase):
     def test_bad_or_missing_provider_cannot_dispatch_any_role_or_open_db(self):
         roles = [[], ["--ppi-gateway-worker"], ["--iol-gateway-worker"],
-                 ["--exit-reader"], ["--dynamic-shadow-worker"],
+                 ["--exit-reader"],
                  ["--notification-worker"], ["--candle-worker"],
                  ["--intraday-scalping-worker"], ["--caucion-cash-sweep-worker"],
-                 ["--performance-worker"], ["--paper-operational-selector"]]
+                 ["--paper-operational-selector"]]
         for provider in (None, "", "PPI", "iol_rest", "REAL", " IOL_REST"):
             with self.subTest(provider=provider), patch.dict(os.environ, {}, clear=False):
                 if provider is None:
@@ -31,6 +31,16 @@ class RuntimeIOLOnlyTest(unittest.TestCase):
                         runtime.run_reader(object(), object())
                     with self.assertRaisesRegex(ValueError, "RC6_MARKET_PROVIDER_INVALID"):
                         runtime.run_iol_gateway_worker(object(), object())
+
+    def test_removed_analytics_flags_cannot_dispatch_even_with_current_provider(self):
+        with patch.dict(os.environ, {"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"}), \
+             patch.object(runtime, "runtime_store", side_effect=AssertionError("SQLite writer reached")), \
+             patch.object(runtime, "database_path", side_effect=AssertionError("SQLite path reached")), \
+             patch.object(runtime, "_role_component", side_effect=AssertionError("role loaded")), \
+             patch.object(runtime.signal, "signal", side_effect=AssertionError("process initialized")):
+            for argv in (["--dynamic-shadow-worker"], ["--performance-worker"]):
+                with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, "Argumentos desconocidos"):
+                    runtime.main(argv)
 
     def test_retired_gateway_flag_factory_and_worker_hard_stop_even_with_legacy_switch(self):
         class NoAccess:

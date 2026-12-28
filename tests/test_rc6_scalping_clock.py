@@ -1,4 +1,4 @@
-"""Regression for timestamp jitter, SHADOW minutes, observable quotas and writer locks."""
+"""Regression for timestamp jitter, factual closed minutes, observable quotas and writer locks."""
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -37,24 +37,26 @@ def _trade(end, length=60, price=100, volume=2):
             "price": Decimal(price), "volume": Decimal(volume)}
 
 
-def test_shadow_compares_the_same_instant_on_closed_minutes_and_incremental_volume():
+def test_factual_closed_minutes_capture_cutoff_without_alternative_signal_or_cost():
     points = [_trade(AT - timedelta(seconds=i*30), 30) for i in range(29, -1, -1)]
     points[-1]["price"] = 102
     points += [_trade(AT + timedelta(seconds=10), 10, price=400, volume=1000)]
     at = AT + timedelta(seconds=20)
-    costs = {"state": "SHADOW_COMPARISON", "entry_authority": False,
-             "observed_at": at.isoformat(), "full_required_move_fraction": "0.023",
-             "intraday_required_move_fraction": "0.015"}
-    receipt = closed_minutes({"points": points}, at, comparison=costs)
+    receipt = closed_minutes({"points": points}, at)
+    assert receipt["schema"] == "rc6.scalping-minute-observation.v2"
     assert receipt["state"] == "OBSERVED" and receipt["observed"] == 15
     assert not receipt["entry_authority"] and not receipt["missing"]
     assert receipt["nominals_in_observed_intervals"] == "60"
     assert receipt["bars"][-1] == {"index": 14, "event_at": AT.isoformat(), "close": "102",
                                    "observed_nominals": "4"}
-    assert receipt["close_range_fraction"] == "0.02"
-    assert receipt["full_range_above_cost"] is False and receipt["intraday_range_above_cost"] is True
-    costs["observed_at"] = AT.isoformat()
-    assert "full_range_above_cost" not in closed_minutes({"points": points}, at, comparison=costs)
+    assert not {"close_range_fraction", "close_return_fraction", "momentum",
+                "full_range_above_cost", "intraday_range_above_cost"} & receipt.keys()
+    from rc6_scalping_clock import cycle_intervals
+    summary = cycle_intervals({"points": points}, at)
+    assert summary["closed_minutes"] == 15 and summary["volume_in_minutes"] == "60"
+    assert "momentum" not in summary and "full_range_above_cost" not in summary
+    with pytest.raises(TypeError):
+        closed_minutes({"points": points}, at, comparison={})
     points[1]["last_verified_at"] = (at + timedelta(seconds=1)).isoformat()
     assert closed_minutes({"points": points}, at)["state"] == "INTERVAL_CLOCK_UNVERIFIED"
 
@@ -156,7 +158,7 @@ def test_writer_recovers_cycle_exactly_once_without_a_false_fresh_heartbeat(tmp_
 
 def test_native_snapshot_hash_covers_deferred_config_and_fixed_cost_veto(tmp_path, monkeypatch):
     import hashlib
-    from rc6_shadow_profiles import (ENTRY_RECEIPT, DEFERRED_RECEIPT, SHADOW_CONSERVATIVE_V1,
+    from rc6_counterfactual_profiles import (ENTRY_RECEIPT, DEFERRED_RECEIPT, CF_CONSERVATIVE_V1,
                                      materialize_deferred, frozen_profiles)
     store = PaperStore(tmp_path / "paper.db")
     scalping.init_schema(store)
@@ -169,9 +171,19 @@ def test_native_snapshot_hash_covers_deferred_config_and_fixed_cost_veto(tmp_pat
                  "observed_event_window_range_fraction": "0.01", "required_move_fraction": "0.02",
                  "spread_fraction": "0.0005"}
     def no_replay(*args, **kwargs):
-        raise AssertionError("SCALPING attempted synchronous SHADOW computation")
+        raise AssertionError("SCALPING attempted synchronous counterfactual computation")
+    import builtins
+    real_import = builtins.__import__
+
+    def without_prospective_reader(name, *args, **kwargs):
+        if name in {"rc6_counterfactual_profiles", "rc6_counterfactual_close",
+                    "rc6_counterfactual_results"}:
+            raise AssertionError("native writer attempted to load the deferred counterfactual reader")
+        return real_import(name, *args, **kwargs)
+
     with monkeypatch.context() as m, store.connect() as db:
-        m.setattr("rc6_shadow_profiles.evaluate_profiles", no_replay)
+        m.setattr("rc6_counterfactual_profiles.evaluate_profiles", no_replay)
+        m.setattr(builtins, "__import__", without_prospective_reader)
         scalping._record_native_entry_snapshot(db, record, points, quote, {}, action="HOLD",
             score=Decimal("0.80"), reason="ECONOMICS_BINDING_RANGE_BELOW_COST", economics=economics,
             evaluated=scalping._stamp(AT))
@@ -183,7 +195,7 @@ def test_native_snapshot_hash_covers_deferred_config_and_fixed_cost_veto(tmp_pat
     receipt = frozen_profiles(materialize_deferred(saved, AT + timedelta(days=1)))
     assert receipt["decision_at"] == saved["decision_at"] == scalping._stamp(AT)
     assert receipt["entry_authority"] is False and saved["decision"]["action"] == "HOLD"
-    assert SHADOW_CONSERVATIVE_V1 in receipt["profiles"] and len(receipt["profiles"]) >= 2
+    assert CF_CONSERVATIVE_V1 in receipt["profiles"] and len(receipt["profiles"]) >= 2
     for profile in receipt["profiles"].values():
         assert profile["state"] == "VERIFIED", profile
         assert profile["action"] == "HOLD" and "ECONOMICS_BINDING_RANGE_BELOW_COST" in profile["reason"]

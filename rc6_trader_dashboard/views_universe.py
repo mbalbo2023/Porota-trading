@@ -2,10 +2,9 @@
 from .components import fields, metric, number
 from .capacity import capacity_panel
 from .catalog_controls import CATALOG_CLOCK_NOTE
-from .datasets import shadow_rows, selection_rows, family_summary, paper_family_activity
+from .datasets import selection_rows, family_summary, paper_family_activity
 from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, capacity_columns, CAPACITY_DETAIL, committed_funnel
-from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, routing_options,
-                            family_catalog_note, reference_catalog_panel)
+from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, reference_catalog_panel)
 
 
 
@@ -20,8 +19,6 @@ FAMILY_COVERAGE_DETAIL = tuple(field for field in FAMILY_CATALOG_DETAIL if field
 FAMILY_TRADING_LINKS = (
     "<nav class='pager' aria-label='Vistas de actividad y fuentes por familia'>"
     "<a class='button' href='/trading'>Ver seguimiento PAPER por familia</a>"
-    "<a class='button' href='/trading?family_view=shadow'>Ver observación SHADOW</a>"
-    "<a class='button' href='/trading?family_view=motores'>Resultados SHADOW por familia</a>"
     "<a class='button' href='/trading?family_view=fuentes'>Fuentes por familia</a></nav>")
 
 
@@ -78,22 +75,14 @@ def render(p, destination, tab):
             FAMILY_CATALOG_DETAIL, aggregate=True,
             note=CATALOG_CLOCK_NOTE + " El detalle distingue los controles de cada familia. El total de una fecha sólo cubre sus variantes.") + reference_catalog_panel(p)
     if tab == "familias":
-        iol = getattr(p, "market_provider", None) == "IOL_REST"
-        view = p.filters.get("family_view") if iol else None
-        if iol and view == "motores":
-            from .family_execution import render_execution
-            return legacy_family_links() + render_execution(p, "/universo/familias")
-        if iol and view == "fuentes":
+        if p.filters.get("family_view") == "fuentes":
             from .family_sources import render_references
             return legacy_family_links() + render_references(p, "/universo/familias")
-        if iol and view != "shadow":
+        if getattr(p, "market_provider", None) == "IOL_REST":
             return paper_family_coverage(p, destination, tab)
-        switch = legacy_family_links() if iol else ""
-        page = shadow_rows(p, "families")
-        if page.state not in {"AVAILABLE", "PARTIAL"} or page.total == 0:
-            return switch + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
-                                FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
-        return switch + render_table(p, destination, tab, page, "Routing & policy por familia", **routing_options(page))
+        return render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
+                            FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True,
+                            note="Falta acreditar el proveedor operativo PAPER; se muestra el catálogo.")
     if tab == "coverage":
         coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
                     "Cobertura PAPER por familia</a></p>")

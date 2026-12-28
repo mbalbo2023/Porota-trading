@@ -38,7 +38,7 @@ def test_ambiguous_job_rejected():
     ("porota-predeploy-v2.yml", "artifact-gate",
      "Observe typed RCA evidence (diagnostic only)",
      "Preserve sanitized RCA diagnostic (not a release artifact)"),
-    ("porota-deploy-v2-promote.yml", "promote",
+    ("porota-deploy-v2-promote-production.yml", "promote",
      "Observe typed runtime RCA evidence (diagnostic only)",
      "Preserve sanitized runtime RCA diagnostic (not a release artifact)")])
 def test_workflow_observation_has_no_gate_authority(filename,job,step,artifact):

@@ -14,7 +14,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from scripts import rc6_deploy_quiescence as q
-from scripts import rc6_cold2_apply_guard as cold2
 from rc6_paper_fixture_contracts import create_empty_family_parent_ledger
 
 
@@ -611,31 +610,6 @@ def test_a169_stopped_technical_sunday_rechecks_a151_anchor_and_current_timer(
               allow_a151_held_open=True)
 
 
-def test_a170_cold2_uses_real_stopped_held_proof_with_a151_callbacks(
-        incident,monkeypatch):
-    from scripts import rc6_cold2_apply_guard as guard
-    _,_,db,states,_,_,_=a169_stopped_incident(incident,monkeypatch)
-    with sqlite3.connect(db) as c:
-        c.execute("UPDATE observer_state SET process_state='STOPPED'")
-    candidate='f'*40
-    q.run(candidate,'drain',allow_a143_pending_stopped=True,
-          allow_a151_held_open=True)
-    receipt=q.run(candidate,'install',allow_a143_pending_stopped=True,
-                  allow_a151_held_open=True)
-    receipt['candidate_image_intent']={'image_id':'sha256:'+'f'*64}
-    book=guard.exact_a169_held_stopped_admission(receipt,candidate)
-    assert (book['process_state'],book['session_state'])==('STOPPED','BOOT_CALENDAR')
-    assert book['real_orders_sent']==0
-    monkeypatch.setattr(q,'candidate_operator_module',lambda **_:SimpleNamespace(
-        exact_a151_operator_preopen_pause=lambda:('a'*64,'A151-1-1'),
-        operator_preopen_timer_disabled=lambda:True))
-    with pytest.raises(ValueError,match='QUIESCENCE_A151_STOP_HOLD_CHANGED'):
-        guard.exact_a169_held_stopped_admission(receipt,candidate)
-    downstream, ids = cold2.receipt_for(q.ROOT,candidate)
-    assert downstream['inflight']=='ABSENT_OWNED_RUNTIME_STOPPED'
-    assert ids == {name:states[name]['Id'] for name in q.OWNED}
-
-
 @pytest.mark.parametrize('mutation', ['missing', 'unknown', 'stopped_proof'])
 def test_a171_stopped_a143_handoff_rejects_unverified_inflight_or_stop(
         incident,monkeypatch,mutation):
@@ -661,11 +635,6 @@ def test_a171_stopped_a143_handoff_rejects_unverified_inflight_or_stop(
     installed=q.run(candidate,'install',allow_a143_pending_stopped=True,
                     allow_a151_held_open=True)
     assert installed['installation_started'] is True
-    receipt['status']='HOST_INSTALLATION_STARTED'
-    receipt['installation_started']=True
-    q.persist(target,receipt)
-    with pytest.raises(ValueError,match='COLD2_QUIESCENCE_RECEIPT_INVALID|COLD2_STOP_EVIDENCE_INVALID'):
-        cold2.receipt_for(q.ROOT,candidate)
     assert all(states[name]['State']['Status']=='exited' for name in q.OWNED)
 
 
@@ -762,9 +731,6 @@ def test_a151_held_open_exact_a143_flat_drain_and_stopped_boot_calendar(
         q.run(SHA,'install',allow_a143_pending_running=True)
     assert q.run(SHA,'install',allow_a143_pending_running=True,
                  allow_a151_held_open=True)['installation_started'] is True
-    downstream,ids=cold2.receipt_for(root,SHA)
-    assert downstream['status']=='HOST_INSTALLATION_STARTED'
-    assert ids=={name:states[name]['Id'] for name in q.OWNED}
 
 
 def test_a171_partial_a143_stop_never_issues_inflight_absence(incident,monkeypatch):
@@ -782,8 +748,6 @@ def test_a171_partial_a143_stop_never_issues_inflight_absence(incident,monkeypat
     assert partial['status']=='DRAINING' and 'inflight' not in partial
     assert states[q.OWNED[0]]['State']['Status']=='exited'
     assert states[q.OWNED[1]]['State']['Status']=='running'
-    with pytest.raises(ValueError,match='COLD2_QUIESCENCE_RECEIPT_INVALID'):
-        cold2.receipt_for(root,SHA)
 
 
 @pytest.mark.parametrize('mutation', ['wrong_session','paper_order','spot','caucion',

@@ -176,15 +176,15 @@ def _patched_exit_supervision_panel():
 
 
 def _patched_economic_panel():
-    metrics = bg._economic_shadow_metrics()
+    metrics = bg._economic_report_metrics()
     truth = runtime_truth()
     policy = str(bg.PAPER_ECONOMIC_GATE_MODE or "UNKNOWN").upper()
-    policy_shadow = policy == "SHADOW"
     cards = "".join((
         bg._card("Evaluaciones económicas", metrics["evaluated"], "Señales BUY PAPER evaluadas hoy", "gray"),
-        bg._card("Would allow", metrics["passed"], "SHADOW habría permitido estas señales; no es autorización real", "green"),
-        bg._card("Would block", metrics["failed"], "SHADOW habría bloqueado, pero PAPER sigue para aprender", "yellow" if metrics["failed"] else "gray"),
-        bg._card("PAPER pese a would-block", metrics["opened_with_failure"], "Esperado en SHADOW: conserva el contrafactual para aprender", "green" if policy_shadow else "yellow"),
+        bg._card("Aprueban", metrics["passed"], "Resultados positivos registrados; no constituyen autorización", "green"),
+        bg._card("Fallan", metrics["failed"], "Resultados económicos negativos registrados", "yellow" if metrics["failed"] else "gray"),
+        bg._card("PAPER pese al fallo", metrics["opened_with_failure"], "Distinguir el modo registrado de cada decisión", "yellow" if metrics["opened_with_failure"] else "gray"),
+        bg._card("Violaciones vinculantes", metrics["binding_opened_with_failure"], "Una decisión BINDING fallida no puede abrir", "red" if metrics["binding_opened_with_failure"] else "green"),
     ))
     closed_note = (
         " La sesión está cerrada: esta política permanece configurada, pero no significa que el motor esté operando ahora."
@@ -192,12 +192,12 @@ def _patched_economic_panel():
     )
     return (
         "<div class='paper-card'><h2>Portón económico de aperturas PAPER</h2>"
-        f"<div class='paper-notice'><b>Política del portón: {bg._e(policy)}.</b> "
+        f"<div class='paper-notice'><b>Política global: {bg._e(policy)}.</b> "
         f"{bg._e(policy_description(policy))}{bg._e(closed_note)}</div>"
-        "<div class='paper-warning'><b>Etapa de aprendizaje SHADOW.</b> "
-        f"El modo global observado es <b>{bg._e(truth['mode'])}</b>, ejecución <b>{bg._e(truth['execution'])}</b>, "
-        f"sesión <b>{bg._e(truth['session_state'])}</b>. En SHADOW el portón calcula costos, spread, slippage y reward/risk, "
-        "pero NO veta PAPER: registra qué habría bloqueado y luego se contrasta contra el resultado realizado.</div>"
+        "<div class='paper-notice'>"
+        f"Modo global <b>{bg._e(truth['mode'])}</b>, ejecución <b>{bg._e(truth['execution'])}</b>, "
+        f"sesión <b>{bg._e(truth['session_state'])}</b>. "
+        "Los controles de renta fija y scalping siguen siendo vinculantes.</div>"
         f"<div class='paper-grid'>{cards}</div></div>"
     )
 
@@ -242,12 +242,12 @@ def install(app, check_auth):
 
     _original_mode_banner = bg.mode_banner
     _original_exit_panel = bg._exit_supervision_panel
-    _original_economic_panel = bg._economic_shadow_panel
+    _original_economic_panel = bg._economic_report_panel
     _original_card = bg._card
 
     bg.mode_banner = _patched_mode_banner
     bg._exit_supervision_panel = _patched_exit_supervision_panel
-    bg._economic_shadow_panel = _patched_economic_panel
+    bg._economic_report_panel = _patched_economic_panel
     bg._card = _patched_card
 
     @app.get("/api/dashboard/truth")

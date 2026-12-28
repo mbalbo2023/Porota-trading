@@ -22,6 +22,12 @@ VIEWS = {"inicio": views_home, "en-vivo": views_live, "trading": views_trading,
 FILTERS = {"q", "family", "market", "currency", "settlement", "strategy", "state", "identity", "offset", "channel", "caucion_view", "price_basis", "adjustment_basis"}
 
 
+def _reject_retired_family_view(value):
+    """Retired exact query values cannot fall through to current PAPER data."""
+    if value in ("shadow", "motores"):
+        raise HTTPException(410, "Vista experimental retirada. Consulte el seguimiento PAPER.")
+
+
 def build_page(path, params, database_path):
     destination, tab = resolve(path, params)
     if destination is None or tab is None:
@@ -45,16 +51,15 @@ def build_page(path, params, database_path):
         filters["caja"] = "cobros"
         if params.get("sale_day"):
             filters["sale_day"] = str(params["sale_day"])[:11]
-    if (destination.key, tab) in {("trading", "resumen"), ("universo", "familias")} and params.get("family_view") in ("shadow", "fuentes", "motores"):
-        filters["family_view"] = params["family_view"]
-        if filters["family_view"] == "motores" and "family_snapshot" in params:
-            # This is only a read-consistency cursor, not an authorization or
-            # a request to recover old producer files. Preserve an overlong
-            # input as invalid rather than silently matching a truncated hash.
-            filters["family_snapshot"] = str(params["family_snapshot"])[:65]
+    if (destination.key, tab) in {("trading", "resumen"), ("universo", "familias")}:
+        _reject_retired_family_view(params.get("family_view"))
+        if params.get("family_view") == "fuentes":
+            filters["family_view"] = "fuentes"
     if destination.key == "analitica" and tab in {"contrafactuales", "cierre-diario"} and params.get("rueda"):
         filters["rueda"] = str(params["rueda"])[:11]
     if destination.key == "analitica" and tab == "contrafactuales":
+        if params.get("channel") in {"receipts", "receipt-history"}:
+            raise HTTPException(410, "Vista retirada. Consulte la evidencia PAPER y contrafácticos de cierre.")
         if params.get("engine") in ("SPOT", "SCALPING"):
             filters["engine"] = params["engine"]
         for name, limit in (("mes", 7), ("rules", 80), ("revision", 10)):

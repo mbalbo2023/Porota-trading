@@ -125,14 +125,14 @@ def test_signed_full_sale_and_1_vn_repurchase_match_ledger_in_art(route, tmp_pat
     assert second["paper_id"] == reopened["paper_id"]
     assert D(report["totals"]["spot_realized_net_by_currency"]["ARS"]) == D("-21.353700")
     sale = first["exit_assessment"]["fi_round_trip"]
-    assert sale["mode"] == "SHADOW"
+    assert sale["mode"] == "REPORT_ONLY" and sale["entry_authority"] is False
     assert D(sale["bid_minus_ask_cash"]) == D("0.500000")
     assert D(sale["slippage_cash"]) == D("0.693700")
     assert D(sale["gross_pnl"]) == D("-0.193700")
     assert D(sale["entry_cost"]) == D(sale["exit_cost"]) == D("10.58")
     assert D(sale["net_pnl"]) == D("-21.353700")
     gap = second["entry_assessment"]["fi_reentry"]
-    assert gap["mode"] == "SHADOW"
+    assert gap["mode"] == "REPORT_ONLY" and gap["entry_authority"] is False
     assert gap["prior_paper_id"] == first["paper_id"]
     assert D(gap["quantity_vn"]) == 1
     assert D(gap["prior_net_sale_proceeds"]) == D(sale["net_sale_proceeds"]) == D("1723.573100")

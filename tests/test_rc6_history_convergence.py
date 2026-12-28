@@ -22,7 +22,8 @@ import cr_data912_reconcile_hf6 as reconcile
 import ct_ppi_history_salvage_hf6 as salvage
 import cu_history_store_v2_hf6 as history
 import cw_data912_history_v2_sink as sink
-import historical_candle_shadow_rc6 as shadow
+import rc6_native_source_reads as native_reads
+import time
 from cv_history_store_adapter_hf6 import HistoricalStore
 from db_a3_cem_normalizer_hf6 import closing_to_candle
 
@@ -279,19 +280,24 @@ def test_AUD10_universal_sink_validation_prevents_any_row_write(tmp_path,changes
     assert table(s,'history_versions_v2')==table(s,'history_canonical_v2')==[]
 
 
-def test_AUD11_shadow_rejects_future_known_revision_and_legacy_ambiguous_identity(tmp_path):
+def test_AUD11_native_rejects_future_known_revision_and_legacy_ambiguous_identity(tmp_path):
     s=Store(tmp_path/'history.sqlite')
     days=[datetime(2026,9,1,tzinfo=timezone.utc)+timedelta(days=i) for i in range(30)]
     for day in days:
         if day.weekday()>=5:continue
         history.append_candle(s,candle(date=day.date().isoformat(),observed_at='2026-10-04T16:00:00Z'))
-    assert shadow._history_features(s,Q,NOW)['observations']==0
-    assert shadow._history_features(s,Q,datetime(2026,10,4,16,tzinfo=timezone.utc))['state']=='HISTORY_STALE'
+    assert exact_read(s,NOW) == []
+    later = exact_read(s,datetime(2026,10,4,16,tzinfo=timezone.utc))
+    assert len(later) >= 20 and all(r["version_known_at"] > history.utc(NOW) for r in later)
+    assert later[-1]["date"] < "2026-10-02"
     old=Store(tmp_path/'legacy.sqlite')
     with old.connect() as c:
         c.execute('CREATE TABLE production_history(symbol,instrument_type,settlement,downloaded_at,payload_json)')
         c.execute('INSERT INTO production_history VALUES(?,?,?,?,?)',('AUDIT','ACCIONES','A-24HS',history.utc(NOW+timedelta(days=2)),'[]'))
-    assert shadow._history_features(old,Q,NOW)['state']=='HISTORY_IDENTITY_UNVERIFIED'
+    with old.connect() as conn, pytest.raises(ValueError, match="HISTORY_EXISTING_SCHEMA_REQUIRED"):
+        history.require_current_history(conn)
+    with pytest.raises(ValueError, match="HISTORY_IDENTITY_UNVERIFIED"):
+        exact_read(s,NOW,currency=None)
 
 
 def series(**changes):
@@ -311,10 +317,10 @@ def test_AUD12_fifteen_revisions_count_one_and_conflict_revokes_without_resurrec
     s=Store(tmp_path/'candles.sqlite');candles.init_schema(s);archive=candles.CandleArchive(s)
     ser=series()
     for i in range(15):archive.put(ser,bar(100+i),known_at=history.utc(NOW-timedelta(minutes=45-i)))
-    assert shadow._candle_features(s,Q,NOW)['observations']==1
+    assert len(archive.read(ser,as_of=NOW))==1
     archive.put(ser,bar(111,quality='CONFLICT'),known_at='2026-10-02T15:59:00Z')
-    assert shadow._candle_features(s,Q,NOW)['observations']==0
-    assert shadow._candle_features(s,Q,NOW-timedelta(minutes=2))['observations']==1
+    assert archive.read(ser,as_of=NOW)==[]
+    assert len(archive.read(ser,as_of=NOW-timedelta(minutes=2)))==1
 
 
 def test_AUD12_sources_bases_currencies_are_never_concatenated_to_ready(tmp_path):
@@ -322,9 +328,10 @@ def test_AUD12_sources_bases_currencies_are_never_concatenated_to_ready(tmp_path
     for variant in (series(),series(source='YAHOO'),series(currency='USD'),
                     series(adjustment='SPLIT',adjustment_basis='ACTION')):
         for i in range(8):archive.put(variant,bar(100+i,start=history.utc(NOW-timedelta(minutes=50-i*5))),known_at=history.utc(NOW-timedelta(minutes=45-i*5)))
-    result=shadow._candle_features(s,Q,NOW)
-    assert result['observations']==8 and result['state']=='CANDLE_INSUFFICIENT'
-    assert result['series']['source']=='PPI_API'
+    for variant in (series(),series(source='YAHOO'),series(currency='USD'),
+                    series(adjustment='SPLIT',adjustment_basis='ACTION')):
+        found=archive.read(variant,as_of=NOW)
+        assert len(found)==8 and {row['series_id'] for row in found}=={variant.key}
 
 
 def test_H_LEGACY_ASSET_CLASS_COLLISION_atomic_guard_preserves_original(tmp_path,monkeypatch):
@@ -538,7 +545,7 @@ def test_AUD10_nonlist_PPI_payload_is_a_typed_failure_before_creating_a_store(tm
     assert not Path(archive.path).exists()
 
 
-def test_AUD11_shadow_reads_explicit_dedicated_path_without_calling_its_write_connection(tmp_path):
+def test_AUD11_native_reads_explicit_dedicated_path_without_calling_its_write_connection(tmp_path):
     archive=Store(tmp_path/'history.sqlite')
     for index in range(30):
         day=datetime(2026,9,1,tzinfo=timezone.utc)+timedelta(days=index)
@@ -546,9 +553,11 @@ def test_AUD11_shadow_reads_explicit_dedicated_path_without_calling_its_write_co
     class ReadTarget:
         path=archive.path
         def connect(self):raise AssertionError('SHADOW_MUST_NOT_OPEN_SOURCE_SQLITE')
-    result=shadow.collect(object(),Q,NOW,history_store=ReadTarget())
-    assert result['history']['state']=='HISTORY_STALE' and result['history']['observations']>=20
-    assert result['mode']=='SHADOW' and result['decision_effect']=='OBSERVE_ONLY'
+    with native_reads.source_connection(ReadTarget.path,deadline=time.monotonic()+8) as (conn,_):
+        conn.row_factory=sqlite3.Row
+        result=history.coverage(conn,symbol=Q.symbol,instrument_type=Q.asset_class,market=Q.market,
+                                currency=Q.currency,settlement=Q.settlement,as_of=NOW)
+    assert result['rows']>=20 and result['readiness_implication']=='NONE'
 
 
 def test_AUD10_legacy_writer_shares_numeric_validation_and_rolls_back_entire_batch(tmp_path,monkeypatch):
@@ -847,7 +856,7 @@ def test_AUD07_A3_quote_currency_is_not_underlying_currency_and_old_targets_fail
         assert reconcile.load_targets(c)==[]
 
 
-def test_candle_pit_sql_excludes_future_revisions_before_budget(tmp_path,monkeypatch):
+def test_candle_pit_sql_excludes_future_revisions_before_materialization(tmp_path):
     s=Store(tmp_path/'pit-candles.sqlite');candles.init_schema(s)
     archive=candles.CandleArchive(s)
     ser=series()
@@ -856,12 +865,10 @@ def test_candle_pit_sql_excludes_future_revisions_before_budget(tmp_path,monkeyp
     # as-of row budget, nor replace the single witnessed valid revision.
     for i in range(8):
         archive.put(ser,bar(101+i),known_at=history.utc(NOW+timedelta(minutes=i+1)))
-    monkeypatch.setattr(shadow,"CANDLE_VERSION_ROW_BUDGET",4)
-    result=shadow._candle_features(s,Q,NOW)
-    assert result["observations"]==1
-    assert result["last_bar_close"]=="100"
-    later=shadow._candle_features(s,Q,NOW+timedelta(minutes=15))
-    assert later=={"state":"CANDLE_READER_ROW_BUDGET_EXHAUSTED","observations":0}
+    result=archive.read(ser,as_of=NOW)
+    assert len(result)==1 and result[0]["close"]=="100"
+    later=archive.read(ser,as_of=NOW+timedelta(minutes=15))
+    assert len(later)==1 and later[0]["close"]=="108"
 
 
 def test_candle_latest_digest_failure_does_not_revive_previous_revision(tmp_path):
@@ -871,8 +878,144 @@ def test_candle_latest_digest_failure_does_not_revive_previous_revision(tmp_path
     archive.put(ser,bar(101),known_at=history.utc(NOW-timedelta(minutes=1)))
     with s.connect() as c:
         c.execute("UPDATE candle_versions SET body_hash='corrupt' WHERE id=(SELECT max(id) FROM candle_versions)")
-    assert shadow._candle_features(s,Q,NOW)=={"state":"CANDLE_VERSION_DIGEST_MISMATCH","observations":0}
-    assert shadow._candle_features(s,Q,NOW-timedelta(minutes=2))["last_bar_close"]=="100"
+    with pytest.raises(ValueError, match="CANDLE_VERSION_DIGEST_MISMATCH"):
+        archive.read(ser,as_of=NOW)
+    assert archive.read(ser,as_of=NOW-timedelta(minutes=2))[0]["close"]=="100"
     with s.connect() as c:
         c.execute("UPDATE candle_versions SET body_json='malformed' WHERE id=(SELECT max(id) FROM candle_versions)")
-    assert shadow._candle_features(s,Q,NOW)=={"state":"CANDLE_VERSION_PAYLOAD_INVALID","observations":0}
+    with pytest.raises(ValueError, match="CANDLE_VERSION_PAYLOAD_INVALID"):
+        archive.read(ser,as_of=NOW)
+
+
+# Exact baseline f05e9e67, run before changing the source connection path:
+# 15 committed bars, an eligible revision to 115 and a later future
+# revision to 200; DELETE and non-checkpointed WAL have identical JSON.
+# Baseline retired feature report digest is preserved in Git history. Validate
+# the exact native result per bar and its latest knowledge clock instead.
+@contextmanager
+def native_candle_read(store, series, as_of):
+    with native_reads.source_connection(store.path,deadline=time.monotonic()+8) as (conn,_):
+        conn.row_factory=sqlite3.Row
+        class SnapshotStore:
+            @contextmanager
+            def connect(self):
+                yield conn
+        yield candles.CandleArchive(SnapshotStore()).read(series,as_of=as_of)
+
+
+def _physical_candle_members(path):
+    import hashlib
+    # Inspect without changing source atime; SQLite must not create source
+    # sidecars, checkpoint, acquire writer-owned handles or touch source bytes.
+    members = {}
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        member = Path(str(path) + suffix)
+        if not member.exists():
+            continue
+        with os.fdopen(os.open(member, os.O_RDONLY | os.O_NOATIME), "rb") as raw:
+            digest = hashlib.sha256(raw.read()).hexdigest()
+        info = member.stat()
+        members[suffix] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                           info.st_size, info.st_atime_ns, info.st_mtime_ns,
+                           info.st_ctime_ns, digest)
+    return members
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL", "WAL_NO_SHM"])
+def test_legacy_candle_read_matches_frozen_goldens_without_source_sqlite(tmp_path, monkeypatch, journal):
+    import hashlib
+    store = Store(tmp_path / "source.sqlite")
+    candles.init_schema(store)
+    anchor = sqlite3.connect(store.path)
+    try:
+        expected_mode = "DELETE" if journal == "DELETE" else "WAL"
+        assert anchor.execute("PRAGMA journal_mode=" + expected_mode).fetchone()[0].upper() == expected_mode
+        anchor.execute("PRAGMA wal_autocheckpoint=0")
+        if expected_mode == "WAL":
+            # Keep an old read view open. Latest eligible bars below live
+            # in WAL, not in checkpointed main bytes.
+            anchor.execute("BEGIN")
+            assert anchor.execute("SELECT COUNT(*) FROM candle_versions").fetchone()[0] == 0
+        archive = candles.CandleArchive(store)
+        ser = series()
+        for i in range(15):
+            start = NOW - timedelta(minutes=5 * (16 - i))
+            archive.put(ser, bar(100 + i, start=history.utc(start)),
+                        known_at=history.utc(start + timedelta(minutes=5, seconds=1)))
+        start = NOW - timedelta(minutes=10)
+        archive.put(ser, bar(115, start=history.utc(start)), known_at=history.utc(NOW - timedelta(minutes=2)))
+        archive.put(ser, bar(200, start=history.utc(start)), known_at=history.utc(NOW + timedelta(minutes=1)))
+        if expected_mode == "WAL":
+            assert Path(store.path + "-wal").stat().st_size > 0
+            assert anchor.execute("SELECT COUNT(*) FROM candle_versions").fetchone()[0] == 0
+        if journal == "WAL_NO_SHM":
+            # A frozen standalone source without a writer-owned SHM must
+            # reconstruct the index ONLY on the private copy, never source.
+            detached = Store(tmp_path / "detached.sqlite")
+            for suffix in ("", "-wal"):
+                Path(detached.path + suffix).write_bytes(Path(store.path + suffix).read_bytes())
+            store = detached
+            assert not Path(store.path + "-shm").exists()
+        before = _physical_candle_members(store.path)
+        source = Path(store.path).absolute()
+        opened = []
+        real_connect = sqlite3.connect
+
+        def deny_writer(*args, **kwargs):
+            pytest.fail("legacy SHADOW attempted write-capable Store.connect")
+
+        def track_sqlite(database, *args, **kwargs):
+            assert str(source) not in str(database), "SQLite opened source bytes"
+            assert kwargs.get("uri") is True and str(database).endswith("?mode=ro")
+            opened.append(str(database))
+            return real_connect(database, *args, **kwargs)
+
+        with monkeypatch.context() as probe:
+            probe.setattr(store, "connect", deny_writer)
+            probe.setattr(sqlite3, "connect", track_sqlite)
+            with native_candle_read(store,ser,NOW) as found:
+                pass
+        assert len(opened) == 1
+        assert [row["close"] for row in found] == [str(i) for i in range(100,114)]+["115"]
+        assert found[-1]["known_at"] == history.utc(NOW-timedelta(minutes=2))
+        assert len({row["version_id"] for row in found})==15
+        assert _physical_candle_members(store.path) == before
+    finally:
+        anchor.close()
+
+
+def test_legacy_candle_read_unavailable_path_is_never_created(tmp_path):
+    missing = Store(tmp_path / "not-created.sqlite")
+    with pytest.raises(FileNotFoundError), native_candle_read(missing,series(),NOW):
+        pass
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "hardlink"])
+def test_legacy_candle_read_rejects_source_alias_without_opening_or_touching(tmp_path, alias_kind):
+    store = Store(tmp_path / "source.sqlite")
+    candles.init_schema(store)
+    alias = tmp_path / "alias.sqlite"
+    if alias_kind == "symlink":
+        alias.symlink_to(store.path)
+    else:
+        os.link(store.path, alias)
+    before = _physical_candle_members(store.path)
+    with pytest.raises(native_reads.SnapshotError,match="REGULAR_UNALIASED_FILE_REQUIRED"), native_candle_read(Store(alias),series(),NOW):
+        pass
+    assert _physical_candle_members(store.path) == before
+
+
+def test_legacy_candle_read_fails_closed_if_snapshot_custody_unavailable(tmp_path, monkeypatch):
+    store = Store(tmp_path / "source.sqlite")
+    candles.init_schema(store)
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append("snapshot")
+        raise native_reads.SnapshotError("SOURCE_SNAPSHOT_BUSY")
+
+    monkeypatch.setattr(native_reads, "readonly_copy", unavailable)
+    with pytest.raises(native_reads.SnapshotError,match="SOURCE_SNAPSHOT_BUSY"), native_candle_read(store,series(),NOW):
+        pass
+    assert calls == ["snapshot"]

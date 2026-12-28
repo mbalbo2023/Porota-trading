@@ -5,6 +5,8 @@ corroborate other keys from an asset response with an explicit default term.
 Neither cache publication nor a quote timestamp is an asset receipt clock.
 """
 from __future__ import annotations
+from rc6_iol_observation_paths import observation_root
+from rc6_reference_observation_status import CURRENT_REFERENCE_READ_STATES
 
 from contextlib import closing
 from datetime import datetime, timezone
@@ -125,7 +127,7 @@ def _assessment(connection, key, receipt, now):
     current = connection.execute(f"""SELECT i.status,i.last_seen_at,{IOL_CATALOG_UNAMBIGUOUS}
         FROM financial_instrument_catalog i
         WHERE (i.ticker,i.instrument_type,i.market,i.currency,i.settlement)=(?,?,?,?,?)""", key).fetchone()
-    if not current or current[0] not in ("AVAILABLE", "OBSERVED_SHADOW"):
+    if not current or current[0] not in CURRENT_REFERENCE_READ_STATES:
         return {**fields, "reason": "PPI_CATALOG_NOT_AVAILABLE"}
     if not current[2]:
         return {**fields, "state": "BLOCKED", "reason": "PPI_WIRE_IDENTITY_AMBIGUOUS"}
@@ -238,7 +240,7 @@ def native_spot_candidates(connection, store, now, identity=None, *, compact=Fal
     if not getattr(store, "path", None) or (identity and identity[1] not in NATIVE_SPOT_FAMILIES):
         return {}
     local_etfs = set(local_etf_reference_keys(now))
-    root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(store.path).parent.parent / "market"))
+    root = observation_root(Path(store.path).parent.parent / "market")
     scope = "" if identity is None else "AND (f.ticker,f.instrument_type,f.market,f.currency,f.settlement)=(?,?,?,?,?)"
     sources = "'IOL_COMPLEMENTARY'" if identity is None else "'IOL_COMPLEMENTARY','PPI_FIELD','REQUEST_CANDIDATE'"
     has_rejections = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='iol_catalog_receipts'").fetchone()
@@ -341,7 +343,7 @@ def native_t1_reference_keys(connection, root, now, *, candidates=None,
     inventory or authority across refreshes.
     """
     from collections import defaultdict
-    from iol_shadow_collector_rc6 import (exact_t1_observation_phase,
+    from iol_market_collector_rc6 import (exact_t1_observation_phase,
                                            is_verified_t1_reference_window)
     from rc6_iol_catalog_receipt import clocks
     from rc6_iol_market_data import validate_asset_identity
@@ -435,7 +437,7 @@ def native_t1_reference_keys(connection, root, now, *, candidates=None,
 def cold_asset(client, *, db_path, root, cycle, now=None):
     """Rotate one unconfirmed key. Skip renewed keys, including other consumers."""
     from bu_instrument_catalog import PAPER_PPI_IDENTITY_LKG_SECONDS
-    from iol_shadow_collector_rc6 import is_operational_market_window, exact_t1_observation_phase
+    from iol_market_collector_rc6 import is_operational_market_window, exact_t1_observation_phase
 
     at = now or datetime.now(timezone.utc)
     if not is_operational_market_window(at) or exact_t1_observation_phase(at):
@@ -505,7 +507,7 @@ def family_catalog_assessments(path, now):
     """Read one bounded, versioned aggregate. No scanning from a dashboard page."""
     from bs_instrument_contracts import FAMILIES
 
-    root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(path).parent.parent / "market"))
+    root = observation_root(Path(path).parent.parent / "market")
     try:
         with (root / SUMMARY).open("rb") as stream:
             data = stream.read(32 * 1024 + 1)
@@ -555,7 +557,7 @@ def _assess(connection, row, selected, root, now, cache):
     family = key[1]
     if family in {"FUTUROS", "CAUCIONES"}:
         return None, False, "NATIVE_FAMILY_IDENTITY_REQUIRED"
-    if row["status"] not in ("AVAILABLE", "OBSERVED_SHADOW"):
+    if row["status"] not in CURRENT_REFERENCE_READ_STATES:
         return None, False, "PPI_CATALOG_NOT_AVAILABLE"
     if not row["wire_ok"] or "AMBIG" in str(row["detail"]).upper():
         return None, False, "PPI_WIRE_IDENTITY_AMBIGUOUS"

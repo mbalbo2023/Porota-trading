@@ -68,7 +68,7 @@ def test_causal_receipt_is_atomic_redacted_and_queryable_through_existing_index(
     assert receipt["cause_code"] == "SCANNER_SQLITE_ERROR"
     assert receipt["source_sha"] == "a" * 40
     assert PRIVATE not in rows[1][2]
-    assert any("idx_shadow_event_type_at_jd" in row[3] for row in plan)
+    assert any("idx_rc6_paper_event_type_at_jd" in row[3] for row in plan)
 
 
 def test_receipt_does_not_overflow_legacy_event_budget_or_infer_an_invalid_identity(tmp_path, monkeypatch):
@@ -112,7 +112,7 @@ def test_running_scanner_persists_the_phase_where_a_failure_occurs(
     monkeypatch.setattr(observer.operations, "service_tick", lambda *_: None)
     monkeypatch.setattr(observer, "_market_phase", lambda: "OPEN")
     monkeypatch.setattr(observer, "_public_probe", lambda *_, **__: None)
-    monkeypatch.setattr(observer, "_publish_economic_shadow_health", lambda *_: None)
+    monkeypatch.setattr(observer, "_publish_economic_report_health", lambda *_: None)
     monkeypatch.setattr(observer, "_scanner_trade_temporal_rejection", lambda *_, **__: False)
     monkeypatch.setattr(observer, "_refresh_iol_trade_before_dispatch", lambda *_, **__: None)
     monkeypatch.setattr(observer, "_scanner_opening_capacity", lambda *_, **__: (True, ""))

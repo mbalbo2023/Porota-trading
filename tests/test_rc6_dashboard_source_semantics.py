@@ -5,10 +5,8 @@ import sqlite3
 
 import pytest
 
-from em_validation_campaign_rc6 import MILESTONES
-from rc6_validation_dynamic import pending_criteria
 from scripts.rc6_dashboard_playwright_postdeploy import (
-    criterion_source_contract, fci_source_receipt, milestone_source_contract, validate_fci_receipt_contract, validate_milestone_contract,
+    fci_source_receipt, validate_fci_receipt_contract,
 )
 
 
@@ -17,7 +15,7 @@ def test_fci_source_uses_the_exact_valid_event_alongside_old_truncated_events():
     event = {"evaluated_at": at, "state": "HOLD", "instrument_results": []}
     with sqlite3.connect(":memory:") as db:
         db.executescript("""CREATE TABLE paper_events(id INTEGER PRIMARY KEY, event_type, event_at, detail);
-            CREATE INDEX idx_shadow_event_type_at_jd ON paper_events(event_type, julianday(event_at), id);""")
+            CREATE INDEX idx_rc6_paper_event_type_at_jd ON paper_events(event_type, julianday(event_at), id);""")
         db.executemany("INSERT INTO paper_events(event_type,event_at,detail) VALUES('FCI_PAPER_TICK',?,?)", (
             ("2026-12-09T15:38:00+00:00", '{"instrument_results": ['),
             ("2026-12-09T15:39:23+00:00", json.dumps(event)),
@@ -31,30 +29,6 @@ def test_fci_source_uses_the_exact_valid_event_alongside_old_truncated_events():
         assert fci_source_receipt(db, at) == {}
 
 
-def test_milestone_source_comparison_preserves_zero_and_rejects_changed_source_or_missing_exit():
-    snapshot = {"milestones": {milestone.code: {"criteria_evidence": pending_criteria(milestone)}
-                               for milestone in MILESTONES}}
-    snapshot["milestones"]["M2"]["context_evidence"] = {"iol_coverage": {
-        "status": "OBSERVADO", "source": "market/iol_shadow_latest.json", "observed": 0, "target": 4,
-        "extra_keys": 0, "missing_keys": 4}}
-    expected = milestone_source_contract(snapshot)["M2"]
-    assert expected["campaign-context"]["iol_coverage"]["observed"] == "0"
-    assert expected["campaign-context"]["iol_coverage"]["extra_keys"] == "0"
-    validate_milestone_contract("M2", deepcopy(expected), expected)
-    for mutate in (
-        lambda value: value["campaign-context"]["iol_coverage"].update(source="foreign-cache"),
-        lambda value: value["campaign-context"]["iol_coverage"].update(observed="5"),
-        lambda value: value["campaign-criterion"].pop("settlement"),
-    ):
-        bad = deepcopy(expected)
-        mutate(bad)
-        with pytest.raises(ValueError, match="DASHBOARD_MILESTONE_"):
-            validate_milestone_contract("M2", bad, expected)
-    missing_clock = deepcopy(expected)
-    missing_clock["campaign-criterion"]["settlement"].update(status="VERIFICADO")
-    with pytest.raises(ValueError, match="ATTRIBUTION_MISSING"):
-        validate_milestone_contract("M2", missing_clock)
-    assert "observed" not in criterion_source_contract({"status": "PENDIENTE", "observed": None})
 
 
 def test_fci_zero_hold_is_valid_but_wrong_source_clock_policy_or_reason_is_rejected():

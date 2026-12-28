@@ -11,6 +11,34 @@ from unittest.mock import patch
 from scripts import porota_actions_host as host
 
 
+def detail_counts(rows=3):
+    return {"available": rows, **dict.fromkeys(host.DASHBOARD_DETAIL_CHECKS, rows),
+            "daily_risk_contract": True,
+            "table_coverage": {"tables": [{"rows": rows, "triggers": rows, "invalid_rows": 0}],
+                               "unscoped_rows": 0, "other_tables": 0, "unique_targets": True}}
+
+
+def full_browser_receipt():
+    from scripts import rc6_dashboard_playwright_postdeploy as visual
+    details = detail_counts()
+    controls = {"non_row_dialogs": 0, "dialogs_closed_by_button": 0, "disclosures": 0,
+                "disclosures_checked": 0, "filters": 0, "filters_checked": 0, "pagination": "NO_NEXT_PAGE"}
+    unknown = {"total": 0}
+    menu = dict.fromkeys(("primary_destinations_match", "subview_destinations_match",
+                          "active_primary", "active_subview"), True)
+    paths = list(visual.CANONICAL_PATHS)
+    totals = {key: len(paths) * details[key] for key in ("available", *host.DASHBOARD_DETAIL_CHECKS)}
+    return {"paper_only_navigation": dict(visual.RETIRED_PRESENTATION),
+            "menu_navigation_count": len(paths), "first_page_details": totals,
+            "tablet_first_page_details": totals.copy(), "unverified_labels": unknown,
+            "secondary_unverified_labels": unknown, "tablet_detail_labels": unknown,
+            "routes": [{"path": path, "verified": True, "menus": menu, "controls": controls,
+                        "first_page_details": copy.deepcopy(details), "tablet_first_page_details": copy.deepcopy(details)}
+                       for path in paths],
+            "selected_identity": {"state": "CHECKED", "unverified_labels": unknown,
+                                  "routes": [{"details": copy.deepcopy(details), "controls": controls} for _ in range(4)]}}
+
+
 class HostTransportTests(unittest.TestCase):
     def setUp(self):
         self.release = {'source_sha': 'a'*40, 'source_tree': 'b'*40, 'image_id': 'sha256:'+'c'*64}
@@ -20,6 +48,27 @@ class HostTransportTests(unittest.TestCase):
                         'ppi_watch_touched': False, 'boca_touched': False,
                         'health': {'dashboard': 'healthy', 'observer': 'running', 'orders_guard': 'BLOCKED'},
                         'cleanup': {'state': 'COMPLETE', 'reclaimed_bytes': 0}}
+
+    def paper_runtime_fixture(self):
+        resources = {name: {'cpu_max': 'max 100000', 'cpu_weight': weight, 'memory_max': 'max'}
+                     for name, weight in (('observer', 200), ('dashboard', 100))}
+        return {**self.receipt, 'runtime_topology': 'PAPER_ONLY_V1', 'market_provider': 'IOL_REST',
+                'health': {**self.receipt['health'], 'resources': resources, 'retired_history_unchanged': True},
+                'retired_runtime_history': {'state': 'RETIRED_HISTORY_PRESERVED',
+                    'analytical_completion': 'NO_VERIFICADO', 'historical_files_modified': False,
+                    'inventory': {'schema': 'rc6.retired-history.v1', 'inventory_sha256': 'a'*64,
+                                  'files': 1, 'entries': 1, 'bytes': 1}}}
+
+    def test_current_paper_receipt_requires_explicit_native_market_provider(self):
+        valid = {**self.paper_runtime_fixture(), "market_provider": "IOL_REST"}
+        host.validate_runtime_receipt(valid, self.release, 0, require_paper_only=True)
+        for provider in (None, "PPI", "", "UNKNOWN"):
+            with self.subTest(provider=provider):
+                wrong = {**valid, "market_provider": provider}
+                if provider is None:
+                    wrong.pop("market_provider")
+                with self.assertRaisesRegex(ValueError, "PAPER_ONLY_PROVIDER_REQUIRED"):
+                    host.validate_runtime_receipt(wrong, self.release, 0, require_paper_only=True)
 
     def test_only_complete_exact_paper_runtime_is_accepted(self):
         host.validate_runtime_receipt(self.receipt, self.release, 0)
@@ -70,15 +119,13 @@ class HostTransportTests(unittest.TestCase):
             host.validate_runtime_receipt({**self.receipt, 'deferred_deploy_continuity': {
                 k: v for k, v in continuity.items() if k != 'maintenance_pause'}}, self.release, 0)
 
-    def test_shadow_maintenance_rejects_non_owner_or_other_operation_before_connection(self):
-        env = {'GITHUB_REPOSITORY': 'mbalbo2023/Porota-trading', 'GITHUB_ACTOR': 'mbalbo2023',
-               'GITHUB_TRIGGERING_ACTOR': 'mbalbo2023'}
+    def test_retired_maintenance_route_is_no_longer_callable(self):
+        import inspect
+        self.assertNotIn('shadow_maintenance_pause_sha256', inspect.signature(host.execute).parameters)
         with patch.object(host, 'connection', side_effect=AssertionError('must not connect')):
-            for operation, values, digest in (
-                    ('deploy', {**env, 'GITHUB_TRIGGERING_ACTOR': 'other'}, '1'*64),
-                    ('migrate', env, '1'*64), ('deploy', env, 'not-a-digest')):
-                with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, 'SHADOW_MAINTENANCE_AUTHORIZATION_INVALID'):
-                    host.execute(operation, Path('.'), env=values, shadow_maintenance_pause_sha256=digest)
+            for operation in ('deploy', 'migrate'):
+                with self.subTest(operation=operation), self.assertRaises(TypeError):
+                    host.execute(operation, Path('.'), shadow_maintenance_pause_sha256='1'*64)
 
     def test_admin_approval_is_exact_owner_candidate_target_and_plan(self):
         request = {'target_sha256': 'a'*64, 'approval_comment_id': '123', 'plan_sha256': 'b'*64}
@@ -216,7 +263,7 @@ class HostTransportTests(unittest.TestCase):
                     'deployment_sha': 'd'*40, 'run_id': 70, 'run_attempt': 1,
                     'artifact_id': 88, 'artifact_digest': 'sha256:'+'e'*64}
         raw = json.dumps(download).encode()
-        runtime = {**self.receipt, 'deployment_sha': download['deployment_sha'],
+        runtime = {**self.paper_runtime_fixture(), 'deployment_sha': download['deployment_sha'],
                    'download_receipt_sha256': hashlib.sha256(raw).hexdigest()}
         calls = []
 
@@ -226,6 +273,12 @@ class HostTransportTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0,
                     b'/home/porotaadmin/.local/state/porota-rc6/stage.A12bc\n', b'')
             if host.SCHEDULER_UNIT_PROBE in command:
+                if command[-1] == 'health':
+                    return subprocess.CompletedProcess(command, 0, json.dumps({
+                        **self.release, 'schema': 'porota.rootless.job.v1', 'state': 'EXECUTED',
+                        'real_orders_sent': 0, 'commands': [{'source': 'IOL_REST', 'exit_code': 0,
+                                                           'result': 'HEALTHY'}],
+                    }).encode(), b'')
                 self.assertEqual(command[-1], 'paper_opening')
                 return subprocess.CompletedProcess(command, 0, json.dumps({
                     **self.release, 'schema': 'porota.rootless.job.v1',
@@ -242,7 +295,8 @@ class HostTransportTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
-            (repo/'source').mkdir()
+            (repo/'source/scripts').mkdir(parents=True)
+            (repo/'source/scripts/rc6_iol_rest_units.py').write_bytes(b'installer')
             release_dir = repo/'release'
             release_dir.mkdir()
             (release_dir/'release.json').write_text(json.dumps(release))
@@ -254,6 +308,10 @@ class HostTransportTests(unittest.TestCase):
                  patch('scripts.porota_release.verify_release', return_value=release), \
                  patch('scripts.porota_actions_release.promotion_source',
                        return_value=(release['source_sha'], release['source_tree'])), \
+                 patch.object(host, 'iol_rest_units', side_effect=lambda *_: {}), \
+                 patch.object(host, 'installed_iol_postflight', return_value={'state':'OBSERVED'}), \
+                 patch.object(host, 'runner_isolated_replay', return_value={'status':'PASS'}), \
+                 patch.object(host, 'release_evidence_postflight', return_value={'state':'OBSERVED','result':'REFRESHED'}), \
                  patch('scripts.porota_actions_release.git', return_value='f'*40) as head:
                 with self.assertRaisesRegex(ValueError, 'DOWNLOAD_DEPLOYMENT_CHECKOUT_MISMATCH'):
                     host.execute('deploy', repo, release_dir, env=env)
@@ -265,6 +323,11 @@ class HostTransportTests(unittest.TestCase):
                 phases = observed.pop('deployment_phases')
                 self.assertEqual(phases['physical_installation']['state'], 'DESPLEGADO')
                 self.assertEqual(phases['initial_health']['state'], 'VALIDADO_RUNTIME')
+                observed.pop('iol_rest')
+                observed.pop('collector_retirement')
+                self.assertEqual(observed.pop('installed_inventory'), {'state':'OBSERVED'})
+                self.assertEqual(observed.pop('synthetic_replay'), {'status':'PASS'})
+                self.assertEqual(observed.pop('release_evidence'), {'state':'OBSERVED','result':'REFRESHED'})
                 self.assertEqual(observed, {**runtime, 'transfer_cleanup': 'COMPLETE'})
                 runtime.pop('download_receipt_sha256')
                 with self.assertRaisesRegex(host.HostFailure, 'RUNTIME_DEPLOYMENT_PROVENANCE_MISMATCH'):
@@ -296,13 +359,39 @@ class HostTransportTests(unittest.TestCase):
                        'scheduler': {'state': 'OBSERVED', 'requested_units': 5,
                        'observed_units': 5, 'operational_ppi_units': {}, 'scheduled_t10': {'state': 'NOT_DUE'},
                        'critical_bindings': {'state': 'VALIDADO_RUNTIME'}},
-                       'runtime_metrics': {**coordinates, 'state': 'OBSERVED', 'real_orders_sent': 0}},
+                       'runtime_metrics': {**coordinates, 'state': 'OBSERVED', 'real_orders_sent': 0,
+                           'scope': 'BOUNDED_ROLE_RESOURCE_SNAPSHOT',
+                           'containers': {
+                               role: {'state': 'OBSERVED', 'role': role, 'container_id': cid,
+                                      'source_sha': coordinates['source_sha'],
+                                      'source_tree': coordinates['source_tree'],
+                                      'cgroup': {'state': 'OBSERVED', 'memory_current': 1024},
+                                      'sample_window': {'state': 'OBSERVED', 'duration_s': 1.0,
+                                                        'cpu_cores_mean': 0.0}}
+                               for role, cid in self.receipt['roles'].items()
+                           }}},
                    'synthetic_replay': {**coordinates, 'status': 'PASS', 'multi_instrument_replay': {'status': 'PASS'},
                        'network': 'NONE', 'operational_mounts': 0, 'real_orders_sent': 0,
                        'execution_location': 'GITHUB_ACTIONS_RUNNER',
                        'fixture_storage': {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}}}
+        timer = 'porota-iol-observation-rc6.timer'
+        service = 'porota-iol-observation-rc6.service'
+        transition = {'timer': timer, 'archive_sha256': 'a' * 64, 'old_masked': True,
+                      'calendar_preserved': True, 'service_force_stopped': False}
+        runtime['collector_retirement'] = {'collector_transition': {**transition, 'state': 'FENCED'}}
+        runtime['iol_rest'] = {'collector_transition': {**transition, 'state': 'EFFECTIVE',
+                                                      'timer_active': 'active', 'timer_enabled': 'enabled'}}
+        masks = {'load': 'masked', 'active': 'inactive', 'enabled': 'masked'}
+        runtime['installed_inventory']['scheduler'].update(
+            timers={timer: {'active': 'active', 'enabled': 'enabled', 'binding': 'MATCH',
+                            'service_observed': service},
+                    'porota-iol-shadow-collector-rc6.timer': masks.copy()},
+            services={service: {'load': 'loaded'}, 'porota-iol-shadow-collector-rc6.service': masks.copy()})
         dashboard = {**coordinates, 'state': 'VERIFICADO', 'schema': 'porota.dashboard.playwright.v1',
-                     'dashboard_cid': runtime['roles']['dashboard'], 'read_only': True, 'real_orders_sent': 0}
+                     'dashboard_cid': runtime['roles']['dashboard'], 'read_only': True, 'real_orders_sent': 0,
+                     'coverage_scope': host.DASHBOARD_EXPLAINED_SCOPE,
+                     'trader_detail_comparison': host.DASHBOARD_DETAIL_COMPARISON,
+                     'trader_sql_reconciliation_state': 'NO_VERIFICADO', **full_browser_receipt()}
         host.deployment_phases(runtime, host_verified=True)
         return runtime, dashboard
 
@@ -313,7 +402,7 @@ class HostTransportTests(unittest.TestCase):
         download = {**self.release, 'schema': 'porota.release.download.v1', 'deployment_sha': 'd'*40,
                     'run_id': 70, 'run_attempt': 1, 'artifact_id': 88, 'artifact_digest': 'sha256:'+'e'*64}
         raw = json.dumps(download).encode()
-        runtime = {**self.receipt, 'market_provider': 'IOL_REST', 'deployment_sha': 'd'*40,
+        runtime = {**self.paper_runtime_fixture(), 'market_provider': 'IOL_REST', 'deployment_sha': 'd'*40,
                    'download_receipt_sha256': hashlib.sha256(raw).hexdigest()}
         phases = []
 
@@ -354,7 +443,7 @@ class HostTransportTests(unittest.TestCase):
                  patch.object(host, 'runner_isolated_replay', side_effect=lambda *_: phases.append('runner_replay') or {'status': 'PASS'}), \
                  patch.object(host, 'scheduler_postflight', side_effect=scheduled):
                 host.execute('deploy', repo, release_dir, env={'GITHUB_RUN_ID': '99', 'GITHUB_RUN_ATTEMPT': '1'})
-        self.assertEqual(phases, ['preflight', 'install', 'inventory', 'runner_replay', 'paper_opening',
+        self.assertEqual(phases, ['preflight', 'retire-collector', 'install', 'inventory', 'runner_replay', 'paper_opening',
                                   'release_evidence', 'health'])
 
         phases.clear()
@@ -405,6 +494,22 @@ class HostTransportTests(unittest.TestCase):
         self.assertEqual(phases['integral_audit']['state'], 'VALIDADO_RUNTIME')
         self.assertTrue(all(phases['integral_audit']['checks'].values()))
         self.assertEqual(runtime['installed_inventory']['scheduler']['scheduled_t10']['state'], 'NOT_DUE')
+
+    def test_observation_timer_drift_blocks_integral_audit(self):
+        for change in ('old_active', 'archive_drift', 'new_inactive', 'binding_drift'):
+            runtime, dashboard = self.promotion_evidence()
+            scheduler = runtime['installed_inventory']['scheduler']
+            if change == 'old_active':
+                scheduler['timers']['porota-iol-shadow-collector-rc6.timer']['active'] = 'active'
+            elif change == 'archive_drift':
+                runtime['iol_rest']['collector_transition']['archive_sha256'] = 'b' * 64
+            elif change == 'new_inactive':
+                scheduler['timers']['porota-iol-observation-rc6.timer']['active'] = 'inactive'
+            elif change == 'binding_drift':
+                scheduler['timers']['porota-iol-observation-rc6.timer']['binding'] = 'MISMATCH'
+            self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
+                                                 dashboard_succeeded=True))
+            self.assertFalse(runtime['deployment_phases']['integral_audit']['checks']['unique_observation_timer'])
 
     def test_offhost_replay_never_loads_an_image_without_exact_physical_installation(self):
         for altered in ({'image_id': 'sha256:'+'f'*64}, {'state': 'DESPLEGADO'}, {'real_orders_sent': 1}):
@@ -470,6 +575,28 @@ class HostTransportTests(unittest.TestCase):
             with self.subTest(name=name, changes=changes):
                 runtime, dashboard = self.promotion_evidence()
                 runtime['installed_inventory']['runtime'][name].update(changes)
+                self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
+                                 host_succeeded=True, dashboard_succeeded=True))
+                phases = runtime['deployment_phases']
+                self.assertFalse(phases['integral_audit']['checks']['installed_inventory'])
+                self.assertEqual(phases['physical_installation']['state'], 'DESPLEGADO')
+
+    def test_metrics_aggregate_claim_does_not_override_missing_role_or_resource_window(self):
+        for altered in ('missing_role', 'no_verified', 'wrong_cid', 'window_not_observed', 'old_aggregate_only'):
+            with self.subTest(altered=altered):
+                runtime, dashboard = self.promotion_evidence()
+                metrics = runtime['installed_inventory']['runtime_metrics']
+                proof = metrics['containers']['dashboard']
+                if altered == 'missing_role':
+                    metrics['containers'].pop('dashboard')
+                elif altered == 'no_verified':
+                    proof['state'] = 'NO_VERIFICADO'
+                elif altered == 'wrong_cid':
+                    proof['container_id'] = runtime['roles']['observer']
+                elif altered == 'window_not_observed':
+                    proof['sample_window']['state'] = 'NO_VERIFICADO'
+                elif altered == 'old_aggregate_only':
+                    metrics.pop('containers')
                 self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
                                  host_succeeded=True, dashboard_succeeded=True))
                 phases = runtime['deployment_phases']
@@ -584,9 +711,90 @@ class HostTransportTests(unittest.TestCase):
         env = {'DO_HOST': 'host.example.com', 'DO_USER': 'porotaadmin',
                'DO_SSH_KEY': 'private key', 'DO_KNOWN_HOSTS': 'host ssh-ed25519 test'}
         self.assertEqual(host.connection_values(env)[:2], ('host.example.com', 'porotaadmin'))
-        for key, value in [('DO_HOST', '-oProxyCommand=bad'), ('DO_USER', 'x;id'), ('DO_SSH_KEY', '')]:
+        for key, value in [('DO_HOST', '-oProxyCommand=bad'), ('DO_USER', 'x;id'),
+                           ('DO_USER', 'root'), ('DO_USER', 'otheruser'),
+                           ('DO_SSH_KEY', ''), ('DO_SSH_KEY', 'invalid\0key'),
+                           ('DO_KNOWN_HOSTS', 'invalid\rpin'), ('DO_SSH_KEY', None)]:
             with self.assertRaisesRegex(ValueError, '^SSH_CONFIGURATION_INVALID$'):
                 host.connection_values({**env, key: value})
+
+    def test_connection_uses_only_ephemeral_key_and_supplied_known_hosts(self):
+        env = {'DO_HOST': 'host.example.com', 'DO_USER': 'porotaadmin',
+               'DO_SSH_KEY': 'synthetic private key', 'DO_KNOWN_HOSTS': 'synthetic host pin',
+               'RC6_EXPECTED_DO_ID': '123456789', 'RC6_EXPECTED_DO_REGION': 'lab9'}
+        with patch.object(host, 'ssh_run', return_value=subprocess.CompletedProcess(
+                [], 0, b'RC6_DROPLET_IDENTITY=GREEN\n', b'')) as preflight, \
+                host.connection(env) as (ssh, scp, target):
+            preflight.assert_called_once()
+            self.assertEqual(preflight.call_args.args[0], ssh)
+            self.assertEqual(preflight.call_args.args[1],
+                             ['/usr/bin/python3', '-I', '-B', '-', '--expected-id', env['RC6_EXPECTED_DO_ID'],
+                              '--expected-region', env['RC6_EXPECTED_DO_REGION'], '--require-fixed-account'])
+            self.assertEqual(target, 'porotaadmin@host.example.com')
+            self.assertEqual(ssh[0], '/usr/bin/ssh')
+            self.assertEqual(scp[0], '/usr/bin/scp')
+            self.assertEqual(ssh[1:-1], scp[1:])
+            opts = dict(ssh[i+1].split('=', 1) for i in range(1, len(ssh)-1) if ssh[i] == '-o')
+            required = {
+                'BatchMode': 'yes', 'IdentitiesOnly': 'yes', 'IdentityAgent': 'none',
+                'StrictHostKeyChecking': 'yes', 'GlobalKnownHostsFile': '/dev/null',
+                'UpdateHostKeys': 'no', 'VerifyHostKeyDNS': 'no',
+                'KnownHostsCommand': 'none', 'PreferredAuthentications': 'publickey',
+                'PubkeyAuthentication': 'yes', 'PasswordAuthentication': 'no',
+                'KbdInteractiveAuthentication': 'no', 'GSSAPIAuthentication': 'no',
+                'HostbasedAuthentication': 'no', 'ControlMaster': 'no',
+                'ControlPath': 'none', 'ProxyCommand': 'none', 'ProxyJump': 'none',
+            }
+            self.assertEqual({k: opts.get(k) for k in required}, required)
+            # This transport is shared by the dashboard's explicit -L tunnel;
+            # clearing forwarding here would disable that separately scoped path.
+            self.assertNotEqual(opts.get('ClearAllForwardings'), 'yes')
+            self.assertEqual(ssh[ssh.index('-F')+1], '/dev/null')
+            key = Path(ssh[ssh.index('-i')+1])
+            known = Path(opts['UserKnownHostsFile'])
+            self.assertEqual(key.read_text(), env['DO_SSH_KEY']+'\n')
+            self.assertEqual(known.read_text(), env['DO_KNOWN_HOSTS']+'\n')
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(known.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(key.exists())
+        self.assertFalse(known.exists())
+
+    def test_connection_requires_identity_pins_before_any_transport(self):
+        env = {'DO_HOST': 'host.example.com', 'DO_USER': 'porotaadmin',
+               'DO_SSH_KEY': 'synthetic', 'DO_KNOWN_HOSTS': 'synthetic',
+               'RC6_EXPECTED_DO_ID': '123456789', 'RC6_EXPECTED_DO_REGION': 'lab9'}
+        for bad in ({'RC6_EXPECTED_DO_ID': None}, {'RC6_EXPECTED_DO_REGION': ''},
+                    {'RC6_EXPECTED_DO_ID': '1;id'}, {'RC6_EXPECTED_DO_REGION': 'lab9;id'}):
+            with self.subTest(bad=bad), patch.object(host, 'ssh_run') as transport:
+                with self.assertRaisesRegex(ValueError, 'EXPECTED_IDENTITY_INVALID'):
+                    with host.connection(env | bad):
+                        self.fail('invalid host pins must not admit transport')
+                transport.assert_not_called()
+
+    def test_connection_denies_wrong_identity_or_uid_before_yield(self):
+        env = {'DO_HOST': 'host.example.com', 'DO_USER': 'porotaadmin',
+               'DO_SSH_KEY': 'synthetic', 'DO_KNOWN_HOSTS': 'synthetic',
+               'RC6_EXPECTED_DO_ID': '123456789', 'RC6_EXPECTED_DO_REGION': 'lab9'}
+        for code, receipt in ((2, b'RC6_DROPLET_IDENTITY=RED|reason=DROPLET_IDENTITY_MISMATCH\n'),
+                               (2, b'RC6_DROPLET_IDENTITY=RED|reason=HOST_ACCOUNT_MISMATCH\n'),
+                               (0, b'RC6_DROPLET_IDENTITY=GREEN|id=synthetic\n'),
+                               (0, b'RC6_DROPLET_IDENTITY=GREEN\nextra\n'),
+                               (0, b'')):
+            with self.subTest(code=code, receipt=receipt), patch.object(host, 'ssh_run',
+                    return_value=subprocess.CompletedProcess([], code, receipt, b'synthetic private stderr')) as transport:
+                with self.assertRaisesRegex(ValueError, '^DROPLET_IDENTITY_UNVERIFIED$'):
+                    with host.connection(env):
+                        self.fail('unverified physical identity must not admit transport')
+                transport.assert_called_once()
+
+    def test_explicit_empty_host_environment_does_not_fall_back_to_process(self):
+        ambient = {'DO_HOST': 'fixture.invalid', 'DO_USER': 'porotaadmin',
+                   'DO_SSH_KEY': 'synthetic', 'DO_KNOWN_HOSTS': 'synthetic'}
+        with patch.dict(host.os.environ, ambient, clear=True):
+            with patch.object(host, 'connection', side_effect=ValueError('OFFHOST_TEST_STOP')) as connection:
+                with self.assertRaisesRegex(ValueError, 'OFFHOST_TEST_STOP'):
+                    host.execute('inspect', Path('.'), env={})
+                connection.assert_called_once_with({})
 
     def test_receipt_has_size_bound_and_rejects_duplicate_keys(self):
         self.assertEqual(host.decode_receipt(json.dumps(self.receipt)), self.receipt)

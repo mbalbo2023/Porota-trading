@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
 
-from rc6_trader_dashboard.datasets import artifact, shadow_rows
+from rc6_trader_dashboard.datasets import artifact, selection_rows
 from rc6_trader_dashboard.components import badge, value_html
 from rc6_trader_dashboard.view_common import CAPACITY
 from rc6_trader_dashboard.navigation import DESTINATIONS
@@ -101,7 +101,7 @@ def capacity_projection(now, *, phase="OPEN", capacity_changes=None, capacity_po
 
 
 def capacity_page(now, **kwargs):
-    return shadow_rows(capacity_projection(now, **kwargs), "capacity")
+    return selection_rows(capacity_projection(now, **kwargs), "capacity")
 
 
 def test_open_capacity_uses_validated_engine_recommendation_not_worker_status():

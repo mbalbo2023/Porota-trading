@@ -552,7 +552,7 @@ LOG_CATEGORY_KEYWORDS = {
     "critical": ("CRITICAL", "KILL SWITCH", "kill_switch", "risk_guardian"),
     "trading": ("order_confirmation", "position_manager", "ORDEN", "PnL", "pnl"),
     "system": ("main:", "Bot Autónomo", "Apagado", "Docker", "entrypoint", "scheduler"),
-    "ia_fallback": ("gemini", "claude", "agent_graph", "Claude fallback", "GEMINI"),
+    "ia_fallback": ("gemini", "claude", "Claude fallback", "GEMINI"),
 }
 
 
@@ -611,7 +611,7 @@ def download_log(log_type: str, token: str = Query(default=""),
 # c_ppi_client._persist_system_event), propuestas de fix del motor de
 # introspección (archivos proposals/FIX_*.md — ver
 # m_introspection_engine.py, que no usa una tabla de base de datos para
-# esto) y la evidencia acumulada del grafo multi-agente en modo shadow.
+# esto).
 # ============================================================================
 PROPOSALS_DIR = os.getenv("PROPOSALS_DIR", "data/proposals")
 
@@ -629,16 +629,6 @@ def sre_dashboard(token: str = Query(default=""), authorization: Optional[str] =
         files = sorted(os.listdir(PROPOSALS_DIR), reverse=True)[:15]
         if files:
             proposals_html = "".join(f"<li>{fn}</li>" for fn in files)
-
-    shadow_stats = _query(
-        "SELECT gating, COUNT(*) as n, SUM(agreed) as agreed FROM shadow_evaluations GROUP BY gating"
-    )
-    shadow_html = ""
-    for row in shadow_stats:
-        mode = "GATING REAL" if row["gating"] else "SHADOW (observación)"
-        pct = round((row["agreed"] or 0) / row["n"] * 100, 1) if row["n"] else 0
-        shadow_html += f"<li>{mode}: {row['n']} evaluaciones, {pct}% de acuerdo con la lógica real.</li>"
-    shadow_html = shadow_html or "<li>Sin evaluaciones del grafo multi-agente todavía.</li>"
 
     halts = _query("SELECT * FROM risk_halts ORDER BY triggered_at DESC LIMIT 10")
     halts_html = "".join(f"<li>{h['triggered_at']}: {h['reason']}</li>" for h in halts) or "<li>Sin cortes.</li>"
@@ -670,7 +660,6 @@ def sre_dashboard(token: str = Query(default=""), authorization: Optional[str] =
     <h2>Circuit Breaker / AIOps — últimos eventos</h2><ul>{events_html}</ul>
     <h2>Kill switch — últimos cortes</h2><ul>{halts_html}</ul>
     <h2>Diagnósticos del motor de introspección SRE</h2><ul>{proposals_html}</ul>
-    <h2>Grafo multi-agente (LangGraph)</h2><ul>{shadow_html}</ul>
     <h2>Stream de tiempo real de PPI (NUEVO v14.0)</h2><ul>{stream_html}</ul>
     <p><a href="/">← Volver al dashboard</a></p>
     </body></html>
@@ -1612,10 +1601,6 @@ bc_dashboard_v163.install(app, _check_auth)
 import bg_paper_dashboard
 bg_paper_dashboard.install(app, _check_auth)
 
-# RC6 Wave8: live wiring closure (Risk + classic tables + SHADOW learning).
-import zz_wave8_dashboard_live_rc6
-zz_wave8_dashboard_live_rc6.install(app, _check_auth)
-
 # HF6 dashboard-only: vista unificada de universo, capacidades y operaciones.
 import bh_universe_dashboard_hf6
 bh_universe_dashboard_hf6.install(app, _check_auth)
@@ -1627,10 +1612,6 @@ ep_dashboard_truth_layer_rc6.install(app, _check_auth)
 # RC6 P0: content-width aware tables for tablet/Voice Access.
 import eq_dashboard_table_layout_rc6
 eq_dashboard_table_layout_rc6.install()
-
-# RC6: project-management path-to-production view. Read-only HTTP surface.
-import en_validation_project_dashboard_rc6
-en_validation_project_dashboard_rc6.install(app, _check_auth)
 
 # RC6 operational snapshots: authenticated, read-only artifact endpoint.
 import rc6_snapshot_dashboard

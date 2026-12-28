@@ -135,10 +135,6 @@ def fixed_income_strategy_inputs(store, quote, decision_at, *, directory=None,
     A missing pin or document raises a typed blocker. Each decision hashes the
     native market quote and uses the separately reviewed issuer and OOS bytes.
     """
-    from rc6_fixed_income_strategy_shadow import (
-        ContractProof, ProjectedFlow, RiskLimits, evaluate_shadow,
-    )
-
     pin = (manifest_sha256 if manifest_sha256 is not None else
            os.getenv("POROTA_FI_EVIDENCE_MANIFEST_SHA256", ""))
     if not pin:
@@ -154,6 +150,11 @@ def fixed_income_strategy_inputs(store, quote, decision_at, *, directory=None,
                     code if re.fullmatch(r"(?:FI_|IOL_)[A-Z0-9_]+", code)
                     else "FI_MODEL_INPUTS_UNAVAILABLE") from exc
         _fail("FI_EVIDENCE_RELEASE_PIN_MISSING")
+    # Only the separately reviewed, pinned issuer/OOS route binds this risk
+    # calculation. The default native liquidity route never even imports it.
+    from rc6_fixed_income_scenario_contract import ContractProof, ProjectedFlow, RiskLimits
+    from rc6_fixed_income_scenario_model import evaluate_indicative
+
     root = Path(directory if directory is not None else os.getenv(
         "POROTA_FI_EVIDENCE_DIRECTORY", str(Path(store.path).parent / "fixed-income-evidence")))
     try:
@@ -275,7 +276,7 @@ def fixed_income_strategy_inputs(store, quote, decision_at, *, directory=None,
         if not flows:
             _fail("FI_EVIDENCE_NO_FLOWS_IN_HOLDING_HORIZON")
         live_quote_sha = quote_sha256(quote)
-        scenario = evaluate_shadow(
+        scenario = evaluate_indicative(
             quote, proof, flows, RiskLimits(**receipt["risk_limits"]),
             quantity_vn=receipt["quantity_vn"], decision_at=decision_at,
             planned_exit_at=exit_at.isoformat(), exit_mode=exit_mode,

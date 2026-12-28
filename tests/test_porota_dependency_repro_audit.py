@@ -175,7 +175,7 @@ def test_rc6_runtime_and_archive_locks_preserve_pinned_transitives_without_ambie
         encoding="utf-8"
     )
     rows = requirement_rows(lock_text)
-    assert len(rows) == 153
+    assert len(rows) == 139
     assert all(row["exact_pin"] for row in rows)
     requirements = [Requirement(str(row["requirement"])) for row in rows]
     pins = {
@@ -191,8 +191,8 @@ def test_rc6_runtime_and_archive_locks_preserve_pinned_transitives_without_ambie
     assert all(row["exact_pin"] for row in archive_rows)
     archive = {canonicalize_name(req.name): next(iter(req.specifier)).version
                for row in archive_rows for req in (Requirement(str(row["requirement"])),)}
-    assert len(archive) == len(archive_rows) == 2
-    assert archive == {"ppi-client": "1.3.0", "signalrcoreppi": "0.9.2"}
+    assert len(archive) == len(archive_rows) == 3
+    assert archive == {"ppi-client": "1.3.0", "signalrcoreppi": "0.9.2", "requests-toolbelt": "1.0.0"}
     assert not (set(archive) & set(pins))
     runtime_report = _inspect_report([("pytest", "9.1.1", ["packaging>=22"]),
                                       ("packaging", "26.3", [])])

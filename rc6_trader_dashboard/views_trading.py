@@ -1,9 +1,10 @@
 """Family-specific fields never fall back to an equity signal."""
 from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, lookup, metric, notice, unverified, unknown_value
 from .projection import UNKNOWN, freshness, json_object
-from .datasets import PAPER_FAMILY_REASONS, shadow_rows, family_summary, paper_family_activity, family_catalog_counts
+from .datasets import PAPER_FAMILY_REASONS, family_summary, paper_family_activity, family_catalog_counts
 from .navigation import view_path
 from .catalog_controls import CATALOG_CLOCK_NOTE, PRIVATE_CIRCUITS, reference_family
+from rc6_reference_observation_status import is_observed_reference
 from .view_common import render_table, CATALOG, catalog_detail, OPPORTUNITIES, OPPORTUNITY_DETAIL
 
 FAMILY_GROUPS = {
@@ -22,8 +23,6 @@ FAMILY_DETAILS = {
     "cauciones": fields("metadata.settled_free_cash|Caja libre liquidada|money;metadata.rate|Tasa;metadata.tenor|Plazo;metadata.minimum|Mínimo verificado;metadata.step|Incremento verificado;metadata.costs|Costos|money;metadata.maturity|Vencimiento|time;metadata.opportunity_cost|Costo de oportunidad|money;metadata.sweep_state|Estado allocation/sweep|status;metadata.strategy_status|Estado de estrategia|status"),
     "tesoreria": fields("metadata.nav_clock|NAV clock|time;metadata.subscription_state|Suscripción|status;metadata.redemption_state|Rescate|status;metadata.liquidity_horizon|Horizonte de liquidez;metadata.strategy_status|Estado de estrategia|status"),
 }
-STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|count;catalog_variants|Variantes en catálogo|count")
-STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de aptitud|count;paused|Variantes con pausa explícita|count;catalog_as_of|Inventario de origen|datetime;readiness_as_of|Registro original de candidatos|datetime;inventory_labels|Etiquetas del inventario original;identity_controls|Control de identidad por familia;evaluated|Variantes distintas en el planificador|count;exit_priority|Variantes priorizadas por posición|count;signal_evaluated|Señales nativas evaluadas en selección|count;lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
 FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas según el registro original|count;"
                         "catalog_check|Control de identidad")
 FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;"
@@ -58,28 +57,8 @@ SCALPING_REASONS = {
 }
 
 
-def routing_options(page):
-    # The compact receipt has a producer inventory, not a local eligibility ledger.
-    optional = fields("catalog_count|Inventario del corte SHADOW|count;dispatch_count|Derivadas al motor|count;"
-                      "engine|Motor;cadence_class|Cadencia de observación;cadence_seconds|Cadencia (s)|number;"
-                      "deep_analysis_eligibility|Aptitud para análisis;reason_codes|Motivos;reason|Alcance;"
-                      "reference_evidence|Referencia;source|Fuente;schema|Versión del recibo")
-    columns = tuple(field for field in (*STRATEGIES, optional[0])
-                    if any(row.get(field.key) is not None for row in page.rows))
-
-    def published(row):
-        return tuple(field for field in (*STRATEGY_DETAIL, *optional[1:]) if row.get(field.key) is not None)
-
-    return dict(columns=columns, detail=published, aggregate=True, evidence=False,
-                note=(page.reason if page.state == "PARTIAL" else
-                      "Canal SHADOW experimental de observación. Las decisiones y posiciones del observer PAPER están en En Vivo."))
 
 
-def family_catalog_note(shadow):
-    if shadow.state == "AVAILABLE":
-        return "El corte SHADOW publicó el enrutamiento sin filas. Se muestra la aptitud del catálogo."
-    reason = PAGE_REASONS.get(shadow.reason, shadow.reason or "El corte SHADOW no acredita el enrutamiento por familia.")
-    return reason + " Se muestra la aptitud del catálogo."
 
 
 def prepare_catalog(page):
@@ -103,8 +82,8 @@ def contract_readiness(row):
     if reference_family(row.get("family")):
         # Scope never obscures a separately verified conflict/clock.
         identity_check = row.get("identity_check")
-        return ("Referencia SHADOW · sin admisión PAPER" +
-                (f" · {identity_check}" if identity_check and identity_check != "Observación SHADOW · sin admisión PAPER" else ""))
+        return ("Referencia de mercado · sin admisión PAPER" +
+                (f" · {identity_check}" if identity_check and identity_check != "Referencia de mercado · sin admisión PAPER" else ""))
     if row.get("identity_check"):
         return row["identity_check"]
     if row.get("iol_catalog_freshness") == "FRESH":
@@ -113,8 +92,8 @@ def contract_readiness(row):
         return "Confirmación de ficha IOL vencida"
     if row.get("iol_catalog_freshness") == "BLOCKED":
         return "Identidad de ficha observada con conflicto"
-    if status == "OBSERVED_SHADOW":
-        return "Ficha de observación SHADOW"
+    if is_observed_reference(status):
+        return "Ficha de referencia, sin admisión PAPER"
     if status == "STALE" or row.get("freshness") == "STALE":
         return "Ficha de catálogo vencida"
     if status != "AVAILABLE" or row.get("freshness") != "FRESH":
@@ -140,23 +119,21 @@ def reference_catalog_panel(p):
         links = " · ".join(f"<a href='/instrumentos?{e(urlencode({'family': label}))}'>{e(label)}</a>"
                            for label in labels)
         items.append(f"<li>{links} · {e(count_text)}. {e(PRIVATE_CIRCUITS[family])}</li>")
-    return ("<section class='panel'><h2>Referencias SHADOW fuera de las 10 familias PAPER</h2>"
+    return ("<section class='panel'><h2>Referencias de mercado fuera de las 10 familias PAPER</h2>"
             "<p>Estos inventarios no otorgan admisión ni se suman a las variantes de ejecución PAPER.</p>"
             "<ul>" + "".join(items) + "</ul></section>")
 
 
 def render_paper_family_status(p, destination, tab):
     path = view_path(destination, tab)
-    from .family_execution import execution_link, render_execution
-    if p.filters.get("family_view") == "motores":
-        return family_view_link(destination, tab, shadow=False) + render_execution(p, path)
     if p.filters.get("family_view") == "fuentes":
         from .family_sources import render_references
-        return family_view_link(destination, tab, shadow=False) + render_references(p, path)
+        return (f"<p><a class='button' href='{e(path)}'>Volver a seguimiento PAPER</a></p>"
+                + render_references(p, path))
     page = paper_family_activity(p)
-    sources = (f"<nav class='pager' aria-label='Detalle por familia'>{execution_link(path)}"
+    sources = (f"<nav class='pager' aria-label='Detalle por familia'>"
                f"<a class='button' href='{e(path)}?family_view=fuentes'>Fuentes por familia</a></nav>")
-    return family_view_link(destination, tab, shadow=True) + sources + render_table(
+    return sources + render_table(
         p, destination, tab, page, "Seguimiento PAPER por familia", PAPER_FAMILY,
         PAPER_FAMILY_DETAIL, aggregate=True, identity=False, evidence=False,
         note=" ".join((page.reason or "", CATALOG_CLOCK_NOTE,
@@ -165,12 +142,6 @@ def render_paper_family_status(p, destination, tab):
                        "En los circuitos especializados identifica el circuito o su último estado publicado."))) + reference_catalog_panel(p)
 
 
-def family_view_link(destination, tab, *, shadow):
-    href = view_path(destination, tab)
-    if shadow:
-        href += "?family_view=shadow"
-    label = "Ver observación SHADOW" if shadow else "Volver a seguimiento PAPER"
-    return f"<p class='source-line'><a class='button' href='{e(href)}'>{label}</a></p>"
 
 
 def scalping_evaluations(detail):
@@ -205,8 +176,6 @@ def scalping_status(p):
         cut += " · Selección base"
         if isinstance(cause, str) and cause in PAGE_REASONS:
             cut += ". " + PAGE_REASONS[cause]
-    elif priority == "SHADOW_SCALPING":
-        cut += " · Prioridad SHADOW"
     elif priority == "IOL_WEBSOCKET":
         cut += " · Prioridad WebSocket IOL"
     if detail.get("cycle_trigger") == "REST_CONFIRMATION":
@@ -286,7 +255,7 @@ def published_family_detail(row, tab=None):
 
 FCI_TICK_SQL = """SELECT event_at,source,
     CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END AS detail
-    FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+    FROM paper_events INDEXED BY idx_rc6_paper_event_type_at_jd
     WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1"""
 
 
@@ -658,17 +627,13 @@ def render(p, destination, tab):
             from .investment import investment_desk
             return investment_desk(p)
         portfolio = "<p><a class='button' href='/trading?inversion=cartera'>Cartera e inversión</a></p>"
-        iol = getattr(p, "market_provider", None) == "IOL_REST"
-        if iol and p.filters.get("family_view") != "shadow":
+        if getattr(p, "market_provider", None) == "IOL_REST":
             return portfolio + render_paper_family_status(p, destination, tab)
-        switch = portfolio + (family_view_link(destination, tab, shadow=False) if iol else "")
-        page = shadow_rows(p, "strategies")
-        if page.state not in {"AVAILABLE", "PARTIAL"} or page.total == 0:
-            return switch + notice(CATALOG_CLOCK_NOTE) + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
-                                FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
-        return switch + render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", **routing_options(page))
+        return portfolio + notice(CATALOG_CLOCK_NOTE) + render_table(
+            p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
+            FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True,
+            note="Falta acreditar el proveedor operativo PAPER; se muestra el catálogo.")
     if tab == "cauciones":
-        from .family_execution import execution_link
         decisions = p.filters.get("caucion_view") == "decisiones"
         selected = "decisiones" if decisions else "colocaciones"
         sweep = p.store.one("paper_caucion_cash_sweep_state")
@@ -690,7 +655,6 @@ def render(p, destination, tab):
                 + cards + notice("Cauciones simuladas: caja liquidada, tasa/plazo, reserva y riesgo se evalúan antes de colocar. "
                        "Un registro PAPER no acredita una orden ni una tasa ejecutable actual.")
                 + f"<nav class='pager' aria-label='Vistas de cauciones'>{links}</nav>"
-                + (execution_link("/trading", "CAUCIONES") if getattr(p, "market_provider", None) == "IOL_REST" else "")
                 + "<p class='source-line'>Catálogo y contrato · <a href='/instrumentos?family=CAUCIONES'>CAUCIONES</a> "
                   "· <a href='/instrumentos?family=CAUCION'>CAUCION</a>. " +
                   ("IOL REST aporta tasa, monto y plazo. El modelo PAPER mide la vigencia con el reloj de recepción local del libro."
@@ -747,11 +711,6 @@ def render(p, destination, tab):
             from .fund_movements import render_movements
             lead += render_movements(p, fund_paper_receipt(p))
             lead += fund_paper_status(p)
-        if tab in {"tesoreria", "renta-fija"}:
-            from .family_execution import execution_link
-            families = ("FCI",) if tab == "tesoreria" else ("BONOS", "LETRAS", "OBLIGACIONES")
-            lead += ("<nav class='pager' aria-label='Motores SHADOW'>" +
-                     "".join(execution_link("/trading", family) for family in families) + "</nav>")
         from .variant_evidence import add_variant_evidence
         add_variant_evidence(p, page, tab)
     receipts = (fields("routing_evidence|Estrategia y alcance de selección;"

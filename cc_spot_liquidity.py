@@ -6,7 +6,7 @@ supuesto del simulador; no demuestra un fill ni reposición reales en PPI.
 from decimal import Decimal
 import json
 
-from bl_candle_engine import fingerprint, stamp
+from rc6_receipt_primitives import fingerprint, stamp
 from bs_instrument_contracts import decimal_value, family_name
 
 

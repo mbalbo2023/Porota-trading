@@ -18,7 +18,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = ROOT / '.github/workflows/porota-deploy-v2-promote.yml'
+WORKFLOW = ROOT / '.github/workflows/porota-deploy-v2-promote-production.yml'
 CANDIDATE = 'a' * 40
 DEPLOY = 'b' * 40
 TREE = 'c' * 40

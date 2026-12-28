@@ -85,7 +85,7 @@ def test_iol_oauth_health_has_bounded_runtime_and_no_order_tool() -> None:
 
 
 def test_market_collector_remains_market_hours_only() -> None:
-    timer = (ROOT / "systemd/porota-iol-shadow-collector-rc6.timer").read_text()
+    timer = (ROOT / "systemd/porota-iol-observation-rc6.timer").read_text()
     assert "10:30..59:00 America/Argentina/Buenos_Aires" in timer
     assert "11..16:*:00 America/Argentina/Buenos_Aires" in timer
     assert "Persistent=false" in timer

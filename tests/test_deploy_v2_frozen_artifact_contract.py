@@ -25,8 +25,11 @@ def test_frozen_artifact_uses_exact_pr_head_and_cannot_be_skipped():
     assert "if:" not in contract_step
 
 
-def test_ready_for_review_retriggers_final_predeploy():
-    assert "types: [opened, synchronize, reopened, ready_for_review]" in WORKFLOW
+def test_pr_events_cannot_trigger_predeploy_and_bridge_is_held():
+    assert "workflow_dispatch:" in WORKFLOW
+    assert "pull_request:" not in WORKFLOW
+    assert "if: false" in WORKFLOW
+    assert "CANDIDATE_SHA: " + "$" + "{{ inputs.candidate_sha }}" in WORKFLOW
 
 
 def test_governed_pytest_isolated_from_runner_entrypoints():

@@ -132,10 +132,10 @@ def comparison(p, *, preview=False):
              "El escenario conserva el neto PAPER de las entradas coincidentes y excluye las omitidas. "
              "Las entradas nuevas sin ejecución quedan sin precio ni ganancia. No se simula reinversión.</p>"
              "<p>Las reconstrucciones aplican las reglas del cálculo posterior. Se identifican en el detalle. "
-             "Los perfiles SHADOW carecen de autoridad para enviar órdenes.</p>"
+             "Los perfiles contrafactuales de cierre carecen de autoridad para enviar órdenes.</p>"
              "<div class='metric-grid'>" + "".join(_summary(g) for g in report["summary"]) +
              "</div>" + details + "</section>")
-    page = Page("Cierre de aprendizaje PAPER · perfiles SHADOW", rows, total, "AVAILABLE", p.offset,
+    page = Page("Cierre de aprendizaje PAPER · perfiles contrafactuales", rows, total, "AVAILABLE", p.offset,
                 report["as_of"], empty_message="Sin decisiones comparables en esta selección. Revisá la cobertura del cierre.")
     columns = fields("variant|Variante;decision_at|Decisión ART|datetime;reference|Motor actual;"
                      "aggressive_label|Agresivo;balanced_label|Balanceado;conservative_label|Conservador")

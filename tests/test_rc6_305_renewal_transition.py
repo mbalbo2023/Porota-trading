@@ -15,7 +15,6 @@ import bv_paper_runtime as runtime
 import rc6_iol_market_gateway as gateway
 import rc6_operational_alerts as alerts
 from iol_rest_readonly_rc6 import IOLRestError
-from rc6_iol_depth_shadow import DepthShadow
 from rc6_iol_trade_stream import IOLTradeStreamPool
 from tests.test_rc6_299_iol_lifetime import NOW, owner
 from tests.test_rc6_iol_migration_offhost import GGAL, open_fixture_iol_gateway, register
@@ -39,8 +38,8 @@ def transition(tmp_path, tmp_path_factory):
         register(client, "exit_reader")
         rest = server._rest
         rest.owner_managed_auth = True
-        pool = server.trade_stream = IOLTradeStreamPool(rest.stream_bearer, clock=lambda: wire.now)
-        pool.depth_shadow = DepthShadow(timer=lambda: wire.now.timestamp())
+        pool = server.trade_stream = IOLTradeStreamPool(rest.stream_bearer, clock=lambda: wire.now,
+            monotonic_clock=lambda: wire.now.timestamp())
         server.refresh_scope(server.allowed, opened=(GGAL,), live_candidates=(GGAL,))
 
         def read(endpoint):
@@ -155,8 +154,8 @@ def test_only_unrelated_catalogue_misses_can_coexist_with_a_clean_transition(tra
     ("trade_coverage.protected_desired", 2), ("wire_budget.used_last_minute", 1),
     ("wire_budget.reserved_auth", 0), ("wire_usage", None),
     ("trade_stream_state", "SUBSCRIBED"), ("trade_coverage.pool_state", "DEGRADED"),
-    ("trade_coverage.depth_shadow.generation", True), ("trade_coverage.depth_shadow.generation", 2),
-    ("trade_coverage.depth_shadow.generation_ms", 0), ("trade_coverage.protected_subscribed", 1),
+    ("trade_coverage.bearer_generation", True), ("trade_coverage.bearer_generation", 2),
+    ("trade_coverage.bearer_generation_ms", 0), ("trade_coverage.protected_subscribed", 1),
     ("trade_coverage.degradation_reason", "IOL_WS_AUTH_REJECTED"),
     ("wire_budget.cooldown_seconds", 1), ("wire_budget.available_non_exit", 0),
     ("rate_limited_attempts", 1), ("wire_attempts", 3), ("wire_usage.attempts_last_minute", True),
@@ -206,7 +205,7 @@ def test_scanner_keeps_hold_and_incident_until_two_new_pairs(transition, tmp_pat
     monkeypatch.setattr(scanner.operations, "service_tick", lambda *_: None)
     monkeypatch.setattr(scanner, "_market_phase", lambda: "OPEN")
     monkeypatch.setattr(scanner, "_announce_phase", lambda *_: None)
-    monkeypatch.setattr(scanner, "_publish_economic_shadow_health", lambda *_: None)
+    monkeypatch.setattr(scanner, "_publish_economic_report_health", lambda *_: None)
     monkeypatch.setattr(scanner, "_refresh_iol_trade_before_dispatch", lambda *_, **__: None)
     broker = SimpleNamespace(on_quote=lambda *_, **__: None, settle_cauciones=lambda: None,
                              mark_equity=lambda *_: None, quote_max_age_seconds=30, trade_max_age_seconds=60)

@@ -119,7 +119,7 @@ def test_realized_gap_on_partial_sale_latches_even_when_the_remainder_recovers(p
 def test_same_bid_on_both_sides_of_midnight_does_not_create_a_tick_gap(partial_spot):
     from dataclasses import replace
     from bs_instrument_contracts import InstrumentContract
-    from rc6_spot_horizon import _net_bid_mark
+    from rc6_spot_carry import _net_bid_mark
 
     broker, p, _, sell = partial_spot(daily_loss_pct="1")
     grid = InstrumentContract(p["symbol"], p["asset_class"], p["currency"], p["market"],

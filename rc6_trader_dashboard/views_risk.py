@@ -76,50 +76,6 @@ def cash_receipts(p, destination, tab, balances):
                                    "La tabla muestra ventas del período elegido. El total de cobros a liquidar viene del ledger.")
 
 
-def event_risk_page(p):
-    cut = p.shadow
-    market = p.runtime.get("session_state")
-    phase = cut.get("report", {}).get("phase")
-    from co_market_sessions_hf6 import byma_paper_spot_open
-    calendar_open = byma_paper_spot_open(p.now)
-    live = p.shadow_fresh and calendar_open == (phase == "OPEN") and (market, phase) in {
-        ("MARKET_OPEN", "OPEN"), ("MARKET_CLOSED", "CLOSED"), ("PREOPEN", "PREOPEN")}
-    if not live:
-        cut = p.shadow_history
-    report = cut.get("report", {})
-    stamp = report.get("as_of")
-    source = "CURRENT.json · Event Risk " + ("vigente" if live else "histórico")
-    if not report:
-        return Page(source, reason="Sin generación SHADOW íntegra para Event Risk. " + str(cut.get("reason") or ""))
-    if age(stamp, p.now) is None:
-        return Page(source, reason="El reloj de la generación es futuro o carece de zona horaria.")
-    section = report.get("event_risk")
-    if isinstance(section, list):
-        section = {"rows": section}
-    if not isinstance(section, dict) or not isinstance(section.get("rows"), list):
-        return Page(source, as_of=stamp, reason="El corte no publicó un productor autorizado de Event Risk. GDELT está retirado.")
-    entries = section["rows"]
-    if not all(isinstance(row, dict) for row in entries):
-        return Page(source, as_of=stamp, reason="El productor publicó una lista de eventos con formato inválido.")
-    evidence_source = section.get("source") or "Sección event_risk de CURRENT.json"
-    rows = []
-    for item in entries:
-        event_at = item.get("as_of") or item.get("known_at") or item.get("published_at")
-        if event_at and (not utc_clock(event_at) or not utc_clock(stamp) or utc_clock(event_at) > utc_clock(stamp)):
-            return Page(source, as_of=stamp, reason="Un evento tiene un reloj inválido o posterior al corte que lo contiene.")
-        rows.append({**item, "as_of": event_at, "source": item.get("source") or evidence_source,
-                     "mode": "SHADOW", "decision_effect": "Observación sin autoridad de admisión",
-                     "cut_at": stamp, "entry_authority": False})
-    measured = section.get("total", len(rows))
-    if type(measured) is not int or measured < len(rows):
-        return Page(source, as_of=stamp, reason="El denominador publicado no concuerda con los eventos del corte.")
-    if not rows and (measured or section.get("state") in {"SOURCE_UNAVAILABLE", "NOT_PUBLISHED", "NO_VERIFICADO"}):
-        return Page(source, as_of=stamp, reason="La sección no publicó registros verificables en este corte.")
-    scope = f"{len(rows)} eventos disponibles sobre {measured} en el corte de {evidence_source}"
-    if not live:
-        scope += " · última generación histórica validada"
-    return Page(source, rows[p.offset:p.offset + 10], len(rows), "AVAILABLE", p.offset, stamp,
-                scope if rows else "", empty_message="0 eventos observados en la sección publicada · " + str(evidence_source))
 
 
 def exposure_breakdown(p, balance):
@@ -482,9 +438,4 @@ def render(p, destination, tab):
                                  "No suma las cauciones liquidadas de su ledger nativo ni mide el patrimonio completo. "
                                  "El promedio neto por cierre es histórico, no un pronóstico. El resultado de cierres no es drawdown patrimonial.") + (
                             "<p><a class='button' href='/analitica/contrafactuales?channel=rendimiento'>Consultar drawdown de cartera PAPER ARS · Rendimiento real</a></p>")
-    return render_table(p, destination, tab, event_risk_page(p), "Event Risk · observación SHADOW",
-                        fields("symbol|Identidad;mode|Canal|status;state|Evento|status;as_of|Reloj del evento|datetime;reason|Motivo"),
-                        fields("decision_effect|Efecto;source|Fuente;cut_at|Reloj del corte|datetime"),
-                        identity=False, evidence=False,
-                        note="El corte identificado por la fuente conserva su autoridad observacional.")
-
+    raise ValueError("Subview no disponible")

@@ -16,16 +16,17 @@ MANIFEST = ROOT / "requirements.lock.cp312-linux-amd64.json"
 
 
 class RuntimeDependencyProfileTest(TestCase):
-    def test_actual_runtime_manifest_has_153_pins_and_no_retired_sdk(self):
+    def test_actual_runtime_manifest_has_139_pins_and_no_retired_sdk_or_graph(self):
         receipt = wheelhouse.manifest(LOCK, MANIFEST)
         records = receipt["runtime"]
-        self.assertEqual(len(records), 153)
+        self.assertEqual(len(records), 139)
         self.assertTrue(wheelhouse.ARCHIVE_NAMES.isdisjoint(records))
+        self.assertTrue(wheelhouse.RETIRED_GRAPH_NAMES.isdisjoint(records))
         self.assertEqual(receipt["qualification_ancestor"], wheelhouse.QUALIFICATION_ANCESTOR)
         self.assertNotIn("qualification_artifact_id", receipt)
         self.assertNotIn("archive", receipt)
         self.assertNotIn("build_support", receipt)
-        self.assertEqual(len(wheelhouse._input_records(receipt, "runtime")), 154)
+        self.assertEqual(len(wheelhouse._input_records(receipt, "runtime")), 140)
         self.assertEqual({name for name, r in records.items() if r["kind"] != "wheel"}, {"ta", "msgpack"})
 
     def test_runtime_rejects_cross_profile_or_archive_inputs_even_if_count_matches(self):
@@ -39,10 +40,10 @@ class RuntimeDependencyProfileTest(TestCase):
             manifest.write_text(json.dumps(altered))
             with self.assertRaisesRegex(AssertionError, "ARCHIVE_INPUT_IN_RUNTIME"):
                 wheelhouse.manifest(LOCK, manifest)
-            # Swap two exact names to keep len=153. Neither archive name may
+            # Swap all archive names to keep len=139. No archive name may
             # enter runtime merely because the package count still matches.
             pins = wheelhouse.pins(LOCK)
-            for name in sorted(pins)[:2]:
+            for name in sorted(pins)[:len(wheelhouse.ARCHIVE_PINS)]:
                 del pins[name]
             pins.update(wheelhouse.ARCHIVE_PINS)
             lock = path / "lock.txt"

@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Iterable, Mapping
 from rc6_multisource_discovery import canonical_market, canonical_settlement
-from rc6_shadow_runtime.source_authority import source_rank
+from rc6_source_authority_contract import source_rank
 
 # All of these states are simulation-ready. They never authorize real money.
 READY_STATES = frozenset({
@@ -62,17 +62,28 @@ READINESS_FAMILIES = frozenset(CANONICAL_PAPER_FAMILIES | EXPLORATORY_FAMILIES |
                                SOURCE_CONTEXT_PARENTS.keys())
 
 
-def family_role(family):
+def active_family_role(family):
+    """Current classification only; exploratory references never grant entry."""
     family = normalize_family(family)
     if family in CANONICAL_PAPER_FAMILIES:
         return "CANONICAL_PAPER_FAMILY", family
     if family == "INDICES":
-        return "BENCHMARK_SHADOW_ONLY", None
+        return "BENCHMARK_REFERENCE_ONLY", None
     if family in EXPLORATORY_FAMILIES:
-        return "CROSS_BORDER_DISCOVERY_SHADOW", None
+        return "CROSS_BORDER_REFERENCE_ONLY", None
     if family in SOURCE_CONTEXT_PARENTS:
         return "SOURCE_SUBTYPE_OR_CONTEXT", SOURCE_CONTEXT_PARENTS[family]
     return "UNCLASSIFIED_FAIL_CLOSED", None
+
+
+def family_role(family):
+    """Historical schema-v2 projection; preserve exact report labels."""
+    role, parent = active_family_role(family)
+    if role == "BENCHMARK_REFERENCE_ONLY":
+        return "BENCHMARK_SHADOW_ONLY", parent
+    if role == "CROSS_BORDER_REFERENCE_ONLY":
+        return "CROSS_BORDER_DISCOVERY_SHADOW", parent
+    return role, parent
 
 def normalize_family(value: Any) -> str:
     text = str(value or "").strip().upper().replace("-", "_").replace(" ", "_")
@@ -194,7 +205,7 @@ def _observed_key(row: Mapping[str, Any]) -> tuple[str, str, str, str, str] | No
     return key if all(key) else None
 
 def evaluate(catalog: Iterable[Mapping[str, Any]] = (), iol_rows: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
-    """Return source/contract summaries; no automated PAPER promotion.
+    """Return historical schema-v2 source/contract summaries; no automated PAPER promotion.
 
     A missing IOL row is explicit pending evidence, never treated as green.
     The current operational universe is not reduced when complementary data is

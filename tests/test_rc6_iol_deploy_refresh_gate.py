@@ -180,9 +180,10 @@ sudo() {
 
 
 def test_collector_unit_is_bounded_observational_and_no_real_route():
-    unit = (Path(__file__).parents[1] / "systemd/porota-iol-shadow-collector-rc6.service").read_text()
+    unit = (Path(__file__).parents[1] / "systemd/porota-iol-observation-rc6.service").read_text()
     assert "Type=oneshot" in unit and "TimeoutStartSec=210s" in unit
-    assert "POROTA_IOL_SHADOW_MODE=OBSERVE_ONLY" in unit
+    launcher = (Path(__file__).parents[1] / "scripts/porota_rootless_jobs.py").read_text()
+    assert "POROTA_IOL_OBSERVATION_MODE=OBSERVE_ONLY" in launcher
     assert "ExecStart=/usr/bin/python3 /opt/porota-trading/scripts/rc6_source_cycle_dispatch.py" in unit
 
 

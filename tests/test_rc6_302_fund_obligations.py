@@ -7,7 +7,7 @@ import pytest
 
 import rc6_iol_family_reference as reference
 from scripts import porota_rootless_jobs as jobs
-from scripts import rc6_iol_shadow_collect as collector
+from scripts import rc6_iol_observation_collect as collector
 from tests.test_rc6_302_fci_eod import ATTEMPT, pending
 from tests.test_rc6_iol_migration_offhost import _scheduled_reference_clients, iol_gateway
 from tests.test_rc6_iol_native_fund_history import bar, setup_collector

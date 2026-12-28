@@ -9,11 +9,11 @@ import pytest
 from bs_instrument_contracts import FAMILIES
 from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
 from rc6_dynamic_universe.promotion import RuntimeCapacityController
-from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest, read_live_selection
-from rc6_shadow_runtime.daily_work import DailyWork
-from rc6_shadow_runtime.selection_measurements import DETAIL_ROWS, retain_live_receipt, selection_measurements
-from rc6_shadow_runtime.worker import durable_report_view, publish_closed_idle
-from rc6_trader_dashboard.datasets import open_capacity_gap, shadow_rows, family_catalog_counts
+from rc6_paper_evidence_files import EvidenceFiles
+from rc6_dynamic_universe.common import digest
+from rc6_paper_selection_measurements import DETAIL_ROWS, retain_live_receipt, selection_measurements
+from rc6_paper_selector_core import durable_report_view
+from rc6_trader_dashboard.datasets import open_capacity_gap, selection_rows, family_catalog_counts
 from rc6_paper_selection_contract import FILE as PAPER_FILE, root as paper_root, operational_report, envelope
 from rc6_paper_selection_reader import read_paper_operational_selection, paper_selection_source_identity
 from cg_paper_workspace import mark_new_database
@@ -59,34 +59,16 @@ def make_live(capacity, extra_exclusions=0):
     for engine in ("EQUITY_SPOT", "SCALPING"):
         telemetry = [{**row, "strategy": engine, "entry_authority": False, "pipeline": {"STRATEGY_ELIGIBLE": True}} for row in rows]
         if engine == "SCALPING":
-            telemetry[1]["signal_shadow"] = {"status": "OBSERVED_NATIVE_SIGNAL", "action": "BUY_CANDIDATE"}
-            telemetry[3]["signal_shadow"] = {"status": "OBSERVED_NATIVE_SIGNAL", "action": "HOLD"}
+            telemetry[1]["native_signal"] = {"status": "OBSERVED_NATIVE_SIGNAL", "action": "BUY_CANDIDATE"}
+            telemetry[3]["native_signal"] = {"status": "OBSERVED_NATIVE_SIGNAL", "action": "HOLD"}
         plans[engine] = {"phase": "OPEN", "telemetry": telemetry, "selected": KEYS[:2], "opened_priority": KEYS[:1],
                          "hot_count": 1, "warm_count": 0, "discovery_count": 2+extra_exclusions,
                          "capacity": capacity, "preopen_digest": "c"*64}
     policy = RuntimeCapacityController(environ={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"}).state(OPEN)
     report = {"as_of": OPEN.isoformat(), "engines": plans, "capacity_policy": policy,
-              "status": "SHADOW_OBSERVING", "phase": "OPEN", "mode": "SHADOW", "source_database_effect": "READ_ONLY",
+              "status": "OBSERVATION_PLAN_READY", "phase": "OPEN", "mode": "OBSERVE_ONLY", "source_database_effect": "READ_ONLY",
               "factual_execution": "NOT_CALLED", "real_routes": "NOT_CALLED", "real_orders_sent": 0, "provider_requests": 0}
     return durable_report_view(report, catalog_ready_count=len(rows)) | {"selection_measurements": selection_measurements(report)}
-
-
-def publish(root, live):
-    with EvidenceFiles(root) as files:
-        fingerprint = digest(live)
-        receipt = retain_live_receipt(files, live, fingerprint, SOURCE, TREE)
-        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": live, "sha256": fingerprint,
-                    "source_sha": SOURCE, "source_tree": TREE, "retained_receipt": receipt})
-    return receipt
-
-
-def paper_capacity(capacity):
-    out=dict(capacity)
-    if out.get("status")=="SHADOW_RECOMMENDATION":
-        out["status"]="PAPER_OPERATIONAL_CAPACITY"
-    if out.get("mode")=="SHADOW":
-        out["mode"]="PRODUCTION_PAPER"
-    return out
 
 
 def publish_paper(database, live):
@@ -122,37 +104,18 @@ def workspace(tmp_path, monkeypatch):
                        [(family, OPEN.isoformat()) for family in FAMILIES])
         db.execute("INSERT INTO candidate_identity_v2 VALUES('BONOS',1,'AVAILABLE',?)", (OPEN.isoformat(),))
         db.execute("INSERT INTO candidate_identity_v2 VALUES('OPCIONES',0,'PAUSED_EXPLICIT',?)", (OPEN.isoformat(),))
-    report = {"as_of": CLOSED.isoformat(), "phase": "CLOSED", "status": "SHADOW_OBSERVING",
-              "mode": "SHADOW", "real_orders_sent": 0, "real_routes": "NOT_CALLED"}
-    status = {**report, "report_digest": digest(report), "configuration_fingerprint": "e"*64}
-    with EvidenceFiles(root) as files:
-        files.write("status.json", status)
-        pointer = files.publish_generation(report, status)
-    assert publish_closed_idle(SimpleNamespace(files=EvidenceFiles(root)), CLOSED, pointer["generation_id"])
-    # 18:20 ART is before the canonical 18:23 postclose slot. Publish
-    # genuine independent liveness, not a newly fresh SHADOW generation.
-    DailyWork(root).park(CLOSED)
     return root, database
 
 
 def test_closed_archive_and_open_selection_share_one_verified_clock_per_request(workspace):
     root, database = workspace
     with Store(database, now=CLOSED) as store:
-        projection = Projection(store)
-        inactive = projection.shadow_worker()
-        assert inactive["state"] == "SHADOW_PARKED_NOT_DUE" and inactive["freshness"] == "FRESH"
-        assert inactive["reason"] == "POSTCLOSE_NOT_DUE"
-        assert datetime.fromisoformat(inactive["as_of"]) == CLOSED
-        assert inactive.get("last_success_at") is None
-        assert inactive["detail"]["aprendizaje_validado"] is False
-        assert inactive["detail"]["evidencia_mercado_renovada"] is False
-        assert projection.shadow_fresh is False
-        assert projection.shadow_history["report"]["as_of"] == CLOSED.isoformat()
+        assert not hasattr(Projection(store), "shadow_worker")
+        assert Projection(store).counts()["HOT"] is None
     live = make_live(iol_capacity(), DETAIL_ROWS)
-    publish(root, live)
     with Store(database, now=OPEN) as store:
         assert Projection(store).counts()["HOT"] is None
-        assert shadow_rows(Projection(store), "capacity").total is None
+        assert selection_rows(Projection(store), "capacity").total is None
     receipt = publish_paper(database, live)
     assert publish_paper(database, live) == receipt
     with Store(database, now=OPEN) as store:
@@ -161,10 +124,8 @@ def test_closed_archive_and_open_selection_share_one_verified_clock_per_request(
         assert worker["state"] == "PAPER_OPERATIONAL_SELECTION" and worker["real_orders_sent"] == 0
         assert worker["as_of"] == worker["last_success_at"] == OPEN.isoformat()
         assert worker["detail"]["autoridad_entrada"] is False
-        assert p.shadow_worker()["state"] == "SHADOW_IDLE_MARKET_CLOSED"
-        assert p.shadow_worker()["detail"]["hora_archivo"] == CLOSED.isoformat()
         assert worker["detail"]["recibo_selección"] == receipt
-        cr = shadow_rows(p, "capacity").rows[0]
+        cr = selection_rows(p, "capacity").rows[0]
         assert (cr["safe_capacity"], cr["hot"], cr["warm"]) == (3, 1, 0)
         assert "baseline_mode" not in cr and "baseline_limit" not in cr
         assert cr["evaluated"] == DETAIL_ROWS+4 and cr["retained"] == 2 and cr["exit_priority_count"] == 1
@@ -176,14 +137,14 @@ def test_closed_archive_and_open_selection_share_one_verified_clock_per_request(
         families = family_catalog_counts(p)
         assert set(families) == FAMILIES
         # A PAPER observation cut does not manufacture SHADOW family analytics.
-        assert shadow_rows(p,"strategies").state == "NO_VERIFICADO"
+        assert not hasattr(p,"shadow_worker")
         assert families["ETFS"]["catalog_variants"] == 1 and families["ETFS"]["ledger_rows"] == 0
         assert families["OPCIONES"]["paused"] == 1 and families["BONOS"]["ready"] == 1
         assert "evaluated" not in families["ACCIONES"]
-        exclusions = shadow_rows(p, "exclusions")
+        exclusions = selection_rows(p, "exclusions")
         assert exclusions.total == DETAIL_ROWS*2 and f"{(DETAIL_ROWS+2)*2} evaluaciones" in exclusions.reason
-        assert {r["symbol"] for r in exclusions.rows} - {r["symbol"] for r in shadow_rows(p, "opportunities").rows}
-        held = next(r for r in shadow_rows(p, "opportunities").rows if r["symbol"] == "HELD")
+        assert {r["symbol"] for r in exclusions.rows} - {r["symbol"] for r in selection_rows(p, "opportunities").rows}
+        held = next(r for r in selection_rows(p, "opportunities").rows if r["symbol"] == "HELD")
         assert "posición abierta" in held["priority_kind"] and held["entry_authority"] is False
         assert "evaluaciones con motivos" in render(p, BY_KEY["universo"], "excluidos")
         with EvidenceFiles(paper_root(database)) as files:
@@ -218,7 +179,7 @@ def test_missing_archive_current_live_expiry_failure_and_last_success(workspace,
             stop.set()
             raise sqlite3.OperationalError("synthetic failure")
 
-    monkeypatch.setattr(worker, "ShadowRuntime", lambda *args, **kwargs: FailedSelector())
+    monkeypatch.setattr(worker, "PaperSelectionCore", lambda *args, **kwargs: FailedSelector())
     monkeypatch.setattr(worker.os, "nice", lambda n: None)
     failed_at = OPEN+timedelta(seconds=30)
     worker.run_worker(database, stop, clock_fn=lambda: failed_at)
@@ -239,7 +200,7 @@ def test_missing_archive_current_live_expiry_failure_and_last_success(workspace,
 
 def test_measured_empty_exclusions_stale_rejected_and_future_capacity(workspace):
     root, database = workspace
-    cap = paper_capacity(iol_capacity())
+    cap = iol_capacity()
     p = SimpleNamespace(now=OPEN)
     plan = {"phase": "OPEN"}
     assert not open_capacity_gap(p, plan, cap)
@@ -249,14 +210,14 @@ def test_measured_empty_exclusions_stale_rejected_and_future_capacity(workspace)
     assert "requiere tres ciclos completos" in open_capacity_gap(p, plan, rejected)
     assert open_capacity_gap(p, plan, {**cap, "evidence_digest": "invalid"})
     with Store(database, now=OPEN) as store:
-        assert shadow_rows(Projection(store), "exclusions").total is None
+        assert selection_rows(Projection(store), "exclusions").total is None
         live = make_live(cap)
         for item in live["engines"].values():
             item["telemetry"] = []
             item["selected"] = item["opened_priority"] = []
         live["selection_measurements"] = selection_measurements(live)
         publish_paper(database, live)
-        result = shadow_rows(Projection(store), "exclusions")
+        result = selection_rows(Projection(store), "exclusions")
         assert result.total == 0 and result.state == "AVAILABLE" and "0 evaluaciones con motivos sobre 0" in result.reason
 
 
@@ -266,7 +227,7 @@ def test_capacity_drawer_keeps_scanner_and_paper_worker_receipts_when_open_is_bl
     root, database = workspace
     observed_at = (OPEN - timedelta(minutes=18)).isoformat()
     heartbeat = (OPEN - timedelta(seconds=2)).isoformat()
-    rejected = {"source": "IOL_REST", "status": "NO_VERIFICADO", "safe_limit": 0,
+    rejected = {"source": "IOL_REST", "status": "NO_VERIFICADO", "mode": "PRODUCTION_PAPER", "safe_limit": 0,
                 "reason_codes": ["IOL_CAPACITY_BUDGET_UNVERIFIED"], "observation": {
                     "observed_at": observed_at, "completed_cycles": 3, "latest_pair_count": 1,
                     "scanner_batch_limit": 0, "calls_per_minute": 120, "planned_exit_calls": 96,
@@ -279,7 +240,7 @@ def test_capacity_drawer_keeps_scanner_and_paper_worker_receipts_when_open_is_bl
                            (heartbeat, "RUNNING", 24, 24, json.dumps({"evaluated": [KEYS[0]]})))
     with Store(database, now=OPEN) as store:
         p = Projection(store)
-        rows = {row["engine"]: row for row in shadow_rows(p, "capacity").rows}
+        rows = {row["engine"]: row for row in selection_rows(p, "capacity").rows}
         equity, scalp = rows["EQUITY_SPOT"], rows["SCALPING"]
         assert "paper_worker" not in equity
         assert scalp["paper_worker"]["state"] == "RUNNING" and scalp["paper_worker"]["as_of"] == heartbeat
@@ -303,14 +264,14 @@ def test_universe_shows_catalog_denominator_and_explains_held_market_filters(wor
     from bs4 import BeautifulSoup
 
     root, database = workspace
-    capacity = {"source": "IOL_REST", "status": "NO_VERIFICADO", "safe_limit": 0,
+    capacity = {"source": "IOL_REST", "status": "NO_VERIFICADO", "mode": "PRODUCTION_PAPER", "safe_limit": 0,
                 "reason_codes": ["IOL_CAPACITY_RATE_CONTROL_UNVERIFIED"]}
     live = make_live(capacity)
     for plan in live["engines"].values():
         plan.update(selected=[], opened_priority=[], hot_count=0, warm_count=0)
         for row in plan["telemetry"]:
             row.update(state="DISCOVERY", prospective_hot=False, exit_priority=False)
-            row.pop("signal_shadow", None)
+            row.pop("native_signal", None)
     live["selection_measurements"] = selection_measurements(live)
     # Production keeps measured counts, but the bounded PAPER publication
     # carries only selected/opened telemetry (none for this blocked plan).
@@ -354,7 +315,7 @@ def test_iol_capacity_describes_rotating_pairs_and_supplier_wait_independently_o
     destination = BY_KEY["en-vivo"]
     with Store(database, now=OPEN) as store:
         p = Projection(store)
-        rows = shadow_rows(p, "capacity").rows
+        rows = selection_rows(p, "capacity").rows
         header = render_shell(destination, "resumen", p, "")
         detail = render_live(p, destination, "capacidad")
     assert all(row["scanner"]["latest_pair_count"] == len(cases[-1]) for row in rows)
@@ -391,8 +352,7 @@ def test_system_evidence_binds_selector_clock_to_the_selection_receipt(workspace
     assert selector.select_one("[data-status='PAPER_OPERATIONAL_SELECTION']") is not None
     assert retained["sha256"] in selector.get_text()
     assert OPEN.isoformat() in str(selector) and CLOSED.isoformat() not in str(selector)
-    assert archive.select_one("[data-status='HISTORICAL_COHERENT_SHADOW']") is not None
-    assert CLOSED.isoformat() in str(archive) and OPEN.isoformat() not in str(archive)
+    assert archive is None
     with Store(database, now=OPEN + timedelta(seconds=121)) as store:
         expired = render_system(Projection(store), BY_KEY["sistema"], "evidencia")
     selector = BeautifulSoup(expired, "html.parser").select_one("#evidencia-selector-paper")
@@ -425,7 +385,7 @@ def test_scalping_drawer_shows_only_current_ws_scope_totals_and_preserves_cycle(
     with Store(database, now=OPEN) as store:
         p = Projection(store)
         html = render_live(p, BY_KEY["en-vivo"], "capacidad")
-        scalp = next(row for row in shadow_rows(p, "capacity").rows if row["engine"] == "SCALPING")
+        scalp = next(row for row in selection_rows(p, "capacity").rows if row["engine"] == "SCALPING")
     assert "Nuevos negocios WS muestreados en el ciclo</dt><dd>1</dd>" in html
     assert "Negocios muestreados pendientes al corte</dt><dd>2</dd>" in html
     if scenario in ("current", "partial"):
@@ -453,7 +413,7 @@ def test_capacity_drawer_omits_unbound_observations_and_legacy_limits(workspace,
     capacity = {**iol_capacity(), "observation": observation, "expires_at": OPEN.isoformat()}
     publish_paper(database, make_live(capacity))
     with Store(database, now=OPEN) as store:
-        row = shadow_rows(Projection(store), "capacity").rows[0]
+        row = selection_rows(Projection(store), "capacity").rows[0]
         assert reason in row["scanner"]["reason"]
         assert "latest_pair_count" not in row["scanner"] and row["safe_capacity"] is None
         assert row["capacity_pairs"] is None and row["capacity_cycles"] is None

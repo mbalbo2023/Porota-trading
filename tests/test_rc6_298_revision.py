@@ -5,16 +5,24 @@ import pytest
 
 from rc6_dynamic_universe.common import identity
 from rc6_dynamic_universe.orchestrator import UniverseOrchestrator
-from rc6_shadow_runtime import preopen, preopen_reference
-from rc6_shadow_runtime.worker import ShadowRuntime, session_context
-from tests.test_rc6_shadow_runtime_wiring import make_store, OPEN
+import rc6_paper_preopen as preopen
+import rc6_paper_preopen_reference as preopen_reference
+from rc6_paper_selector_core import PaperSelectionCore
+from rc6_observation_clock import session_context
+from rc6_paper_selection_contract import root
+
+def worker_root(tmp_path):
+    return root(tmp_path / "paper.db")
+from tests.rc6_paper_selector_fixtures import make_store, OPEN
 
 
 def _setup(tmp_path, monkeypatch):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
     store, catalog = make_store(tmp_path, count=2)
     def create():
-        return ShadowRuntime(store.path, evidence_root=tmp_path / "shadow", source_roots=[])
+        return PaperSelectionCore(store.path, source_roots=[])
     return create, catalog
 
 
@@ -35,15 +43,15 @@ def test_close_revised_on_existing_milestones_then_stable_across_open_restart(tm
     assert worker.tick(OPEN - timedelta(minutes=46))["preopen_file"] == original.name
     for minutes in (45, 20, 10):
         at = OPEN - timedelta(minutes=minutes)
-        fresh = create().tick(at, live_selection=(minutes == 10))
+        fresh = create().tick(at)
         assert fresh["preopen_file"] == f"preopen-2026-10-05-t{minutes}.json.gz"
         assert fresh["preopen_quality"]["knowledge_cutoff"] == at.isoformat()
         assert fresh["preopen_quality"]["morning_minutes"] == minutes
-        again = create().tick(at + timedelta(seconds=20), live_selection=(minutes == 10))
+        again = create().tick(at + timedelta(seconds=20))
         assert again["preopen_file"] == fresh["preopen_file"]
         assert all(p["preopen_digest"] == again["engines"][k]["preopen_digest"]
                    for k, p in fresh["engines"].items())
-    after = create().tick(OPEN, live_selection=True)
+    after = create().tick(OPEN)
     assert after["preopen_file"] == fresh["preopen_file"]
     assert after["provider_requests"] == after["real_orders_sent"] == 0
     assert original.read_bytes() == old
@@ -54,9 +62,9 @@ def test_no_morning_retrofit_at_open(tmp_path, monkeypatch):
     create, _ = _setup(tmp_path, monkeypatch)
     previous = create().tick(OPEN - timedelta(hours=3))
     monkeypatch.setattr(preopen, "build_preopen_inputs", lambda *a, **k: pytest.fail("late rebuild"))
-    new = create().tick(OPEN, live_selection=True)
+    new = create().tick(OPEN)
     assert previous["preopen_file"] == new["preopen_file"]
-    assert not list((tmp_path / "shadow").glob("preopen-*-t*.json.gz"))
+    assert not list(worker_root(tmp_path).glob("preopen-*-t*.json.gz"))
 
 
 def test_degraded_retry_preserves_better_cut_and_does_not_loop(tmp_path, monkeypatch):
@@ -77,7 +85,7 @@ def test_degraded_retry_preserves_better_cut_and_does_not_loop(tmp_path, monkeyp
         r = create().tick(OPEN - timedelta(minutes=delta))
         assert r["preopen_file"] == original["preopen_file"]
     assert len(calls) == 2
-    assert list((tmp_path / "shadow").glob("preopen-*-t20-rejected.json"))
+    assert list(worker_root(tmp_path).glob("preopen-*-t20-rejected.json"))
 
 
 def test_reference_breaks_discovery_tie_only_and_keeps_missing_units(tmp_path, monkeypatch):
@@ -96,7 +104,7 @@ def test_reference_breaks_discovery_tie_only_and_keeps_missing_units(tmp_path, m
     match, = (row for row in frozen["payload"]["rows"] if "discovery_reference" in row)
     assert tuple(match["identity"]) == key and not match["tradeable"]
     assert "DEPTH_NO_VERIFICADO" in match["reason_codes"]
-    cap = dict(status="SHADOW_RECOMMENDATION", safe_limit=2,
+    cap = dict(status="PAPER_OPERATIONAL_CAPACITY", mode="PRODUCTION_PAPER", safe_limit=2,
                generated_at=OPEN.isoformat(), expires_at=(OPEN+timedelta(minutes=2)).isoformat())
     result = UniverseOrchestrator(catalog).plan(at=OPEN, session_open=OPEN, frozen=frozen,
               capacity=cap, market_provider="IOL_REST")

@@ -23,7 +23,6 @@ from zoneinfo import ZoneInfo
 
 
 SCHEMA = "rc6.a667.cold-failure-cause-readonly.v3"
-DATA = Path("/opt/porota-trading/data")
 COLD_PARTS = ("paper_v17", "artifacts", "observer_v17.db", "dynamic-shadow", "cold-audit")
 # Already-public source identities; none of their literal values leave the host.
 # These are distinct historical generations, NOT interchangeable candidates.
@@ -682,7 +681,7 @@ def _archive_diagnostic(data: Path, *, readonly: bool):
     return result
 
 
-def inspect(data: Path = DATA, *, readonly: bool = True):
+def inspect(data: Path, *, readonly: bool = True):
     now = datetime.now(timezone.utc)
     result = {
         "schema": SCHEMA, "generated_at_utc": now.isoformat(),
@@ -754,5 +753,15 @@ def inspect(data: Path = DATA, *, readonly: bool = True):
     return result
 
 
+def main() -> int:
+    # This incident workflow is retired. Retain the explicit-source reader
+    # for historical evidence fixtures, not a default physical host dispatch.
+    print(json.dumps({"schema": SCHEMA, "state": "NO_VERIFICADO",
+                      "reason": "RETIRED_HOST_ENTRYPOINT", "read_only": True,
+                      "mutations": 0, "provider_gets": 0, "orders_called": False},
+                     sort_keys=True, separators=(",", ":")))
+    return 2
+
+
 if __name__ == "__main__":
-    print(json.dumps(inspect(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+    raise SystemExit(main())

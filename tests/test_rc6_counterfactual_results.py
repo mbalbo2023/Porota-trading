@@ -10,7 +10,7 @@ import rc6_counterfactual_close as close
 import rc6_counterfactual_results as results
 from rc6_decision_evidence_report import _canonical_hash
 from rc6_dynamic_universe.common import digest
-from rc6_shadow_profiles import ENTRY_RECEIPT
+from rc6_counterfactual_profiles import DEFERRED_RECEIPT
 from test_rc6_counterfactual_close import FIRST, NOW, source, add
 from test_rc6_live_entry_profiles import spot, scalping
 from test_rc6_signal_comparison_278 import insert, paired_ledger
@@ -18,14 +18,13 @@ from test_rc6_signal_comparison_278 import insert, paired_ledger
 
 def legacy(payload):
     spot(payload)
-    payload["inputs_used"].pop(ENTRY_RECEIPT)
+    payload["inputs_used"].pop(DEFERRED_RECEIPT)
 
 
 def old_scalping():
     payload = scalping()
-    payload["inputs_used"].pop(ENTRY_RECEIPT)
+    payload["inputs_used"].pop(DEFERRED_RECEIPT)
     payload["decision"].pop("symbol")
-    payload["runtime"]["configuration_fingerprint"] = digest(results._parameters()["scalping_reconstruction"])
     return payload
 
 
@@ -37,7 +36,7 @@ def test_existing_manifest_backfills_once_without_changing_prior_evidence_or_rep
     path, db = source
     add(db, "historical", change=legacy)
     add(db, "native", change=spot)
-    insert(db, old_scalping())
+    insert(db, scalping())
     db.commit()
     previous = list(db.execute("SELECT * FROM decision_evidence_snapshots ORDER BY decision_key"))
     with monkeypatch.context() as old:
@@ -45,33 +44,26 @@ def test_existing_manifest_backfills_once_without_changing_prior_evidence_or_rep
         cut = close.materialize(at=NOW)
     assert results.read_page(as_of=NOW)["state"] == "NO_VERIFICADO"
     old_evidence = close.read_page(as_of=NOW,offset=0)
-    later = NOW + timedelta(hours=1)
-    assert close.materialize(at=later)["revision"] == cut["revision"] == 1
+    assert close.materialize(at=NOW)["daily_admission"] == "ALREADY_PUBLISHED"
     assert results.read_page(as_of=NOW)["state"] == "NO_VERIFICADO"
-    assert close.read_page(as_of=later,offset=0) == old_evidence
+    tomorrow = NOW + timedelta(days=1)
+    monkeypatch.setattr("rc6_counterfactual_profiles.evaluate_profiles",
+                        lambda *a, **kw: pytest.fail("prior signed cut was re-evaluated"))
+    close.materialize(at=tomorrow)
+    page = results.read_page(as_of=tomorrow, session=cut["session"])
+    assert close.read_page(as_of=NOW,offset=0) == old_evidence
     assert previous == list(db.execute("SELECT * FROM decision_evidence_snapshots ORDER BY decision_key"))
-    monkeypatch.setattr(results, "_signal", lambda *a:pytest.fail("reader or identical cut replayed inputs"))
-    close.materialize(at=later+timedelta(seconds=1))
-    page = results.read_page(as_of=later)
-    assert page["state"] == "HISTORICAL_OBSERVABLE"
-    assert page["manifest"] == cut["manifest"]
-    assert page["inspected"] == page["comparable"] == page["total"] == 3
-    assert page["reconstructed"] == 2 and page["native"] == 1
-    assert page["excluded"] == {}
+    assert page["state"] == "HISTORICAL_OBSERVABLE" and page["manifest"] == cut["manifest"]
+    assert page["inspected"] == 3 and page["comparable"] == page["total"] == 2
+    assert page["reconstructed"] == 2 and page["native"] == 0
+    assert sum(page["excluded"].values()) == 1
     rows = {r["decision_key"]:r for r in page["rows"]}
-    assert rows["native"]["origin"] == "NATIVE"
-    assert rows["historical"]["origin"] == "RECONSTRUCTED"
-    assert all(r["entry_authority"] is False for r in rows.values())
-    scalp = next(r for r in rows.values() if r["engine"]=="SCALPING")
-    assert scalp["symbol"] == "AMAT" and scalp["family"] == "CEDEARS"
-    totals = summaries(page)
-    assert totals["SPOT","aggressive","ARS"]["candidates"] == 2
-    assert totals["SPOT","aggressive","ARS"]["different"] == 2
-    assert totals["SPOT","aggressive","ARS"]["no_fill"] == 2
-    assert totals["SPOT","conservative","ARS"]["holds"] == 2
-    assert all(r["scenario_net"] is None and r["delta_net"] is None for r in totals.values())
-    with closing(sqlite3.connect(close._reports(path,None)/close.DB_NAME)) as ledger:
-        assert ledger.execute("SELECT count(*) FROM profile_result_cuts").fetchone()[0] == 1
+    assert "historical" not in rows
+    assert all(r["entry_authority"] is False for r in page["rows"])
+    assert next(r for r in rows.values() if r["engine"]=="SCALPING")["symbol"] == "AMAT"
+    assert all(r["scenario_net"] is None and r["delta_net"] is None for r in page["summary"])
+    monkeypatch.setattr(results, "_signal", lambda *a: pytest.fail("reader replayed inputs"))
+    assert results.read_page(as_of=tomorrow, session=cut["session"]) == page
 
 
 def test_hash_identity_clock_and_corrupt_native_receipt_are_not_backfilled(source):
@@ -79,7 +71,7 @@ def test_hash_identity_clock_and_corrupt_native_receipt_are_not_backfilled(sourc
     add(db, "hash", change=legacy, wrong_hash=True)
     def tampered(data):
         spot(data)
-        data["inputs_used"][ENTRY_RECEIPT]["entry_authority"]=True
+        data["inputs_used"][DEFERRED_RECEIPT]["entry_authority"]=True
     def future(data):
         legacy(data)
         data["quote_used"]["book_at"]=(FIRST+timedelta(seconds=1)).isoformat()
@@ -94,9 +86,9 @@ def test_hash_identity_clock_and_corrupt_native_receipt_are_not_backfilled(sourc
     page=results.read_page(as_of=NOW)
     assert page["inspected"] == 5 and page["total"] == 0 and page["summary"] == []
     assert sum(page["excluded"].values())==5
-    for reason in ("NATIVE_PROFILE_RECEIPT_INVALID","DECISION_HASH_MISMATCH","CONTRACT_IDENTITY_INCOMPLETE",
-                   "FUTURE_QUOTE_PROOF"):
-        assert page["excluded"][reason] == 1
+    for reason in ("DEFERRED_PROFILE_MANIFEST_INVALID","DECISION_HASH_MISMATCH","CONTRACT_IDENTITY_INCOMPLETE",
+                   "DECISION_INPUT_AFTER_DECISION"):
+        assert page["excluded"].get(reason) == 1, page["excluded"]
     assert any("AFTER" in key for key in page["excluded"])
 
 
@@ -106,16 +98,22 @@ def test_verified_fill_is_ranked_first_and_only_reconciled_lot_has_net(source,sc
     paired_ledger(db,scalp=scalp)
     if old:
         original=json.loads(db.execute("SELECT payload_json FROM decision_evidence_snapshots WHERE decision_key='spot'").fetchone()[0])
-        original["inputs_used"].pop(ENTRY_RECEIPT)
+        original["inputs_used"].pop(DEFERRED_RECEIPT)
         db.execute("UPDATE decision_evidence_snapshots SET payload_sha256=?,payload_json=? WHERE decision_key='spot'",
                    (_canonical_hash(original),json.dumps(original)))
-    add(db,"late-hold",at=FIRST+timedelta(hours=1),change=legacy)
+    add(db,"late-hold",at=FIRST+timedelta(hours=1),change=spot)
     db.commit()
     close.materialize(at=NOW)
     page=results.read_page(as_of=NOW,limit=1)
-    assert page["inspected"]==3 and page["total"]==2
+    assert page["inspected"]==3
+    if old:
+        assert page["total"] == 1
+        assert page["rows"][0]["decision_key"] == "late-hold"
+        assert page["rows"][0]["net_pnl"] is None
+        return
+    assert page["total"] == 2
     row=page["rows"][0]
-    assert row["paper_id"]=="PAPER-123" and row["net_pnl"]=="-12" and row["reconstructed"]==old
+    assert row["paper_id"]=="PAPER-123" and row["net_pnl"]=="-12" and row["reconstructed"] is True
     assert row["close_reason"]=="END_OF_DAY" and row["followup"]=="PAPER_CLOSED"
     totals=summaries(page)
     aggressive=totals[row["engine"],"aggressive","ARS"]
@@ -130,9 +128,9 @@ def test_currency_filters_do_not_credit_absent_trades_or_hide_excluded(source):
     _,db=source
     for n in range(13):
         def dollar(data):
-            legacy(data)
+            spot(data)
             data["quote_used"]["currency"]="USD_MEP"
-        add(db,str(n),change=dollar if n%2 else legacy)
+        add(db,str(n),change=dollar if n%2 else spot)
     add(db,"bad",wrong_hash=True)
     db.commit()
     close.materialize(at=NOW)
@@ -150,15 +148,18 @@ def test_currency_filters_do_not_credit_absent_trades_or_hide_excluded(source):
 
 def test_late_receipt_produces_separate_immutable_cut(source):
     _,db=source
-    add(db,"old",change=legacy)
+    add(db,"old",change=spot)
     db.commit()
     old=close.materialize(at=NOW)
     add(db,"late",change=spot)
     db.commit()
-    later=NOW+timedelta(seconds=2)
-    new=close.materialize(at=later)
-    assert results.read_page(as_of=later)["revision"]==new["revision"]==2
-    assert results.read_page(as_of=later,manifest=old["manifest"])["total"]==1
+    assert close.materialize(at=NOW)["daily_admission"] == "ALREADY_PUBLISHED"
+    tomorrow=NOW+timedelta(days=1)
+    new=close.materialize(at=tomorrow)
+    assert new["previous_session"]["revision"] == 2
+    page=results.read_page(as_of=tomorrow,session=old["session"])
+    assert page["revision"]==2 and page["total"]==2
+    assert results.read_page(as_of=tomorrow,manifest=old["manifest"],session=old["session"])["total"]==1
     assert results.read_page(as_of=NOW)["total"]==1
     assert results.read_page(as_of=NOW,revision=2)["state"]=="NO_VERIFICADO"
 
@@ -184,9 +185,9 @@ def test_workspace_id_cannot_be_replaced_even_with_same_inode(source):
 def test_exact_symbol_and_currency_filters_preserve_closed_first_order(source):
     _,db=source
     paired_ledger(db,scalp=False)
-    add(db,"later",at=FIRST+timedelta(hours=1),change=legacy)
+    add(db,"later",at=FIRST+timedelta(hours=1),change=spot)
     def other_listing(payload):
-        legacy(payload)
+        spot(payload)
         payload["quote_used"].update(symbol="GGALD",currency="USD_MEP")
         payload["decision"]["symbol"]="GGALD"
     add(db,"dollars",at=FIRST+timedelta(hours=2),change=other_listing)

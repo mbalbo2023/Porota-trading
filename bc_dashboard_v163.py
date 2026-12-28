@@ -28,7 +28,7 @@ MODERN_CSS = """
 <style id="porota-theme-v1633">
 :root{--bg:#f4f7fb;--surface:#fff;--surface2:#eef3f9;--text:#172033;--muted:#5d6b82;
 --line:#dce4ef;--brand:#2457d6;--brand2:#173b99;--ok:#177447;--warn:#966400;--bad:#b52b35;
---shadow:0 8px 24px rgba(23,32,51,.08);color-scheme:light}
+--card-depth:0 8px 24px rgba(23,32,51,.08);color-scheme:light}
 *{box-sizing:border-box}html{font-size:16px}body{margin:0!important;padding:0!important;max-width:none!important;
 font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif!important;background:var(--bg)!important;
 color:var(--text)!important;line-height:1.5}#porota-page-shell{width:min(1180px,calc(100% - 28px));margin:22px auto 48px}
@@ -40,7 +40,7 @@ white-space:nowrap}#porota-top-nav a:hover{background:var(--surface2)}a{color:va
 input:focus-visible{outline:3px solid #70a2ff;outline-offset:2px}.cont{max-width:none!important;margin:0!important;padding:0!important}
 h1{font-size:clamp(1.55rem,3vw,2.15rem)!important;letter-spacing:-.025em;margin:0 0 6px!important}h2{font-size:1.08rem!important;
 border:0!important;color:var(--text)!important}.sub,.chico{color:var(--muted)!important}.tarjeta,section,.card{background:var(--surface);
-border:1px solid var(--line)!important;border-radius:16px!important;padding:18px!important;box-shadow:var(--shadow);margin-bottom:16px}
+border:1px solid var(--line)!important;border-radius:16px!important;padding:18px!important;box-shadow:var(--card-depth);margin-bottom:16px}
 .banner{border-radius:14px!important;padding:14px 16px!important}.b-verde{background:#eaf8f0!important;border-color:#a9ddc0!important}
 .b-amarillo{background:#fff7df!important;border-color:#ead18a!important}.b-rojo{background:#fff0f1!important;border-color:#e7a8ad!important}
 table{display:block;width:100%!important;overflow-x:auto;border-collapse:separate!important;border-spacing:0;font-size:.91rem}

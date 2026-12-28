@@ -78,7 +78,7 @@ def make_broker(tmp_path, clock, *, filename="paper.sqlite", store=None):
         daily_loss_pct="2.5", daily_soft_stop_pct="1.5",
         participation="0.10", stop_loss_pct="0.02",
         clock_fn=lambda: clock[0], session_policy=None,
-        require_supervisor=False, ai_mode="OFF", economics_mode="SHADOW",
+        require_supervisor=False, ai_mode="OFF", economics_mode="REPORT_ONLY",
         quote_max_age_seconds=120, trade_max_age_seconds=900,
     )
 
@@ -420,12 +420,10 @@ def test_native_spot_admission_never_runs_observational_policy_sql_or_verdicts(t
     for name in ("expectancy", "regime"):
         gate = assertion["gates"][name]
         assert (gate["state"], gate["would_block"], gate["execute_block"]) == ("DEFERRED_POSTCLOSE", None, False)
-    from et_shadow_learning_rc6 import _policy_would_block
     from rc6_trader_dashboard.counterfactuals import _would_block
-    for consumer in (_policy_would_block, _would_block):
-        assert consumer(detail, "EXPECTANCY") is None
-        assert consumer(detail, "MARKET_REGIME") is None
-        assert consumer(detail, "SECTOR_CONCENTRATION") is False
+    assert _would_block(detail, "EXPECTANCY") is None
+    assert _would_block(detail, "MARKET_REGIME") is None
+    assert _would_block(detail, "SECTOR_CONCENTRATION") is False
     request = assertion["deferred_observations"]
     assert request["as_of"] == START and request["candidate"]["symbol"] == "GGAL"
     assert request["source_cut_status"] == "NO_VERIFICADO"
@@ -479,10 +477,36 @@ def test_native_binding_sector_failure_still_vetoes_and_invalid_authority_fails_
     assert "POLICY_AUTHORITY_CONFIG_INVALID" in detail["policy_error"]
 
 
+@pytest.mark.parametrize("env", [policy.EXPECTANCY_ENV, policy.REGIME_ENV, policy.SECTOR_ENV])
+@pytest.mark.parametrize("old_or_invalid", ["SHADOW", "INVALID"])
+def test_retired_or_invalid_gate_authority_never_silently_defers_native_admission(
+        tmp_path, monkeypatch, env, old_or_invalid):
+    import es_policy_context_rc6 as context
+    monkeypatch.setenv(env, old_or_invalid)
+    broker = make_broker(tmp_path, [START])
+    with pytest.raises(ValueError, match="POLICY_AUTHORITY_CONFIG_INVALID"):
+        policy.evaluate(sectors={"groups": []}, candidate_sector="ENERGY")
+    with pytest.raises(ValueError, match="POLICY_AUTHORITY_CONFIG_INVALID"):
+        context.admission_modes()
+    supplied = {"expectancy": "OBSERVATION_ONLY", "regime": "ALERT_ONLY",
+                "sector_concentration": "BINDING", "sector_limit": 2}
+    supplied[{policy.EXPECTANCY_ENV: "expectancy", policy.REGIME_ENV: "regime",
+              policy.SECTOR_ENV: "sector_concentration"}[env]] = old_or_invalid
+    from types import SimpleNamespace
+    with pytest.raises(ValueError, match="POLICY_AUTHORITY_CONFIG_INVALID"):
+        context.admission_evaluation(
+            SimpleNamespace(connect=lambda: pytest.fail("invalid authority touched SQLite")),
+            at=START, candidate={"symbol": "GGAL"}, modes=supplied)
+    result, detail = admit(broker, spot_quote())
+    assert result[:2] == (False, "POLICY_CONTEXT_UNAVAILABLE_BINDING")
+    assert "POLICY_AUTHORITY_CONFIG_INVALID" in detail["policy_error"]
+    assert not broker.store.open_positions()
+
+
 def test_all_nonbinding_policies_need_no_sql_and_are_not_pass_votes(monkeypatch):
     import es_policy_context_rc6 as context
     from types import SimpleNamespace
-    monkeypatch.setenv("PAPER_EXPECTANCY_POLICY", "SHADOW")
+    monkeypatch.setenv("PAPER_EXPECTANCY_POLICY", "OBSERVATION_ONLY")
     monkeypatch.setenv("PAPER_MARKET_REGIME_POLICY", "OFF")
     monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
     store = SimpleNamespace(connect=lambda: pytest.fail("nonbinding policies touched SQLite"))

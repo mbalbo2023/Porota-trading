@@ -216,7 +216,7 @@ class A228ScalpingReplayTests(unittest.TestCase):
             selection=lambda *_args, **_kwargs: {"dynamic": True, "selected": forced})
         dynamic, _, _, detail = scalping.select_runtime_batch(
             self.store, limit=8, at=AT, controller=controller)
-        self.assertTrue(detail["dynamic"])
+        self.assertFalse(detail["dynamic"])
         self.assertEqual({scalping._identity(row) for row in dynamic}, identities)
 
     def test_purged_synthetic_oos_split_is_reproducible_not_authority(self):

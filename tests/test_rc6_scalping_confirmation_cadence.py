@@ -123,7 +123,7 @@ def test_each_new_scoped_confirmation_wakes_a_mature_window_before_next_batch(tm
 
 def test_worker_applies_iol_paper_cap_to_whole_selection_and_recovers_baseline(tmp_path, monkeypatch):
     from rc6_dynamic_universe import iol_capacity
-    from rc6_shadow_runtime.persistence import EvidenceFiles
+    from rc6_paper_evidence_files import EvidenceFiles
     from rc6_paper_selection_contract import FILE, root, ledger_source_identity, operational_report, envelope
 
     store = PaperStore(tmp_path / "live-selection.sqlite")
@@ -197,7 +197,7 @@ def test_worker_applies_iol_paper_cap_to_whole_selection_and_recovers_baseline(t
         engine = {"capacity": capacity, "phase": "OPEN", "preopen_digest": "a" * 64,
                   "selected": [paper_key] if elapsed != 60 else [], "opened_priority": [],
                   "telemetry": [hot] if elapsed != 60 else []}
-        report = {"mode": "SHADOW", "status": "SHADOW_OBSERVING", "phase": "OPEN", "as_of": as_of.isoformat(),
+        report = {"mode": "OBSERVE_ONLY", "status": "OBSERVATION_PLAN_READY", "phase": "OPEN", "as_of": as_of.isoformat(),
                   "session": as_of.date().isoformat(), "production_limits_modified": False,
                   "source_identity": ledger_source_identity(store.path), "runtime_configuration": "c"*64,
                   "real_orders_sent": 0, "real_routes": "NOT_CALLED", "source_database_effect": "READ_ONLY",

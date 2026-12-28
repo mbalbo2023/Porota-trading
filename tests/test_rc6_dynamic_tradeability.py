@@ -1,4 +1,4 @@
-"""Regression contracts for causal, grouped SHADOW attention discovery."""
+"""Regression contracts for causal, grouped observation attention discovery."""
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -326,15 +326,22 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(report["rejected_inputs"]["observations"]["FAMILY_IDENTITY_MISMATCH"], 2)
 
 
-    def test_configuration_is_versioned_shadow_and_outputs_are_json_safe(self):
+    def test_configuration_is_versioned_observation_and_outputs_are_json_safe(self):
         first = ranking()
         second = ranking(config={"min_activity5": 0.9})
         self.assertNotEqual(first["config_fingerprint"], second["config_fingerprint"])
         self.assertEqual(first["real_orders_sent"], 0)
+        self.assertEqual(first["mode"], "OBSERVE_ONLY")
+        self.assertEqual(first["config"]["evaluation"], "OBSERVATION/OOS")
+        # Current freeze cannot turn a retired rank into a new native receipt.
+        # Prior immutable evidence stays byte-identical on read in its archive.
+        retired = {**first, "mode": "SHADOW"}
+        with self.assertRaisesRegex(ValueError, "OBSERVATION_PAPER_REQUIRED"):
+            freeze_preopen(retired, frozen_at=FROZEN, session_open=OPEN, capacity_fingerprint="capacity1")
         json.dumps(first, allow_nan=False)
-        with self.assertRaisesRegex(ValueError, "SHADOW_OOS_REQUIRED"):
+        with self.assertRaisesRegex(ValueError, "OBSERVATION_OOS_REQUIRED"):
             ranking(config={"evaluation": "PRODUCTION"})
-        with self.assertRaisesRegex(ValueError, "UNKNOWN_SHADOW_HYPOTHESIS"):
+        with self.assertRaisesRegex(ValueError, "UNKNOWN_OBSERVATION_HYPOTHESIS"):
             ranking(config={"profit_threshold": 0.9})
 
 

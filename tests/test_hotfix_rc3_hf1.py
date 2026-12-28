@@ -31,7 +31,9 @@ def test_selector_operativo_no_activa_ni_exige_gemini():
     assert "def observer_runtime_env" in source
     assert "observer_ai_env()" not in source
     assert "CRITICAL_DECISION_GATE" not in source
-    assert '"PAPER_AI_GATE_MODE": "OFF"' in source
+    from porota_mode_manager import PAPER_DEFAULTS
+    from rc6_runtime_default_contract import PAPER_DEFAULTS as defaults
+    assert PAPER_DEFAULTS is defaults and defaults["PAPER_AI_GATE_MODE"] == "OFF"
     # The retired mode wrapper must not publish a fake ACTIVE engine status.
     assert "RC6_LEGACY_MODE_MANAGER_DISABLED_USE_DEPLOY_V2" in source
     assert '"PYTHON_MATH_ENGINE": "ACTIVE"' not in source

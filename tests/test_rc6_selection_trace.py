@@ -7,12 +7,13 @@ from time import monotonic
 import pytest
 
 from rc6_dynamic_universe.common import digest
-from rc6_shadow_runtime import selection_measurements, selection_trace as trace
-from rc6_shadow_runtime.persistence import (
-    EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, read_live_selection,
-)
-from rc6_shadow_runtime.worker import ShadowRuntime, durable_report_view
-from tests.test_rc6_shadow_runtime_wiring import OPEN, PRE, make_store
+import rc6_paper_selection_measurements as selection_measurements
+import rc6_paper_selection_trace as trace
+from rc6_paper_evidence_files import EvidenceFiles
+from rc6_paper_selection_reader import read_paper_operational_selection as read_live_selection, STATE
+from rc6_paper_selection_contract import FILE as LIVE_SELECTION_FILE, envelope, operational_report
+from rc6_paper_selector_core import PaperSelectionCore, durable_report_view
+from tests.rc6_paper_selector_fixtures import OPEN, PRE, make_store
 
 
 SHA, TREE = "a" * 40, "b" * 40
@@ -27,9 +28,9 @@ def release(monkeypatch):
 
 
 def test_real_worker_after_commit_and_before_discard(tmp_path, monkeypatch):
+    tmp_path.mkdir()
     store, _ = make_store(tmp_path, count=29)
-    worker = ShadowRuntime(store.path, evidence_root=tmp_path / "dynamic-shadow",
-                           source_roots=[], spool_audit=True, defer_audit=True)
+    worker = PaperSelectionCore(store.path, source_roots=[])
     measured = selection_measurements.selection_measurements
     original = trace.publish
     captured = {}
@@ -40,15 +41,15 @@ def test_real_worker_after_commit_and_before_discard(tmp_path, monkeypatch):
 
     def check_commit(*args, **kwargs):
         live = read_live_selection(worker.root, as_of=OPEN)
-        assert live["state"] == "LIVE_SELECTION"
+        assert live["state"] == STATE
         captured["digest"] = live["pointer"]["generation_id"]
         return original(*args, **kwargs)
 
     monkeypatch.setattr(selection_measurements, "selection_measurements", record)
     monkeypatch.setattr(trace, "publish", check_commit)
-    worker.tick(PRE, live_selection=True)
+    worker.tick(PRE)
     assert not (worker.root / trace.DIRECTORY).exists()
-    live = worker.tick(OPEN, live_selection=True)
+    live = worker.tick(OPEN)
     assert read_live_selection(worker.root, as_of=OPEN)["report"] == live
     assert digest(live) == captured["digest"]
     result = trace.read(worker.root, as_of=OPEN, selection_digest=captured["digest"])
@@ -68,7 +69,7 @@ def test_real_worker_after_commit_and_before_discard(tmp_path, monkeypatch):
         raise OSError("unavailable")
     monkeypatch.setattr(trace, "publish", fail)
     later = OPEN + timedelta(seconds=30)
-    newer = worker.tick(later, live_selection=True)
+    newer = worker.tick(later)
     assert read_live_selection(worker.root, as_of=later)["report"] == newer
     assert trace.read(worker.root, as_of=later)["status"] == "NO_VERIFICADO"
 
@@ -91,23 +92,30 @@ def _cut(n=28):
                              exit_priority=i == 0, capacity_rejection=capacity, rejection_reason=reasons))
         plans[name] = dict(telemetry=rows, selected=keys[:2], opened_priority=keys[:1],
                            phase="OPEN", preopen_digest=digest(name), capacity={})
-    report = dict(as_of=OPEN.isoformat(), status="SHADOW_OBSERVING", phase="OPEN", mode="SHADOW",
+    report = dict(as_of=OPEN.isoformat(), status="OBSERVATION_PLAN_READY", phase="OPEN", mode="OBSERVE_ONLY",
                   engines=plans, source_database_effect="READ_ONLY", factual_execution="NOT_CALLED",
                   real_orders_sent=0, provider_requests=0, real_routes="NOT_CALLED")
     live = durable_report_view(report, catalog_ready_count=n)
     live["selection_measurements"] = selection_measurements.selection_measurements(report)
+    live.update(status="PAPER_SELECTION_OBSERVED", mode="PRODUCTION_PAPER", schema="rc6.paper-operational-selection.report.v1",
+                source_identity="c"*64, runtime_configuration="d"*64, session=OPEN.date().isoformat(),
+                selection_authority="OBSERVATION_PRIORITY_ONLY", entry_authority=False, production_limits_modified=False)
     return report, live
 
 
 def _live(files, live):
-    files.write(LIVE_SELECTION_FILE, dict(schema=LIVE_SELECTION_SCHEMA, report=live,
-                sha256=digest(live), source_sha=SHA, source_tree=TREE))
+    files.write(LIVE_SELECTION_FILE, envelope(live,{"status":"RETENTION_UNAVAILABLE"},source_sha=SHA,source_tree=TREE))
 
 
 def _publish(root, report, live, *, age=0, stop=None):
     with EvidenceFiles(root) as files:
         _live(files, live)
         trace.publish(files, report, live, digest(live), started=monotonic()-age, stop=stop)
+
+
+@pytest.fixture
+def tmp_path(tmp_path):
+    return tmp_path / "paper-operational-selection"
 
 
 @pytest.fixture
@@ -183,7 +191,7 @@ def test_current_clock_release_corruption_and_read_only(tmp_path, archived, monk
     target = archived.path(trace.FILE)
     target.write_bytes(target.read_bytes()[:-4])
     assert trace.read(tmp_path, as_of=OPEN)["status"] == "NO_VERIFICADO"
-    assert read_live_selection(tmp_path, as_of=OPEN)["state"] == "LIVE_SELECTION"
+    assert read_live_selection(tmp_path, as_of=OPEN)["state"] == STATE
 
 
 @pytest.mark.parametrize("kind", ["late", "shutdown", "disk", "duplicate", "different", "partial", "unsafe",
@@ -252,3 +260,88 @@ def test_default_catalogue_ceiling_uses_one_roster_and_bounded_pattern_vectors(t
     payload = EvidenceFiles(path.parent).read(trace.FILE)
     assert len(payload["identities"]) == 20000
     assert len(payload["plans"]["SCALPING"]["patterns"]) == 4
+
+
+def test_measurement_kernel_matches_frozen_source_measurements():
+    """Full frozen digests derived independently from 01393f96 and the V4 route contract.
+
+    Only route policy metadata changes; counts, samples and all other fields
+    remain exact. See RC6_323_IOL_ROUTING_POLICY_RCA_20261227.md for the
+    historical-source parity witness, not a rebaseline of active output.
+    """
+    from copy import deepcopy
+    from rc6_dynamic_universe import selection_measurement_contract as kernel
+
+    # One computation; historical imports keep the same callable, and receipt
+    # retention/trace remain independently owned by their original modules.
+    assert kernel.selection_measurements is selection_measurements.selection_measurements
+    assert kernel.DETAIL_ROWS == selection_measurements.DETAIL_ROWS
+    assert kernel.FIELDS == selection_measurements.FIELDS
+    assert kernel.SAMPLE_FIELDS == selection_measurements.SAMPLE_FIELDS
+    assert kernel._sample is selection_measurements._sample
+    report, live = _cut()
+    assert digest(live["selection_measurements"]) == "30cc326cc40732332bde23a1d5698a3213bc87ef5e0489f0f322ab472d4882a2"
+
+    row = report["engines"]["SCALPING"]["telemetry"][1]
+    row.update(pipeline={"STRATEGY_ELIGIBLE": True, "TRADEABLE": True, "SIGNAL_READY": True},
+               native_signal={"status": "OBSERVED_NATIVE_SIGNAL", "action": "BUY_CANDIDATE"},
+               revisit_seconds=30, achieved_revisit_seconds=31, promoted_at=report["as_of"])
+    row = report["engines"]["EQUITY_SPOT"]["telemetry"][2]
+    row.update(state="WARM", pipeline={"STRATEGY_ELIGIBLE": True}, demoted_at=report["as_of"])
+    missing = deepcopy(report)
+    missing["engines"].pop("SCALPING")
+    empty = {"as_of": report["as_of"], "engines": {}}
+    for item, expected, missing_plans in (
+        (report, "30f184dac907fd6067728688e3f245db7edd11a9c7ad052ce824a3c9594c2bec", []),
+        (missing, "35507421293c535e42ac3114c75f14e1d72b8779e1f5c37dd877343ee4d57557", ["SCALPING"]),
+        (empty, "168d9edd276b859d3acf81ed507cc72472d7e2d40651fbc5aa8727e75acbf153", ["EQUITY_SPOT", "SCALPING"]),
+    ):
+        before = deepcopy(item)
+        result = kernel.selection_measurements(item)
+        assert digest(result) == expected
+        assert result["missing_plans"] == missing_plans
+        assert result["entry_authority"] is False
+        for family in result["families"]:
+            assert family["policy_version"] == "RC6_FAMILY_OBSERVATION_POLICY_V4"
+            assert family["source_authority"] == "IOL_REST_EXACT_IDENTITY_REQUIRED; EXACT_IDENTITY_COMPLEMENTS_WITH_PROVENANCE"
+            assert family["entry_authority"] is False
+        equity = [family for family in result["families"]
+                  if family["family"] in {"ACCIONES", "CEDEARS", "ETFS"}]
+        assert len(equity) == 3
+        for family in equity:
+            assert family["status"] == family["strategy_status"] == "OBSERVE_ONLY"
+            assert family["deep_analysis_eligibility"] == "OBSERVATION_TRADEABILITY_CAPACITY_GATED"
+            assert family["entry_authority"] is False
+        assert item == before
+
+
+def test_historical_v3_receipt_is_not_relabelled_or_promoted(tmp_path, monkeypatch):
+    """A synthetic historical receipt preserves its old metadata and release binding."""
+    import json
+
+    _, live = _cut()
+    for family in live["selection_measurements"]["families"]:
+        family.pop("policy_version")
+        family["source_authority"] = "PPI_PRIMARY_IDENTITY_CONTRACT; EXACT_IDENTITY_COMPLEMENTS_WITH_PROVENANCE"
+    assert digest(live["selection_measurements"]) == "ee61d959f400acb424eae9a78c4061e76117897e3e484d1563297afaf38a4ea8"
+    root = tmp_path
+    root.mkdir()
+    old_sha, old_tree = "1" * 40, "2" * 40
+    with EvidenceFiles(root) as files:
+        files.write(LIVE_SELECTION_FILE, envelope(live, {"status": "RETENTION_UNAVAILABLE"},
+                                                 source_sha=old_sha, source_tree=old_tree))
+    path = root / LIVE_SELECTION_FILE
+    before = path.read_bytes()
+    monkeypatch.setenv("POROTA_BUILD_SHA", old_sha)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", old_tree)
+    result = read_live_selection(root, as_of=OPEN)
+    assert result["state"] == STATE
+    assert result["report"] == json.loads(json.dumps(live))
+    assert result["pointer"]["generation_id"] == digest(live)
+    monkeypatch.setenv("POROTA_BUILD_SHA", SHA)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", TREE)
+    result = read_live_selection(root, as_of=OPEN)
+    assert result["state"] == "NO_VERIFICADO"
+    assert result["reason"] == "PAPER_SELECTION_RELEASE_MISMATCH"
+    assert not result["report"]
+    assert path.read_bytes() == before

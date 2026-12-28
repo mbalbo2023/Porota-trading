@@ -11,7 +11,7 @@ import rc6_iol_family_reference as family
 from iol_mcp_readonly_adapter_rc6 import IOLMCPError, _json_from_mcp_body
 from rc6_iol_debt_nominals import read_simulation, valid_nominal_provenance
 from rc6_iol_debt_receipts import dated_reference, supplement
-from rc6_shadow_runtime import debt_execution as debt
+import rc6_fixed_income_paper_contract as debt
 
 CLOCK = "2026-12-12T17:19:08.681279+00:00"
 KEY = ("QATEST", "BONOS", "BYMA", "ARS", "A-24HS")
@@ -258,15 +258,6 @@ def test_unverified_or_conflicting_quote_lot_and_dirty_price_block_before_public
     assert family._fixed_contract(KEY[0], asset, analytics, simulation, quote) is None
 
 
-@pytest.mark.parametrize(("symbol", "ask", "gross"), [("T15E7", 157.73, "15.77"), ("BDC36", 166000, "16600.00")])
-def test_synthetic_following_session_book_never_sizes_a_case_from_the_calculator(symbol, ask, gross):
-    from tests.test_rc6_shadow_debt_execution import live, quote
-    at = datetime.fromisoformat("2026-12-14T15:00:00+00:00")
-    case = live(quote(symbol, at, ask * .9999, ask), at=at)
-    assert case["state"] == "OPEN" and case["detail"]["quantity_vn"] == "10"
-    assert case["detail"]["entry_gross"] == gross
-    assert case["evidence"]["entry_authority"] is False
-    assert case["evidence"]["broker_quantity_rule"] == "NO_VERIFICADO"
 
 
 @pytest.mark.parametrize(("text", "kind"), [

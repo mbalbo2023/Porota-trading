@@ -29,10 +29,15 @@ from bt_caucion_paper import (CaucionBook, init_schema as init_financial_schema,
 import cc_spot_liquidity as spot_liquidity
 import cd_spot_ledger as spot_ledger
 from rc6_operator_family_hold import paper_entry_hold_reason
+from rc6_sqlite_index_contract import (initialize_fresh_indexes, require_schema_owner_ready,
+                                       require_existing_database_ready)
+from rc6_market_quote_contract import D, Quote
+from rc6_runtime_default_contract import (ECONOMICS_REPORT_ONLY, PAPER_ECONOMIC_MODES, live_economics_mode)
+from rc6_quote_snapshot_read_contract import latest_quote_row, quote_from_snapshot
 from rc6_performance.lineage import trace_spot_signal, mark as mark_lineage, native_clock
 from rc6_performance.writer_timing import WriterTiming
 
-# PAPER/SHADOW scope covers every known family. Specialized families
+# PAPER scope covers every known family. Specialized families
 # still fail closed in decide/_open unless their own contract and simulator
 # requirements are satisfied. This flag never authorizes real money.
 OPERATIONAL_FAMILIES = frozenset(
@@ -131,122 +136,8 @@ def _iol_spot_signal(q):
     )
 
 
-def _inline_entry_shadow_enabled(q):
-    """Legacy/offline evaluation only; the native IOL PAPER path never learns."""
-    return not _iol_spot_signal(q)
-
-
-def _withheld_exit_shadow(q, at):
-    """Only a receipt of an unavailable learning result, never a signal.
-
-    The factual quote and EXIT gate proof are frozen in the existing native
-    decision snapshot. The counterfactual signal vector, specialized model
-    inputs and sector census at the veto were never frozen. Re-reading mutable
-    inputs after the veto cannot certify the same hypothetical decision.
-    """
-    missing = ["CAUSAL_SIGNAL_VECTOR_AT_VETO", "SPECIALIZED_MODEL_INPUTS_AT_VETO"]
-    if q.asset_class != "FUTUROS":
-        missing.extend(["SECTOR_CENSUS_AT_VETO", "RECOVERY_CORRELATION_INPUTS_AT_VETO"])
-    reason = "EXIT_WITHHELD_EXACT_CAUSAL_INPUTS_NOT_CAPTURED"
-    if q.metadata_source == "IOL_REST" and not q.iol_trade_evidence:
-        reason = "IOL_LAST_TRADE_EVIDENCE_MISSING"
-    return {"mode": "SHADOW", "entry_authority": False, "decision_effect": "NONE",
-            "state": "NO_VERIFICADO",
-            "evaluated_at": at.isoformat() if isinstance(at, datetime) else at, "reason": reason,
-            "evaluation_policy": "CLOSED_LEARNING_ONLY", "replay_state": "EXACT_REPLAY_UNAVAILABLE",
-            "factual_inputs": ["quote_used", "inputs_used.exit_admission"],
-            "missing_inputs": missing}
-
-
-def D(value, default="0") -> Decimal:
-    try:
-        result = Decimal(str(value))
-        return result if result.is_finite() else Decimal(default)
-    except Exception:
-        return Decimal(default)
-
-
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
-
-
-@dataclass(frozen=True)
-class Quote:
-    symbol: str
-    asset_class: str
-    settlement: str
-    last: Decimal
-    bid: Decimal
-    ask: Decimal
-    bid_size: Decimal
-    ask_size: Decimal
-    observed_at: str
-    contract: Optional[InstrumentContract] = None
-    currency: Optional[str] = None
-    market: Optional[str] = None
-    metadata_source: Optional[str] = None
-    opening_block_reason: str = ""
-    book_at: Optional[str] = None
-    trade_at: Optional[str] = None
-    last_kind: str = "UNKNOWN"
-    # Optional diagnostic SHA from a freshly CAPTURED native PPI Book1 event.
-    # Not a PPI signature or an admission authority.
-    ppi_book1_event_sha256: Optional[str] = None
-    ppi_native_rest_book: Optional[dict] = None
-    iol_trade_evidence: Optional[dict] = None
-    iol_native_rest_book: Optional[dict] = None
-    a3_book_evidence: Optional[dict] = None
-
-    def time_error(self, as_of, *, require_trade=False, max_age_seconds=120,
-                   max_trade_age_seconds=None):
-        """Validate native clocks or a separately qualified sequenced snapshot.
-
-        Un libro fresco sirve para salir aunque el último negocio sea antiguo.
-        Para una entrada por señal, también se exige último negocio fresco.
-        """
-        try:
-            at = utc_microseconds(as_of)
-            received = utc_microseconds(self.observed_at)
-            if not 0 <= at - received <= D(max_age_seconds) * 1_000_000:
-                return "RECEIPT_STALE_OR_FUTURE"
-            if self.metadata_source == "A3_VISOR_SEQUENCED":
-                from porota_mode_manager import PAPER_DEFAULTS
-                from rc6_futures_visor import book_clock_error
-
-                error = book_clock_error(
-                    vars(self), as_of, book_seconds=max_age_seconds,
-                    trade_seconds=(max_trade_age_seconds if max_trade_age_seconds is not None
-                                   else int(PAPER_DEFAULTS["PAPER_TRADE_MAX_AGE_SECONDS"])),
-                )
-                if error:
-                    return error
-            fields = [(self.book_at, "BOOK", max_age_seconds)]
-            if require_trade:
-                if self.last_kind != "TRADE":
-                    return "LAST_IS_NOT_A_TRADE"
-                fields.append((self.trade_at, "TRADE",
-                               max_age_seconds if max_trade_age_seconds is None
-                               else max_trade_age_seconds))
-            for value, label, allowed_age in fields:
-                if not value:
-                    return label + "_TIME_MISSING"
-                source_at = utc_microseconds(value)
-                if source_at > received or source_at > at:
-                    return label + "_TIME_FUTURE"
-                if at - source_at > D(allowed_age) * 1_000_000:
-                    return label + "_STALE"
-        except (ValueError, TypeError):
-            return "INVALID_OR_NAIVE_TIMESTAMP"
-        return ""
-
-    def monetary_identity(self):
-        currency = cash_currency(self.currency)
-        market = str(self.market or "").strip().upper()
-        if not market or market == "UNKNOWN":
-            raise ValueError("Falta mercado confirmado de la cotización")
-        if self.contract and (self.contract.currency != currency or self.contract.market != market):
-            raise ValueError("Moneda/mercado de la cotización contradice el contrato")
-        return currency, market
 
 
 def _evidence_safe(value, *, field_name=""):
@@ -273,53 +164,14 @@ def _evidence_safe(value, *, field_name=""):
 def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
                                ai: str, patrimonial: str, final: str,
                                reason: str, paper_id, detail: dict, *, action=None,
-                               score=None, include_iol=True) -> dict:
+                               score=None) -> dict:
     """Capture only the data already in-memory at the gate write point.
 
     The collector remains the sole owner of market ingestion.  This payload is
     deliberately local and contemporaneous: missing fields remain missing.
     """
     contract = asdict(q.contract) if q.contract is not None else None
-    # IOL is read only from its existing atomic cache.  This never invokes
-    # the collector, changes gates or changes the factual PAPER action.
-    # Native sequenced A3 futures have a distinct market and contract key;
-    # a symbol-only IOL spot cache is not a comparable observation. Preserve
-    # their exact A3 receipt below, without materializing that unrelated cache.
-    native_a3 = (include_iol and q.asset_class == "FUTUROS" and q.market == "A3"
-                 and q.metadata_source == "A3_VISOR_SEQUENCED")
-    if include_iol and not native_a3:
-        try:
-            from iol_shadow_decision_input_rc6 import read_for_decision
-            iol_input = read_for_decision(q.symbol)
-            if not isinstance(iol_input, dict):
-                raise TypeError("IOL_DECISION_INPUT_INVALID")
-        except Exception as exc:
-            iol_input = {
-                "source": "IOL_MCP",
-                "mode": "SHADOW_DUAL_EVALUATION",
-                "decision_effect": "NO_FACTUAL_BINDING",
-                "symbol": q.symbol,
-                "state": "UNAVAILABLE",
-                "quality": "UNKNOWN",
-                "freshness": "UNKNOWN",
-                "reason": "DECISION_INPUT_UNAVAILABLE:" + type(exc).__name__,
-                "coverage": {},
-            }
-    else:
-        iol_input = {
-            "source": "IOL_MCP",
-            "mode": "SHADOW_DUAL_EVALUATION",
-            "decision_effect": "NO_FACTUAL_BINDING",
-            "symbol": q.symbol,
-            "state": "NOT_CAPTURED",
-            "quality": "UNKNOWN",
-            "freshness": "UNKNOWN",
-            "reason": ("A3_NATIVE_FUTURES_IOL_CACHE_NOT_APPLICABLE" if native_a3 else
-                       "NON_CANDIDATE_DECISION_NO_IOL_CACHE_READ"),
-            "coverage": {},
-        }
     inputs_used = dict(detail) if isinstance(detail, dict) else {"detail": detail}
-    inputs_used["iol"] = iol_input
     lineage = inputs_used.get("performance_lineage") or {}
     return _evidence_safe({
         "schema": DECISION_EVIDENCE_SCHEMA,
@@ -374,7 +226,7 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
 
 def _insert_evidence_snapshot(connection, evidence: dict) -> str:
     """Insert once in the caller's existing transaction; never overwrite evidence."""
-    from rc6_shadow_profiles import defer_at_decision
+    from rc6_deferred_profile_capture_contract import defer_at_decision
     defer_at_decision(evidence)
     evidence_json = json.dumps(
         evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -396,7 +248,7 @@ def _atomic_admission_snapshot(q, features, paper_id, at, recorded_at, score, *,
            ("PAPER_FUTURE_FILL:" if financial_commit is not None else "PAPER_FILL:") + paper_id)
     evidence = _decision_evidence_payload(
         q, key, "APPROVE", "NOT_USED", "APPROVE", "OPENED_SIMULATED",
-        "ATOMIC_PAPER_ADMISSION", paper_id, features, action="BUY", score=score, include_iol=False)
+        "ATOMIC_PAPER_ADMISSION", paper_id, features, action="BUY", score=score)
     evidence.update(capture_phase="ATOMIC_PAPER_ADMISSION", native_decision_key=native_key,
                     captured_at=recorded_at, admission_at=at, entry_fill_recorded_at=recorded_at,
                     entry_fill_committed_at=None)
@@ -455,8 +307,11 @@ class PaperStore:
             self._ready_main_inode, self._ready_main_identity = validate_child_ready(
                 self._ready_main_path
             )
+            require_existing_database_ready(self._ready_main_path)
             return
         new_file = not os.path.exists(path)
+        if not new_file:
+            require_existing_database_ready(path)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         # Only the parent initializes or migrates schema before spawning workers.
         # SQLite's context manager commits or rolls back without closing.
@@ -527,6 +382,7 @@ class PaperStore:
 
     def init_db(self):
         with self.connect() as c:
+            require_schema_owner_ready(c, "PAPER")
             c.executescript("""
             CREATE TABLE IF NOT EXISTS observer_state(
               id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL,
@@ -542,8 +398,6 @@ class PaperStore:
               settlement TEXT NOT NULL, last TEXT NOT NULL, bid TEXT NOT NULL,
               ask TEXT NOT NULL, bid_size TEXT NOT NULL, ask_size TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS idx_snap_symbol ON market_snapshots(symbol,id);
-            CREATE INDEX IF NOT EXISTS idx_shadow_snapshot_observed_jd
-              ON market_snapshots(julianday(observed_at),id);
             CREATE TABLE IF NOT EXISTS iol_catalog_receipts(
               ticker TEXT NOT NULL, instrument_type TEXT NOT NULL, market TEXT NOT NULL,
               currency TEXT NOT NULL, settlement TEXT NOT NULL, asset_received_at TEXT NOT NULL,
@@ -578,8 +432,6 @@ class PaperStore:
               id INTEGER PRIMARY KEY AUTOINCREMENT, event_at TEXT NOT NULL,
               source TEXT NOT NULL, event_type TEXT NOT NULL, paper_id TEXT,
               detail TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS idx_shadow_event_type_at_jd
-              ON paper_events(event_type,julianday(event_at));
             CREATE TABLE IF NOT EXISTS paper_learning_samples(
               paper_id TEXT PRIMARY KEY, source TEXT NOT NULL, strategy_version TEXT NOT NULL,
               feature_timestamp TEXT NOT NULL, features_json TEXT NOT NULL,
@@ -595,11 +447,6 @@ class PaperStore:
             CREATE TABLE IF NOT EXISTS paper_valuation_quality(
               currency TEXT PRIMARY KEY, measured_at TEXT NOT NULL,
               state TEXT NOT NULL, stale_positions INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS ai_shadow_evaluations(
-              id INTEGER PRIMARY KEY AUTOINCREMENT, evaluated_at TEXT NOT NULL,
-              symbol TEXT NOT NULL, decision TEXT NOT NULL, score TEXT NOT NULL,
-              veto_risk INTEGER NOT NULL, reason TEXT NOT NULL, model TEXT NOT NULL,
-              input_json TEXT NOT NULL, raw_json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS http_audit(
               id INTEGER PRIMARY KEY AUTOINCREMENT, happened_at TEXT NOT NULL,
               method TEXT NOT NULL, path TEXT NOT NULL, result TEXT NOT NULL);
@@ -623,6 +470,7 @@ class PaperStore:
             INSERT OR IGNORE INTO observer_state(id,mode,process_state,session_state,ppi_auth)
               VALUES(1,'PRODUCTION_PAPER','STOPPED','UNKNOWN','NOT_ATTEMPTED');
             """)
+            initialize_fresh_indexes(c, "PAPER")
             # No reinterpretar históricos: los fills anteriores gastaron la
             # caja ARS del motor viejo. Se etiqueta esa suposición explícita.
             c.execute("BEGIN IMMEDIATE")
@@ -888,34 +736,8 @@ class PaperStore:
                           (now_iso(), SOURCE, "IOL_EXIT_BOOK_PERSISTED", paper_id,
                            json.dumps(receipt, separators=(",", ":"), allow_nan=False)))
 
-    @staticmethod
-    def latest_quote_row(connection, position):
-        identity = tuple(position.get(k) for k in
-                         ("symbol", "asset_class", "settlement", "currency", "market"))
-        if any(not value or value == "UNKNOWN" for value in identity):
-            return None
-        # La última respuesta recibida gana: una respuesta vacía/no válida no
-        # permite rescatar silenciosamente una punta anterior que ya desapareció.
-        return connection.execute("""SELECT * FROM market_snapshots WHERE symbol=? AND asset_class=?
-              AND settlement=? AND currency=? AND market=? ORDER BY id DESC LIMIT 1""",
-              identity).fetchone()
-
-    @staticmethod
-    def quote_from_snapshot(row):
-        if not row:
-            return None
-        values = dict(row)
-        spec = json.loads(values["contract_json"]) if values["contract_json"] else None
-        return Quote(**{k: values[k] for k in ("symbol", "asset_class", "settlement", "observed_at", "currency", "market",
-                                             "book_at", "trade_at", "last_kind", "metadata_source", "opening_block_reason")},
-                     **{k: D(values[k]) for k in ("last", "bid", "ask", "bid_size", "ask_size")},
-                     contract=InstrumentContract(**spec) if spec is not None else None,
-                     ppi_native_rest_book=json.loads(values["ppi_native_rest_book"])
-                     if values.get("ppi_native_rest_book") else None,
-                     iol_trade_evidence=json.loads(values["iol_trade_evidence"])
-                     if values.get("iol_trade_evidence") else None,
-                     iol_native_rest_book=json.loads(values["iol_native_rest_book"])
-                     if values.get("iol_native_rest_book") else None)
+    latest_quote_row = staticmethod(latest_quote_row)
+    quote_from_snapshot = staticmethod(quote_from_snapshot)
 
     def latest_quote(self, position):
         with closing(self.connect()) as c, c:
@@ -1220,13 +1042,11 @@ class PaperStore:
             # untrusted; preserve decision, strip the fabricated provenance.
             features.pop("ppi_book1_event_sha256", None)
             features["ppi_book1_provenance_state"] = "CLAIM_UNBOUND_HOLD"
-        # Read the observational cache before taking SQLite's writer lock.
-        # The decision and its immutable evidence still commit together.
+        # The decision and its immutable factual evidence commit together.
         action_code = str(action or "").upper()
         # An explicit operator pause is a pre-signal rejection, not a native
-        # signal/SHADOW experiment. Keep the factual quote and immutable HOLD
-        # receipt, but do not load/materialize an unrelated observational cache
-        # for a calculation which was never authorized or performed.
+        # signal evaluation. Keep the factual quote and immutable HOLD
+        # receipt without creating a signal vector which was never evaluated.
         operator_pre_signal_hold = (
             action_code == "HOLD" and reason == "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM"
             and isinstance(features, dict)
@@ -1238,7 +1058,7 @@ class PaperStore:
             evidence = _decision_evidence_payload(
                 q, key, "NOT_CANDIDATE", "NOT_USED", "NOT_EVALUATED",
                 action_code, reason, None, features,
-                action=action_code, score=score, include_iol=True)
+                action=action_code, score=score)
         try:
             with closing(self.connect()) as c, c:
                 if operator_pre_signal_hold:
@@ -1251,7 +1071,7 @@ class PaperStore:
                     evidence = _decision_evidence_payload(
                         q, key, "NOT_CANDIDATE", "NOT_USED", "NOT_EVALUATED",
                         action_code, reason, None, features,
-                        action=action_code, score=score, include_iol=False)
+                        action=action_code, score=score)
                 features_json = json.dumps(features, ensure_ascii=False)
                 c.execute("""INSERT INTO paper_decisions VALUES(NULL,?,?,?,?,?,?,?,?,?)""",
                           (SOURCE, STRATEGY_VERSION, key, q.observed_at, q.symbol,
@@ -1283,17 +1103,6 @@ class PaperStore:
             c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
                       (now_iso(), SOURCE, kind, paper_id, detail))
 
-    def record_ai(self, q: Quote, result: dict, features: dict):
-        with closing(self.connect()) as c, c:
-            c.execute("""INSERT INTO ai_shadow_evaluations
-              (evaluated_at,symbol,decision,score,veto_risk,reason,model,input_json,raw_json)
-              VALUES(?,?,?,?,?,?,?,?,?)""",
-              (q.observed_at, q.symbol, str(result.get("decision", "VETO")),
-               str(result.get("score", 0)), int(bool(result.get("veto", True))),
-               str(result.get("reason", ""))[:800], str(result.get("model", ""))[:120],
-               json.dumps(features, ensure_ascii=False, default=str),
-               json.dumps(result.get("raw", result), ensure_ascii=False, default=str)[:8000]))
-
     @staticmethod
     def financial_admission_snapshot(connection, key, digest, *, paper_id):
         from rc6_performance.common import decision_snapshot_phase
@@ -1318,8 +1127,9 @@ class PaperStore:
         detail = detail or {}
         economics = detail.get("economics") if isinstance(detail, dict) else None
         economics_mode = str(detail.get("economics_mode") or "BINDING").upper() if isinstance(detail, dict) else "BINDING"
-        economic_violation = (economics_mode == "BINDING" and
-                              (not isinstance(economics, dict) or economics.get("passed") is not True))
+        economic_violation = (economics_mode not in PAPER_ECONOMIC_MODES or
+                              (economics_mode == "BINDING" and
+                               (not isinstance(economics, dict) or economics.get("passed") is not True)))
         contradiction = (final == "OPENED_SIMULATED" and
             (technical != "APPROVE" or patrimonial != "APPROVE" or economic_violation))
         if contradiction:
@@ -1383,7 +1193,7 @@ class PaperBroker:
                  quote_max_age_seconds=120, trade_max_age_seconds=900,
                  signal_min_samples=8, signal_window_minutes=90,
                  score_threshold="0.62", ai_mode="BINDING",
-                 economics_mode="SHADOW", min_net_reward_risk="1.20",
+                 economics_mode=ECONOMICS_REPORT_ONLY, min_net_reward_risk="1.20",
                  stop_loss_pct="0.02", target_gain_pct="0.035",
                  daily_loss_pct="2.5", daily_soft_stop_pct=None,
                  intraday_fee_rebate=None, admission_guard=None, market_sale_witness=None,
@@ -1431,11 +1241,9 @@ class PaperBroker:
         if self.score_threshold > 1:
             raise ValueError("El umbral de score debe estar entre 0 y 1")
         self.ai_mode = str(ai_mode or "BINDING").upper()
-        self.economics_mode = str(economics_mode or "SHADOW").upper()
-        if self.ai_mode not in {"BINDING", "SHADOW", "OFF"}:
-            raise ValueError("PAPER_AI_GATE_MODE debe ser BINDING, SHADOW u OFF")
-        if self.economics_mode not in {"BINDING", "SHADOW"}:
-            raise ValueError("PAPER_ECONOMIC_GATE_MODE debe ser BINDING o SHADOW")
+        self.economics_mode = live_economics_mode(economics_mode)
+        if self.ai_mode not in {"BINDING", "OFF"}:
+            raise ValueError("PAPER_AI_GATE_MODE debe ser BINDING u OFF")
         self.min_net_reward_risk = decimal_value(min_net_reward_risk, "reward/risk neto", nonnegative=True)
         self.stop_loss_pct = decimal_value(stop_loss_pct, "stop", positive=True)
         self.target_gain_pct = decimal_value(target_gain_pct, "objetivo", positive=True)
@@ -1567,8 +1375,6 @@ class PaperBroker:
                        signal_at=lineage.get("signal_at"), observed_action=observed.get("action"),
                        signal_veto=(signal.get("entry_gate_trace") or {}).get("first_veto")
                        if not features.get("pre_signal_rejection") else None)
-        if "exit_signal_shadow" in features:
-            receipt["exit_signal_shadow"] = features["exit_signal_shadow"]
 
     def record_observation_rejection(self, q, reason_code, *, observed_signal=None,
                                      scanner_opening_block_reason="", scanner_receipt=None):
@@ -1600,7 +1406,7 @@ class PaperBroker:
         if observed_signal is not None:
             action, score, reason, detail = observed_signal
             lineage["signal_at"] = detail.get("performance_lineage", {}).get("signal_at")
-            for field in ("candidate", "hard_safety", "entry_signal_inputs", "entry_horizon_shadow"):
+            for field in ("candidate", "hard_safety", "entry_signal_inputs"):
                 if field in detail:
                     features[field] = detail[field]
             features["observed_signal"] = _evidence_safe({
@@ -1608,10 +1414,8 @@ class PaperBroker:
                 "reason_code": detail.get("reason_code"), "strategy_id": lineage["strategy_id"],
                 "entry_gate_trace": detail.get("entry_gate_trace"),
             })
-            if "exit_signal_shadow" in detail:
-                features["exit_signal_shadow"] = detail["exit_signal_shadow"]
-                if "exit_admission" in detail:
-                    features["exit_admission"] = detail["exit_admission"]
+            if "exit_admission" in detail:
+                features["exit_admission"] = detail["exit_admission"]
         key = f"{STRATEGY_VERSION}:{q.symbol}:{q.asset_class}:{q.settlement}:{q.currency}:{q.market}:{q.observed_at[:16]}:OBSERVATION_REJECTED:{reason_code}"
         persisted = self.store.record_decision(key, q, "HOLD", ZERO, reason_code, features)
         self._scanner_decision_receipt(scanner_receipt, key, persisted, "HOLD", features)
@@ -1926,7 +1730,7 @@ class PaperBroker:
         return self.score_threshold
 
     def _entry_signal_inputs(self, values, q, at, *, momentum=None, spread=None):
-        """Freeze the exact factual vector; SHADOW never rereads it later."""
+        """Freeze the exact factual vector for immutable later evidence."""
         observations = getattr(values, "observations", [])
         exact = (len(observations) == len(values)
                  and [item["price"] for item in observations] == [str(v) for v in values])
@@ -1969,7 +1773,7 @@ class PaperBroker:
             if native_forward(q, at):
                 result.update(fee_rate=None,
                               fee_provenance="IOL_PUBLIC_COMMISSION_COMPONENT_ONLY_A3_RIGHTS_FX_UNVERIFIED",
-                              cost_model_scope="SHADOW_PARTIAL_NO_ENTRY_AUTHORITY",
+                              cost_model_scope="PUBLIC_COMPONENT_ONLY_NO_ENTRY_AUTHORITY",
                               fee_components=diagnostic())
             else:
                 import au_fee_schedule
@@ -2042,7 +1846,7 @@ class PaperBroker:
 
     def _visor_selection_clocks(self, values, q, at):
         """Bind every candidate to the same reviewed DLR book and causal revision."""
-        from rc6_futures_visor import CONTRACTS, SOURCE as visor_source
+        from rc6_a3_book_contract import CONTRACTS, SOURCE as visor_source
 
         if (q.metadata_source != visor_source or not q.contract or q.contract != CONTRACTS.get(q.symbol)
                 or self._future_market_source_error(q, at)
@@ -2199,7 +2003,7 @@ class PaperBroker:
             return None
         iol_generation = q.iol_trade_evidence["gateway_generation"] if iol else None
         # Only the immediate parent can qualify for runtime admission.
-        # IOL's distinct T+1 book may support a labelled SHADOW trend.
+        # IOL's distinct T+1 book can supply factual reference provenance only.
         settlement = BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT if runtime_book else None
         observe_t1 = runtime_book and iol
         observation_only = False
@@ -2278,6 +2082,19 @@ class PaperBroker:
                     audit["status"] = "UNDERLYING_FRESH_IDENTITY_NOT_UNIQUE"
                 return None
             underlying = fresh[0]
+            if observation_only:
+                # The exact, fresh reference may explain the admission HOLD.
+                # Do not read a historical trade vector for a forbidden leg.
+                audit.update(status="UNDERLYING_REFERENCE_SETTLEMENT_ONLY")
+                return UnderlyingEvidence(
+                    symbol=underlying.symbol, family=underlying.asset_class,
+                    market=underlying.market, currency=underlying.currency,
+                    settlement=underlying.settlement, bid=underlying.bid,
+                    ask=underlying.ask, bid_size=underlying.bid_size,
+                    ask_size=underlying.ask_size, book_at=underlying.book_at,
+                    received_at=underlying.observed_at,
+                    metadata_source=underlying.metadata_source, trades=(),
+                    observation_only=True)
             audit["status"] = "UNDERLYING_SIGNALS_UNVERIFIED"
             # IOL can publish several distinct prints per minute. Truncating at
             # twenty prints before spacing can hide a complete 8-minute signal.
@@ -2561,7 +2378,7 @@ class PaperBroker:
                         f"{family}: requiere su ciclo financiero específico", {"samples": 0, "family": family})
         if not check("OPERATIONAL_SCOPE", _family_operable(family), family=family):
             return hold("PRE_SIGNAL", "DISABLED_BY_SCOPE",
-                        f"{family}: fuera del alcance PAPER/SHADOW RC6",
+                        f"{family}: fuera del alcance PAPER RC6",
                         {"samples": 0, "family": family, "operational_scope": "DISABLED_BY_SCOPE"})
         if family == "OPCIONES":
             if not check("OPTION_CONTRACT", q.contract is not None and q.contract.family == family):
@@ -2581,12 +2398,10 @@ class PaperBroker:
             features = {"samples": 0}
             if exit_evidence and (error.startswith("EXIT_") or "NEEDS_SUPERVISION" in error):
                 features["exit_admission"] = {**exit_evidence, "reason": error}
-                if q.metadata_source == "IOL_REST":
-                    features["exit_signal_shadow"] = _withheld_exit_shadow(q, at)
             return hold("PRE_SIGNAL", error, error, features)
         return self._signal_at(q, at, family, currency, exit_evidence, check, hold)
 
-    def _signal_at(self, q, at, family, currency, exit_evidence, check, hold, *, shadow=False):
+    def _signal_at(self, q, at, family, currency, exit_evidence, check, hold):
         """Pure signal path shared by admitted decisions and EXIT observations."""
         if family in {"OPCIONES", "BONOS", "LETRAS", "OBLIGACIONES"}:
             decide_specialized = self._decide_option if family == "OPCIONES" else self._decide_fixed_income
@@ -2660,55 +2475,6 @@ class PaperBroker:
                         "market_admission": True,
                         "real_orders_blocked": True,
                     }}
-        # The canonical IOL PAPER signal path owns only the frozen native
-        # inputs above. Calling observational SQL/history here increases the
-        # time before a fresh quote can reach its locked admission gates.
-        # CLOSED learning already consumes the causal native decision inputs,
-        # but these two exact historical enrichments have no proven CLOSED
-        # replay contract. Do not claim their calculation was completed.
-        # Historical fixture evaluation is explicitly non-operational. A
-        # native clock, supervisor contract, or IOL source/provider can never
-        # fall through to inline diagnostics, including provider fallback.
-        inline_shadow = (not getattr(self, "clock_fn", None)
-                         and not getattr(self, "require_supervisor", False)
-                         and _inline_entry_shadow_enabled(q))
-        deferred_shadow = {"mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
-            "state": "NO_VERIFICADO", "reason": "SHADOW_NATIVE_ENTRY_DIAGNOSTIC_NOT_COMPUTED",
-            "evaluation_policy": "CLOSED_LEARNING_ONLY"}
-        if not shadow and family in {"ACCIONES", "CEDEARS"}:
-            if not inline_shadow:
-                features["entry_horizon_shadow"] = dict(deferred_shadow)
-            else:
-                try:
-                    from rc6_spot_horizon import entry_horizon
-                    features["entry_horizon_shadow"] = entry_horizon(
-                        self, q, at, features["entry_signal_inputs"], STRATEGY_VERSION)
-                except Exception as exc:
-                    features["entry_horizon_shadow"] = {
-                        "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
-                        "state": "NO_VERIFICADO", "error": type(exc).__name__}
-        # Historical/candle features are intentionally SHADOW-only. They are
-        # persisted beside the baseline decision and cannot alter BUY/HOLD.
-        if not shadow and os.getenv("PAPER_HISTORICAL_CANDLE_SHADOW", "ON").upper() in {"ON", "SHADOW", "TRUE", "1"}:
-            if not inline_shadow:
-                features["historical_candle_shadow"] = dict(deferred_shadow)
-            else:
-                try:
-                    import historical_candle_shadow_rc6
-                    from cv_history_store_adapter_hf6 import default_history_store
-                    candle_shadow = historical_candle_shadow_rc6.collect(self.store, q, at,
-                        history_store=default_history_store())
-                    features["historical_candle_shadow"] = candle_shadow
-                    features["decision_shadow"] = (
-                        "BUY" if D(score) + D(candle_shadow.get("shadow_score_delta", "0")) >= threshold
-                        else "HOLD"
-                    )
-                except Exception as exc:
-                    features["historical_candle_shadow"] = {
-                        "mode": "SHADOW", "state": "ERROR",
-                        "decision_effect": "OBSERVE_ONLY",
-                        "error": f"{type(exc).__name__}:{str(exc)[:180]}",
-                    }
         if not check("BOOK_DEPTH_BEFORE_ENTRY", D(q.bid) > 0 and D(q.ask) >= D(q.bid) and D(q.ask_size) > 0,
                      bid=q.bid, ask=q.ask, ask_size=q.ask_size):
             return hold("ENTRY_CRITERIA", "BOOK_DEPTH_INVALID", "Puntas o profundidad insuficientes", features, score=score)
@@ -2719,20 +2485,6 @@ class PaperBroker:
             features["reason_code"] = "BASELINE_SCORE_THRESHOLD"
             return hold("ENTRY_CRITERIA", "BASELINE_SCORE_THRESHOLD", "Score paper debajo del umbral versionado",
                         features, score=score)
-        # BCRA macro context retired by operator decision 2026-10-02.
-        # Preserve a provenance marker only; no cache/network read and no decision effect.
-        features["macro_risk_shadow"] = {
-            "mode": "RETIRED",
-            "state": "RETIRED_OPERATOR_DECISION_2026-10-02",
-            "decision_effect": "NONE",
-            "source": "NONE",
-        }
-        # Noticias GDELT: retired; no collector, cache read or decision effect.
-        features["gdelt_risk_shadow"] = {
-            "mode": "RETIRED", "state": "DEPRECATED_EXCLUDED",
-            "reason": "RETIRED_OPERATOR_DECISION_2026-10-02",
-            "decision_effect": "EXCLUDED", "source": "NONE",
-        }
         if exit_evidence:
             features["signal_exit_admission"] = exit_evidence
         return "BUY", score, "Momentum positivo y friccion admisible", features
@@ -2742,7 +2494,7 @@ class PaperBroker:
         fixed_income_entry = self._fixed_income_entry_plan(q, features) is not None
         # A SCALPING signal's retrospective event range is not executable
         # net reward/risk. Its short stop/target must pass the shared cost
-        # contract even when the general PAPER diagnostics run in SHADOW.
+        # contract even when the general PAPER diagnostics run in REPORT_ONLY.
         # Both the preview and the locked fill call this same authority.
         scalping_entry = features.get("execution_style") == "SCALPING_PAPER"
         mode = "BINDING" if fixed_income_entry or scalping_entry else self.economics_mode
@@ -3080,10 +2832,10 @@ class PaperBroker:
         breakeven = net_loss / (net_loss + max(ZERO, net_reward)) if net_loss > 0 else D(1)
         passed = not cost_error and net_reward > 0 and ratio >= self.min_net_reward_risk
         try:
-            import rc6_cost_settlement_takeprofit_shadow as shadow_costs
-            tax_shadow = shadow_costs.published_cost_diagnostic(net_reward)
+            import rc6_published_cost_diagnostics as published_costs
+            tax_note = published_costs.published_cost_diagnostic(net_reward)
         except Exception as exc:
-            tax_shadow = {"state": "ERROR", "rate": None, "amount": None,
+            tax_note = {"state": "ERROR", "rate": None, "amount": None,
                           "effect": type(exc).__name__}
         return {
             **fee_diagnostics,
@@ -3094,7 +2846,7 @@ class PaperBroker:
             "minimum_net_reward_risk": str(self.min_net_reward_risk),
             "passed": passed,
             "cost_contract": costs.diagnostic(), "reason_code": cost_error or ("" if passed else "ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT"),
-            "published_costs_note": tax_shadow,
+            "published_costs_note": tax_note,
             "personal_taxes": "OUT_OF_SCOPE",
         }
 
@@ -3185,20 +2937,21 @@ class PaperBroker:
                                         "BLOCKED", "Gemini no disponible; portón cerrado",
                                         detail=features)
                 return
-            if self.ai_gate is not None and self.ai_mode != "OFF":
+            if self.ai_gate is not None and self.ai_mode == "BINDING":
                 try:
                     context = self.context_fn(q.symbol) if self.context_fn else {}
                     ai = self.ai_gate.evaluate(q, score, features, context)
+                    if not isinstance(ai, dict):
+                        raise ValueError("PAPER_AI_INVALID_RECEIPT")
                 except Exception as exc:
                     ai = {"decision": "VETO", "score": 0, "veto": True,
                           "reason": f"Gemini no disponible: {type(exc).__name__}: {str(exc)[:300]}",
                           "model": "NO_DISPONIBLE", "raw": {}}
-                self.store.record_ai(q, ai, features)
+                # Only the canonical gate/evidence receipt owns this decision.
                 ai_result = str(ai.get("decision", "VETO"))
                 features["gemini"] = {key: ai.get(key) for key in
                                        ("decision", "score", "veto", "reason", "model")}
-                if ((ai.get("decision") != "APPROVE" or ai.get("veto", True))
-                        and self.ai_mode == "BINDING"):
+                if ai.get("decision") != "APPROVE" or ai.get("veto", True):
                     self.store.event("AI_VETO_PAPER", f"{q.symbol}: {ai.get('reason')}")
                     self.store.record_gates(q, key, "APPROVE", str(ai.get("decision", "VETO")),
                                             "NOT_EVALUATED", "BLOCKED",
@@ -3860,7 +3613,7 @@ class PaperBroker:
         features["economics"] = {
             "passed": False,
             "state": "FUTURES_FIXED_COMPONENTS_NOT_EXACT",
-            "decision_effect": ("BLOCK" if self.economics_mode == "BINDING" else "SHADOW"),
+            "decision_effect": ("BLOCK" if self.economics_mode == "BINDING" else ECONOMICS_REPORT_ONLY),
         }
         features["economics_mode"] = self.economics_mode
         features["native_decision_key"]=key
@@ -3930,10 +3683,6 @@ class PaperBroker:
             if error:
                 if exit_evidence and (error.startswith("EXIT_") or "NEEDS_SUPERVISION" in error):
                     features["exit_admission"] = {**exit_evidence, "reason": error}
-                    if (_family_operable("FUTUROS") and not q.opening_block_reason
-                            and q.a3_book_evidence is not None and D(q.ask) >= D(q.bid) > 0
-                            and D(q.ask_size) > 0):
-                        features["exit_signal_shadow"] = _withheld_exit_shadow(q, at)
                 raise ValueError(error)
             if not _family_operable("FUTUROS") or q.opening_block_reason:
                 raise ValueError(q.opening_block_reason or "FUTURES_DISABLED_BY_SCOPE")
@@ -4224,8 +3973,8 @@ class PaperBroker:
                     # plan, decision and veto remain indivisible in PAPER.
                     from rc6_fixed_income_paper_model import SCHEMA as MODEL
                     if not maturity_entry and income_plan.get("paper_model") == MODEL:
-                        from rc6_debt_capacity_facts import marker
-                        features["size_diagnostics"]["preselection_shadow"] = marker(
+                        from rc6_debt_capacity_facts import CAPTURE_KEY, marker
+                        features["size_diagnostics"][CAPTURE_KEY] = marker(
                             at=at, entry_price=entry, fee_digest=cost_receipt["policy_sha256"])
                 return False, income_capacity_error, None
             qty = reviewed_quantity

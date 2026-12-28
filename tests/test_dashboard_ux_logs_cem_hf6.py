@@ -15,7 +15,7 @@ def test_scalping_is_top_level_in_rc4():
     assert "/trading" in top
     assert "/instrumentos" in top
     assert "/scalping" in top
-    assert "/validacion" in top
+    assert "/validacion" not in top
     assert ux.families_for_group("futuros") == ("FUTUROS",)
 
 

@@ -1,4 +1,4 @@
-"""IOL REST market-data adapter for the existing RC6 SHADOW collector."""
+"""IOL REST market-data adapter for the existing RC6 market observation collector."""
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
@@ -17,6 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
 from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
+from rc6_iol_identity_primitives import SYMBOL
 
 
 SOURCE = "IOL_REST"
@@ -28,7 +29,6 @@ AUTH_RETRY_SECONDS = 10 * 60  # Existing pre-market guardian cadence.
 # lifetime. Relative or absolute server deadlines can only shorten that ceiling.
 ACCESS_LIFETIME_LIMIT = 15 * 60
 ACCESS_RENEW_MARGIN = 60
-SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,39}\Z")
 MARKETS = frozenset({"BCBA", "NYSE", "NASDAQ"})
 CURRENCIES = frozenset({"ARS", "USD", "USD_MEP", "USD_CCL"})
 ASSET_TYPES = {"TIT. PUBLICOS": "BONOS", "OBLIGACIONES NEGOCIABLES": "OBLIGACIONES",

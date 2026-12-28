@@ -7,11 +7,12 @@ import pytest
 
 from rc6_dynamic_universe.common import digest
 from rc6_paper_selection_contract import FILE, SCHEMA, REPORT_SCHEMA, READY, CAPACITY_READY, PUBLISHER, root, operational_report, envelope, failure
-from rc6_shadow_runtime.worker import ShadowRuntime
-from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE
-from rc6_shadow_runtime import preopen_revision
-from rc6_shadow_runtime.worker import session_context
-from tests.test_rc6_shadow_runtime_wiring import make_store, OPEN, PRE
+from rc6_paper_selector_core import PaperSelectionCore
+from rc6_paper_evidence_files import EvidenceFiles
+LIVE_SELECTION_FILE = "live-selection.json.gz"
+import rc6_paper_preopen_revision as preopen_revision
+from rc6_observation_clock import session_context
+from tests.rc6_paper_selector_fixtures import make_store, OPEN, PRE
 
 SHA = 'a'*40
 TREE = 'b'*40
@@ -19,16 +20,16 @@ IDENT = ['S1','ACCIONES','BYMA','ARS','A-24HS']
 
 def core():
     engine = {"phase":"OPEN","selected":[IDENT],"opened_priority":[],
-              "preopen_digest":"d"*64, "capacity":{"status":"SHADOW_RECOMMENDATION",
-              "mode":"SHADOW","safe_limit":1,"evidence_digest":"c"*64},
+              "preopen_digest":"d"*64, "capacity":{"status":CAPACITY_READY,
+              "mode":"PRODUCTION_PAPER","safe_limit":1,"evidence_digest":"c"*64},
               "telemetry":[{"identity":IDENT,"entry_authority":False,"exit_priority":False}]}
-    return {"mode":"SHADOW","status":"SHADOW_OBSERVING","phase":"OPEN",
+    return {"mode":"OBSERVE_ONLY","status":"OBSERVATION_PLAN_READY","phase":"OPEN",
             "as_of":OPEN.isoformat(),"source_database_effect":"READ_ONLY","factual_execution":"NOT_CALLED",
             "real_routes":"NOT_CALLED","real_orders_sent":0,"provider_requests":0,
             "source_identity":"e"*64,"runtime_configuration":"f"*64,"production_limits_modified":False,
             "engines":{"SCALPING":engine,"EQUITY_SPOT":deepcopy(engine)}}
 
-def test_paper_adapter_renames_authority_not_math():
+def test_paper_adapter_preserves_native_capacity_not_math():
     original=core(); baseline=deepcopy(original)
     report=operational_report(original)
     assert original==baseline
@@ -57,20 +58,40 @@ def test_unsafe_row_not_published():
     report=core(); report["engines"]["SCALPING"]["telemetry"][0]["entry_authority"]=True
     with pytest.raises(ValueError): operational_report(report)
 
+@pytest.mark.parametrize("status,mode", [("SHADOW_RECOMMENDATION", "SHADOW"),
+    ("SHADOW_RECOMMENDATION", "PRODUCTION_PAPER"), (CAPACITY_READY, "SHADOW")])
+def test_retired_capacity_cannot_be_promoted_by_native_adapter(status, mode):
+    from rc6_dynamic_universe.orchestrator import observed_capacity_ready
+    report = core()
+    capacity = report["engines"]["SCALPING"]["capacity"]
+    capacity.update(status=status, mode=mode)
+    assert not observed_capacity_ready(capacity, "IOL_REST")
+    with pytest.raises(ValueError, match="PAPER_SELECTION_CAPACITY_NATIVE_REQUIRED"):
+        operational_report(report)
+
+
 def test_actual_paper_worker_owns_preopen_and_receipt_not_shadow(tmp_path,monkeypatch):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
     monkeypatch.setenv("POROTA_BUILD_SHA",SHA); monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
     store,_=make_store(tmp_path,count=2)
     paper=root(store.path); shadow=paper.parent/"dynamic-shadow"
-    producer=ShadowRuntime(store.path,evidence_root=paper,source_roots=[],paper_selection_owner=True)
+    producer=PaperSelectionCore(store.path,evidence_root=paper,source_roots=[])
+    import builtins
+    original_import = builtins.__import__
+    def prohibit_historical_capacity(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "rc6_dynamic_universe.capacity" or (name == "capacity" and level == 1
+                and (globals or {}).get("__package__") == "rc6_dynamic_universe"):
+            pytest.fail("native IOL selector imported historical provider capacity")
+        return original_import(name, globals, locals, fromlist, level)
+    monkeypatch.setattr(builtins, "__import__", prohibit_historical_capacity)
     assert not shadow.exists()
-    pre=producer.tick(PRE,live_selection=True)
+    pre=producer.tick(PRE)
     assert pre["mode"]=="PRODUCTION_PAPER" and pre["status"]==READY
     assert not shadow.exists()
     cut=EvidenceFiles(paper,payload_limit=4*1024**2).read(FILE)
     assert cut["source_sha"]==SHA and cut["sha256"]==digest(pre)
     assert not (paper/LIVE_SELECTION_FILE).exists()
-    current=producer.tick(OPEN+timedelta(seconds=1),live_selection=True)
+    current=producer.tick(OPEN+timedelta(seconds=1))
     assert current["phase"]=="OPEN" and current["status"]==READY
     from rc6_paper_selector_timing import PROFILE_STAGES, validated_phase_profile
     profile=producer.last_live_selector_profile
@@ -88,58 +109,22 @@ def test_actual_paper_worker_owns_preopen_and_receipt_not_shadow(tmp_path,monkey
     source=current["source_identity"]
     name, frozen=preopen_revision.read_existing(EvidenceFiles(paper),source_id=source,context=session_context(OPEN),at=OPEN, iol=True)
     assert frozen is not None and name
-    # The downstream instance cannot publish operational selection even
-    # if called directly (window scheduling is an additional defense).
-    analytics=ShadowRuntime(store.path,evidence_root=shadow,source_roots=[],downstream_paper=True)
-    with pytest.raises(ValueError,match="PAPER_SELECTOR_WRONG_OWNER"):
-        analytics.tick(OPEN,live_selection=True)
-    with pytest.raises(ValueError,match="PAPER_SELECTOR_WRONG_OWNER"):
-        producer.tick(OPEN)
     with pytest.raises(ValueError,match="PAPER_SELECTOR_DIRECTORY_OR_PROVIDER_INVALID"):
-        ShadowRuntime(store.path,evidence_root=shadow,source_roots=[],paper_selection_owner=True)
+        PaperSelectionCore(store.path,evidence_root=shadow,source_roots=[])
 
-def test_native_selector_output_exact_equivalence_and_no_analytics_dependencies(tmp_path,monkeypatch):
-    from rc6_dynamic_universe.promotion import RuntimeCapacityController
-    from rc6_shadow_runtime.selection_measurements import selection_measurements
-    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
-    monkeypatch.setenv("POROTA_BUILD_SHA",SHA); monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
-    store,assets=make_store(tmp_path,count=3)
-    paper=root(store.path); shadow=paper.parent/"dynamic-shadow"
-    # The old producer writes independently; compare exact plan on same DB.
-    legacy=ShadowRuntime(store.path,evidence_root=shadow,source_roots=[])
-    actual=ShadowRuntime(store.path,evidence_root=paper,source_roots=[],paper_selection_owner=True)
-    monkeypatch.setattr(RuntimeCapacityController,"shadow_report",lambda self: pytest.fail("operational selector used SHADOW plan"))
-    from tests.test_rc6_shadow_runtime_wiring import quote
-    for at in (PRE,OPEN+timedelta(seconds=1),OPEN+timedelta(seconds=31)):
-        if at>=OPEN:
-            for asset in assets: store.add_quote(quote(asset,at))
-        baseline=legacy.tick(at,live_selection=True)
-        current=actual.tick(at,live_selection=True)
-        expected=operational_report(baseline)
-        for field in ("engines","source_identity","as_of","phase","session",
-                      "selection_measurements","preopen_file","input_quality"):
-            assert current[field]==expected[field],field
-        # The PAPER native-only policy must invalidate the old shared-source
-        # checkpoint, even when the supplied source_roots are empty.
-        assert current["runtime_configuration"] != expected["runtime_configuration"]
-        # Poison legacy selector file; the operational publisher ignores it.
-        with EvidenceFiles(shadow) as files:
-            files.write(LIVE_SELECTION_FILE,{"schema":"tampered","future":"not operational"})
-    with pytest.raises(ValueError,match="PAPER_SELECTION_SHADOW_ANALYTICS_SOURCE_FORBIDDEN"):
-        ShadowRuntime(store.path,evidence_root=paper, source_roots=[shadow],paper_selection_owner=True)
 
 def test_paper_owner_requires_canonical_safe_dataset(tmp_path,monkeypatch):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
     store,_=make_store(tmp_path,count=1)
-    producer=ShadowRuntime(store.path,evidence_root=root(store.path),source_roots=[],paper_selection_owner=True)
+    producer=PaperSelectionCore(store.path,evidence_root=root(store.path),source_roots=[])
     with store.connect() as db: db.execute("UPDATE observer_state SET real_orders_sent=1")
     with pytest.raises(ValueError,match="PAPER_SELECTION_LEDGER_SAFETY_INVALID"):
-        producer.tick(PRE,live_selection=True)
+        producer.tick(PRE)
     with store.connect() as db:
         db.execute("UPDATE observer_state SET real_orders_sent=0")
         db.execute("UPDATE paper_workspace SET dataset_id='bad'")
     with pytest.raises(ValueError,match="PAPER_V17_UNVERIFIED_DATABASE"):
-        producer.tick(PRE,live_selection=True)
+        producer.tick(PRE)
     assert not (root(store.path)/FILE).exists()
 
 def test_paper_scheduling_closed_provisional_once_preopen_open_native_cadence(tmp_path,monkeypatch,caplog):
@@ -159,13 +144,12 @@ def test_paper_scheduling_closed_provisional_once_preopen_open_native_cadence(tm
         def wait(self,period): waits.append(period); self.index+=1
     stop=Stop()
     class Worker:
-        def __init__(self,*args,**kwargs): assert kwargs["paper_selection_owner"] is True
-        def tick(self,at,*,live_selection,planned_attempt=None):
-            assert live_selection is True
+        def __init__(self,*args,**kwargs): assert "paper_selection_owner" not in kwargs
+        def tick(self,at,*,planned_attempt=None):
             ticks.append(at)
             return {"as_of":at.isoformat(),"phase":session_context(at)["phase"],
                     "status":READY,"preopen_immutable":True}
-    monkeypatch.setattr(producer,"ShadowRuntime",Worker)
+    monkeypatch.setattr(producer,"PaperSelectionCore",Worker)
     store,_=make_store(tmp_path,count=1)
     run_worker(store.path,stop,clock_fn=lambda:times[stop.index])
     assert ticks==[times[0],times[2],times[3]]
@@ -173,24 +157,6 @@ def test_paper_scheduling_closed_provisional_once_preopen_open_native_cadence(tm
     assert "PAPER_SELECTOR_TIMING_UNAVAILABLE" in caplog.text
     assert "PAPER_OPERATIONAL_SELECTOR_FAIL_CLOSED" not in caplog.text
 
-def test_downstream_learning_uses_original_cut_remaining_budget(monkeypatch):
-    from rc6_shadow_runtime import live_learning
-    called=[]
-    monkeypatch.setattr(live_learning.time,"monotonic",lambda:500.0)
-    monkeypatch.setattr(live_learning,"advance",lambda worker,selector,**kw:called.append(kw))
-    from types import SimpleNamespace
-    import rc6_paper_selection_contract as contract
-    cut=operational_report(core())
-    worker=SimpleNamespace(database="fixture")
-    monkeypatch.setattr(contract,"ledger_source_identity",lambda db:cut["source_identity"])
-    selection={"state":"PAPER_OPERATIONAL_SELECTION","report":cut}
-    live_learning.advance_from_paper(worker,selection,clock=lambda:OPEN+timedelta(seconds=10),stop=None)
-    assert called[0]["started"]==490.0 and called[0]["paper_owned"] is True
-    live_learning.advance_from_paper(worker,selection,clock=lambda:OPEN+timedelta(seconds=31),stop=None)
-    assert len(called)==1
-    monkeypatch.setattr(contract,"ledger_source_identity",lambda db:"0"*64)
-    live_learning.advance_from_paper(worker,selection,clock=lambda:OPEN+timedelta(seconds=10),stop=None)
-    assert len(called)==1
 
 def test_host_open_gate_requires_current_paper_child_and_no_authority():
     from scripts.porota_rootless_host import classify_paper_selector
@@ -229,154 +195,10 @@ def test_host_offhours_gate_no_false_current_selection(session,phase):
     assert classify_paper_selector({**receipt,"at":now.isoformat(),"age_s":0},**kwargs)["status"]=="PENDING"
     assert classify_paper_selector({**receipt,"state":"PAPER_OPERATIONAL_SELECTION"},**kwargs)["status"]=="PENDING"
 
-def test_closed_shadow_input_signatures_follow_paper_preopen_not_self(tmp_path,monkeypatch):
-    from rc6_shadow_runtime.worker import closed_input_signature
-    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
-    store,_=make_store(tmp_path,count=1)
-    paper=root(store.path); shadow=paper.parent/"dynamic-shadow"
-    monkeypatch.setenv("POROTA_CAPACITY_SHADOW_PATH",str(shadow/"latest.json.gz"))
-    worker=ShadowRuntime(store.path,evidence_root=shadow,source_roots=[],downstream_paper=True)
-    closed=OPEN+timedelta(hours=7,minutes=35)
-    before=[closed_input_signature(worker,closed,deep_catalog=deep) for deep in (False,True)]
-    assert all(before)
-    with EvidenceFiles(shadow) as files:
-        files.write("latest.json.gz", {"test":"new own output"})
-    assert [closed_input_signature(worker,closed,deep_catalog=d) for d in (False,True)]==before
-    session=session_context(closed)["session"]
-    with EvidenceFiles(paper) as files:
-        files.write(f"preopen-{session}.json.gz",{"test":"new upstream immutable input"},immutable=True)
-    after=[closed_input_signature(worker,closed,deep_catalog=d) for d in (False,True)]
-    assert all(after) and all(a!=b for a,b in zip(after,before))
-    with EvidenceFiles(paper) as files:
-        files.write("operational-selector-timing.json",{"test":"unrelated diagnostic"})
-    assert [closed_input_signature(worker,closed,deep_catalog=d) for d in (False,True)]==after
 
 
-def test_learning_progress_reconciles_actual_tail_not_only_truncation(tmp_path,monkeypatch):
-    from rc6_shadow_runtime.worker import closed_learning_progress
-    from rc6_shadow_runtime.lab import TABLES as LT
-    from rc6_shadow_runtime.funnel import TABLES as FT
-    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
-    store,_=make_store(tmp_path,count=1)
-    worker=ShadowRuntime(store.path,evidence_root=root(store.path).parent/"dynamic-shadow",source_roots=[],downstream_paper=True)
-    roles={"lab":LT,"entry_signals":("decision_evidence_snapshots","market_snapshots"),"funnel":FT}
-    with store.connect() as db:
-        checkpoint={k:{"cursors":{t:db.execute(f'SELECT COALESCE(MAX(rowid),0) FROM "{t}"').fetchone()[0]
-                                     for t in tables}} for k,tables in roles.items()}
-    checkpoint["lab"].update(active={},pending_positions={},pending_evidence={})
-    checkpoint["entry_signals"]["active"]={}
-    report={key:{"source_read_truncated":False} for key in ("economic_exit_lab","entry_signal_lab","operational_funnel")}
-    assert closed_learning_progress(worker,checkpoint,report)["state"]=="DRAINED"
-    with store.connect() as db:
-        db.execute("INSERT INTO decision_evidence_snapshots VALUES(?,?,?,?,?)",("new",OPEN.isoformat(),"test","a"*64,"{}"))
-    backlog=closed_learning_progress(worker,checkpoint,report)
-    assert backlog["state"]=="BACKLOG"
-    assert all(x["pending_tail_tables"]==1 for x in backlog["consumers"].values())
-    for role in checkpoint:
-        checkpoint[role]["cursors"]["decision_evidence_snapshots"]=1
-    assert closed_learning_progress(worker,checkpoint,report)["state"]=="DRAINED"
-    report["entry_signal_lab"]["source_read_truncated"]=True
-    assert closed_learning_progress(worker,checkpoint,report)["state"]=="BACKLOG"
-    report["entry_signal_lab"]["source_read_truncated"]=False
-    checkpoint["entry_signals"]["active"]["open"]={}
-    assert closed_learning_progress(worker,checkpoint,report)["state"]=="BACKLOG"
 
 
-def test_closed_downstream_stable_signature_cannot_idle_until_drained(tmp_path,monkeypatch):
-    from datetime import datetime
-    from types import SimpleNamespace
-    from cg_paper_workspace import artifact_root
-    from rc6_shadow_runtime import worker as runtime, spot_exit_replay
-    from rc6_shadow_runtime.daily_work import DailyWork, FILE as DAILY, PARKED
-
-    database=tmp_path/"paper.db"
-    database.touch()
-    root=artifact_root(database)/"dynamic-shadow"
-    daily=DailyWork(root)
-    closed=datetime.fromisoformat("2026-12-23T18:23:00-03:00")
-    elapsed=[0.0]
-    def clock():
-        return (closed+timedelta(seconds=elapsed[0])).isoformat()
-    # Advance both logical calendars when the loop waits; the 120s
-    # same-proof retry is not accelerated by CPU speed or real CI date.
-    monkeypatch.setattr(runtime,"time",SimpleNamespace(
-        monotonic=lambda:elapsed[0], process_time=runtime.time.process_time))
-    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
-    monkeypatch.setenv("POROTA_BUILD_SHA",SHA)
-    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
-
-    class FakeWorker:
-        defer_audit=True
-        source_inputs=[]
-        market_provider="IOL_REST"
-        def __init__(self):
-            self.root=root
-            self.files=EvidenceFiles(root)
-            self.ticks=0
-        def tick(self,as_of):
-            self.ticks+=1
-            # Logical daily admission may have multiple cursor cuts, but
-            # DRAINED alone cannot certify the COLD publication.
-            self.last_closed_learning_progress={
-                "state":"BACKLOG" if self.ticks<14 else "DRAINED",
-                "cursor_progress_sha256":f"{self.ticks:064x}"}
-            self.last_closed_audit_reference={"state":"PENDING","snapshot_id":str(self.ticks),
-                "manifest_sha256":"a"*64,"source_as_of":as_of,"configuration_fingerprint":"b"*64,"epoch":"test"}
-            with self.files as files:
-                pointer={"generation_id":f"{self.ticks:064x}","manifest_sha256":"a"*64,
-                         "sequence":self.ticks}
-                files.write("status.json",{"phase":"CLOSED","status":"SHADOW_OBSERVING","as_of":as_of,
-                    "closed_learning_progress":self.last_closed_learning_progress,
-                    "real_orders_sent":0,"provider_requests":0,"real_routes":"NOT_CALLED"})
-                files.write("CURRENT.json",pointer)
-                files.write("publication.json",{"schema":"rc6.publication-cost.v1",
-                    **pointer,"source_as_of":as_of})
-            return {"status":"SHADOW_OBSERVING","phase":"CLOSED"}
-    instance=FakeWorker()
-    incomplete_observed=[]
-    class Stop:
-        waits=0
-        def is_set(self):return self.waits>=25
-        def wait(self,seconds):
-            self.waits+=1
-            elapsed[0]+=seconds
-            if instance.ticks==14:
-                row=daily.files.read(DAILY)
-                incomplete_observed.append(row["state"])
-                assert row["state"]!="COMPLETE"
-                assert daily.files.read(PARKED) is None
-    monkeypatch.setattr(runtime,"ShadowRuntime",lambda *a,**kw:instance)
-    monkeypatch.setattr(runtime,"closed_input_signature",lambda *a,**kw:"same")
-    monkeypatch.setattr(runtime,"_closed_batch_frontier",lambda *a,**kw:"same")
-    monkeypatch.setattr(spot_exit_replay,"run_closed",lambda *a,**kw:{
-        "state":"DRAINED","cursor":0,"highest":0,"debt_capacity":{"state":"DRAINED","cursor":0}})
-    drain_calls={}
-    def drain(*args):
-        reference=getattr(instance,"last_closed_audit_reference",None)
-        if reference is not None:
-            tick=instance.ticks
-            drain_calls[tick]=drain_calls.get(tick,0)+1
-            # Explicit pending synthetic receipt spanning cuts 13/14.
-            # At cut 14 the learning cursor is DRAINED but COLD remains
-            # PENDING; before cut 15 the earlier debt is finally COMPLETE.
-            pending=tick==13 or (tick==14 and drain_calls[tick]==1)
-            return {**reference,"state":"PENDING" if pending else "COMPLETE"}
-    monkeypatch.setattr(runtime.cold_audit,"drain",drain)
-    monkeypatch.setattr(runtime.cold_audit,"prune_completed",lambda *a:None)
-    monkeypatch.setattr(runtime.cold_audit,"park_expired",lambda *a:None)
-    monkeypatch.setattr(runtime,"release_idle_heap",lambda:{})
-    monkeypatch.setattr(runtime.os,"nice",lambda _:None)
-    runtime.run_worker(database,Stop(),clock_fn=clock,downstream_paper=True)
-    assert instance.ticks==15 and incomplete_observed
-    with instance.files as files:
-        # One daily admission; completion binds the final generation and
-        # cursor. After the 15th cut the worker parks without another cut.
-        row=files.read(DAILY)
-        assert row["session"]=="2026-12-23" and row["state"]=="COMPLETE"
-        assert row["completion_proof"]["generation_id"]==f"{15:064x}"
-        assert row["completion_proof"]["cursor_progress_sha256"]==f"{15:064x}"
-        assert files.read(PARKED)["reason"]=="DAILY_BATCH_COMPLETE"
-        assert files.read("idle.json") is None
 
 
 def test_paper_timing_independent_of_current_selector_and_clock(tmp_path,monkeypatch):
@@ -426,17 +248,61 @@ def test_timing_upgrade_only_for_bound_complete_profile(tmp_path,monkeypatch):
 
 
 def test_live_trace_failure_remains_observability_only(tmp_path,monkeypatch):
-    from rc6_shadow_runtime import selection_trace
+    import rc6_paper_selection_trace as selection_trace
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
     monkeypatch.setenv("POROTA_BUILD_SHA",SHA);monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
     store,_=make_store(tmp_path,count=1)
     paper=root(store.path)
-    producer=ShadowRuntime(store.path,evidence_root=paper,source_roots=[],paper_selection_owner=True)
-    producer.tick(PRE,live_selection=True)
+    producer=PaperSelectionCore(store.path,evidence_root=paper,source_roots=[])
+    producer.tick(PRE)
     def fail(*args,**kwargs):raise RuntimeError("fixture trace failure")
     monkeypatch.setattr(selection_trace,"publish",fail)
-    report=producer.tick(OPEN+timedelta(seconds=1),live_selection=True)
+    report=producer.tick(OPEN+timedelta(seconds=1))
     assert report["status"]==READY
     assert producer.last_live_selector_profile["selector_digest"]==digest(report)
     assert producer.last_live_selector_profile["profile"]["trace_state"]=="FAILED"
     assert EvidenceFiles(paper,payload_limit=4*1024**2).read(FILE)["sha256"]==digest(report)
+
+
+@pytest.mark.parametrize("boundary", ["owner", "publication"])
+@pytest.mark.parametrize("rows", [
+    [(1, "PRODUCTION_PAPER", 0.0)],
+    [(1.0, "PRODUCTION_PAPER", 0)],
+    [(1, "PRODUCTION_PAPER", 0), (1, "PRODUCTION_PAPER", 7)],
+    [(1, "PRODUCTION_PAPER", 0), (2, "PRODUCTION_PAPER", 7)],
+    [(2, "PRODUCTION_PAPER", 0)],
+    [],
+    [(1, "PRODUCTION_PAPER", None)],
+    [(1, "PRODUCTION_PAPER", "0")],
+    [(1, "PRODUCTION_PAPER", 1)],
+    [(1, "SIMULATION", 0)],
+])
+def test_exact_ledger_zero_required_by_selector_owner_and_publication(tmp_path, monkeypatch, rows, boundary):
+    from rc6_paper_selection_contract import ledger_source_identity
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    store, _ = make_store(tmp_path, count=1)
+    producer = PaperSelectionCore(store.path, evidence_root=root(store.path), source_roots=[])
+    with sqlite3.connect(store.path) as db:
+        db.execute("DROP TABLE observer_state")
+        db.execute("CREATE TABLE observer_state(id, mode, real_orders_sent)")
+        db.executemany("INSERT INTO observer_state VALUES(?,?,?)", rows)
+    check = (lambda: producer._metadata(PRE, PRE.isoformat())) if boundary == "owner" else (
+        lambda: ledger_source_identity(store.path))
+    with pytest.raises(ValueError, match="^PAPER_SELECTION_LEDGER_SAFETY_INVALID$"):
+        check()
+
+
+def test_exact_ledger_zero_integer_affinity_preserves_selector_identity(tmp_path, monkeypatch):
+    from rc6_paper_selection_contract import ledger_source_identity
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    store, _ = make_store(tmp_path, count=1)
+    producer = PaperSelectionCore(store.path, evidence_root=root(store.path), source_roots=[])
+    expected = ledger_source_identity(store.path)
+    assert producer._metadata(PRE, PRE.isoformat()) == (expected, [])
+    with sqlite3.connect(store.path) as db:
+        # Exactly convertible values are canonically stored as INTEGER; the
+        # ledger can attest that storage class, not the original writer type.
+        db.execute("UPDATE observer_state SET real_orders_sent=?", (0.0,))
+        assert db.execute("SELECT typeof(id), typeof(real_orders_sent) FROM observer_state").fetchone() == ("integer", "integer")
+    assert ledger_source_identity(store.path) == expected
+    assert producer._metadata(PRE, PRE.isoformat()) == (expected, [])

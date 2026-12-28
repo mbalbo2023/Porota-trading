@@ -51,6 +51,15 @@ FUND_MARKER = ("IOL_FUND_COLLECTION=UPDATED CALLS=36 OAUTH=0 STEPS=18 OBSERVED=1
                "NAV_VALUES=0 REMAINING=0 REASON=FCI_NATIVE_STEP_OBSERVED CHECKED_AT=2026-12-08T15:00:00+00:00\n")
 
 
+def frozen_scheduler_time(iso):
+    stamp = datetime.fromisoformat(iso)
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return stamp.astimezone(tz) if tz is not None else stamp.replace(tzinfo=None)
+    return patch.object(jobs, "datetime", FrozenClock)
+
+
 class DispatcherTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -71,43 +80,78 @@ class DispatcherTests(unittest.TestCase):
             docker=types.SimpleNamespace(call=lambda *args, **kwargs: self.calls.append(args), command_result=command_result),
             check_role=lambda current, role: {"State": {"Running": True}})
 
-    def test_stopped_shadow_does_not_veto_scheduled_paper_work(self):
-        self.current.update(shadow_isolated=True, daemon_id="fixture")
-        self.current["roles"]["shadow"] = "3" * 64
+    def test_private_phase_gate_rejects_stale_or_direct_invocations_without_docker(self):
+        candle = "porota-candle-integrity-rc6.service"
+        full = "porota-full-db-integrity-rc6.service"
+        cases = [
+            (candle, "2026-12-25T12:00:00-03:00", "NON_TRADING_DAY", 0),
+            (full, "2026-12-30T12:00:00-03:00", "OUTSIDE_DB_POSTCLOSE", 0),
+            (full, "2026-12-30T23:45:00-03:00", "OUTSIDE_DB_POSTCLOSE", 0),
+            (jobs.INMARKET, "2026-12-30T10:29:59-03:00", "OUTSIDE_COLLECTOR_WINDOW", 0),
+            (jobs.INMARKET, "2026-12-30T17:00:00-03:00", "OUTSIDE_COLLECTOR_WINDOW", 0),
+            *((unit, "2027-01-05T12:00:00-03:00", "CALENDAR_YEAR_UNVERIFIED", 2)
+              for unit in (candle, full, jobs.INMARKET)),
+        ]
+        for unit, stamp, reason, code in cases:
+            with self.subTest(unit=unit, stamp=stamp), frozen_scheduler_time(stamp), \
+                    patch.object(jobs, "read_release_state", return_value=(self.current, {})), \
+                    patch.object(jobs, "verified_host", side_effect=AssertionError("not due: no Docker")):
+                result = jobs.run_job(unit, root=self.root, identity=self.identity)
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(result["source_sha"], self.current["source_sha"])
+                self.assertEqual(result["image_id"], self.current["image_id"])
+                self.assertEqual(result["exit_code"], code)
+                self.assertEqual(result["state"], "BLOQUEADO" if code else "NOT_DUE")
+                self.assertEqual(result["commands"], [])
+                self.assertEqual(self.calls, [])
+
+    def test_private_phase_gate_exact_known_boundaries_and_other_owners_untouched(self):
+        candle = "porota-candle-integrity-rc6.service"
+        full = "porota-full-db-integrity-rc6.service"
+        for unit, stamp in ((candle, "2026-12-30T23:45:00-03:00"),
+                            (full, "2026-12-30T23:20:00-03:00"),
+                            (jobs.INMARKET, "2026-12-30T10:30:00-03:00"),
+                            (jobs.INMARKET, "2026-12-30T16:59:59-03:00")):
+            self.assertIsNone(jobs.scheduled_phase_denial(unit, datetime.fromisoformat(stamp)))
+        unknown = datetime.fromisoformat("2027-01-05T12:00:00-03:00")
+        for unit in (jobs.PREOPEN, jobs.INTROSPECTION, jobs.PUBLISH, jobs.POSTCLOSE,
+                     jobs.IOL_COLLECTOR, jobs.IOL_HEALTH):
+            self.assertIsNone(jobs.scheduled_phase_denial(unit, unknown))
+        result = jobs.scheduled_phase_denial(candle, datetime(2026, 12, 30))
+        self.assertEqual(result["reason"], "CLOCK_MISSING_TIMEZONE")
+        self.assertEqual(result["exit_code"], 2)
+
+    def test_exact_pair_allows_scheduled_paper_work_and_rejects_extra_roles(self):
+        self.current.update(daemon_id="fixture")
         self.manager.boundary = lambda: "fixture"
-        self.manager.check_role = lambda current, role: {"State": {"Running": role != "shadow"}}
+        self.manager.check_role = lambda current, role: {"State": {"Running": True}}
         with patch.object(jobs, "read_release_state", return_value=(self.current, {})), \
              patch.object(jobs, "Host", return_value=self.manager), \
              patch.object(jobs, "database_snapshot", return_value={"real_orders_sent": 0}):
             self.assertEqual(jobs.verified_host(self.root, self.identity)[1], self.current)
-            del self.current["roles"]["shadow"]
+            self.current["roles"]["unexpected"] = "3" * 64
             with self.assertRaisesRegex(host.Hold, "SCHEDULER_PAIR_REQUIRED"):
                 jobs.verified_host(self.root, self.identity)
 
-    def test_postclose_preserves_three_commands_and_publishes_campaign_on_dashboard(self):
+    def test_postclose_preserves_three_independent_commands_only(self):
         self.current.update(deployment_sha="d" * 40, source_tree="e" * 40,
                             health={"orders_guard": "BLOCKED"})
         def command_result(*args, timeout):
             self.calls.append(args)
-            output = json.dumps({"state": "PUBLISHED", "session_date": "2026-11-20", "records": 12}) if "/app/rc6_validation_publish.py" in args else ""
             self.assertGreater(timeout, 0)
-            return subprocess.CompletedProcess(args, 0, stdout=output)
+            return subprocess.CompletedProcess(args, 0, stdout="")
 
         self.manager.docker.command_result = command_result
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
              patch.object(jobs, "postclose_deadline", return_value=jobs.monotonic()+100), \
-             patch.object(jobs, "database_snapshot", return_value={"real_orders_sent": 0}), \
-             patch.object(jobs, "disk_usage", return_value=types.SimpleNamespace(free=2**34)):
+             patch.object(jobs, "database_snapshot", return_value={"real_orders_sent": 0}):
             result = jobs.run_job(jobs.POSTCLOSE, root=self.root, identity=self.identity)
         self.assertEqual([command[9] for command in self.calls[:3]], ["/app/rc6_snapshot.py",
             "/app/rc6_postclose_review.py", "/app/rc6_decision_evidence_report.py"])
         self.assertTrue(all(command[:3] == ("container", "exec", "2" * 64) for command in self.calls))
         self.assertTrue(all(command[3:7] == ("python","-B","-c",jobs.POSTCLOSE_CHILD_BUDGET) for command in self.calls))
-        self.assertEqual(self.calls[-1][10:12], ("/app/rc6_validation_publish.py", "--runtime-proof"))
-        proof = json.loads(self.calls[-1][-1])
-        self.assertEqual(proof["deployment_sha"], "d" * 40)
-        self.assertEqual(proof["orders_guard"], "BLOCKED")
-        self.assertEqual(result["commands"][-1]["result"], "PUBLISHED")
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(result["commands"][-1]["result"], "EXIT_ZERO")
         self.assertEqual(result["state"], "EXECUTED")
 
     def test_preopen_uses_current_source_explicit_rootless_environment_and_shared_lock(self):
@@ -159,19 +203,19 @@ class DispatcherTests(unittest.TestCase):
         def exec_observer(*args, timeout):
             self.calls.append(args)
             self.assertEqual(args[-6:], ("1" * 64, "python", "-B", "-m",
-                                        "scripts.rc6_iol_shadow_collect", "--oauth-health"))
+                                        "scripts.rc6_iol_observation_collect", "--oauth-health"))
             self.assertIn("POROTA_IOL_OPERATIONAL_DB=/app/data/paper_v17/observer_v17.db", args)
             self.assertNotIn("2" * 64, args)
             return subprocess.CompletedProcess(args, 0, stdout='{"result":"AUTHENTICATED"}')
 
         def exec_collector(*args, timeout):
-            self.assertEqual(args[-5:], ("1" * 64, "python", "-B", "-m", "scripts.rc6_iol_shadow_collect"))
-            self.assertIn("POROTA_IOL_SHADOW_SCOPE=AUDIT_ALL", args)
-            return subprocess.CompletedProcess(args, 0, stdout="IOL_SHADOW_COLLECTION=COMPLETE READY=1")
+            self.assertEqual(args[-5:], ("1" * 64, "python", "-B", "-m", "scripts.rc6_iol_observation_collect"))
+            self.assertIn("POROTA_IOL_OBSERVATION_SCOPE=AUDIT_ALL", args)
+            return subprocess.CompletedProcess(args, 0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE READY=1")
 
         def source_cycle(**kwargs):
             self.assertEqual(kwargs["release_database"], self.current["database"])
-            self.assertTrue(kwargs["iol_runner"](timeout=110).stdout.startswith("IOL_SHADOW_COLLECTION=COMPLETE"))
+            self.assertTrue(kwargs["iol_runner"](timeout=110).stdout.startswith("IOL_OBSERVATION_COLLECTION=COMPLETE"))
             return {"status": "COMPLETE", "stages": {"iol": "OK"}}
 
         self.manager.docker.command_result = exec_observer
@@ -241,7 +285,7 @@ class DispatcherTests(unittest.TestCase):
                     self.fail("strict consumer entered during regular capture")
             output = market / outputs[Path(command[1]).name]
             output.write_text('{"capture_fixture":true}')
-            return subprocess.CompletedProcess(command, 0, "IOL_SHADOW_COLLECTION=COMPLETE READY=1 OBSERVED=1\n")
+            return subprocess.CompletedProcess(command, 0, "IOL_OBSERVATION_COLLECTION=COMPLETE READY=1 OBSERVED=1\n")
 
         with patch.object(host, "database_snapshot", return_value=self.current["database"]):
             produced = dispatch.run_cycle(now=datetime(2026, 12, 4, 14, 0, tzinfo=dispatch.ART),
@@ -276,7 +320,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertTrue(any("scripts.rc6_learning_release_refresh" in cmd for cmd in commands))
         self.assertLess(next(i for i,c in enumerate(commands) if "/app/rc6_iol_daily_eod.py" in c),
                         next(i for i,c in enumerate(commands) if "scripts.rc6_learning_release_refresh" in c))
-        self.assertTrue(any("validation_projection" in cmd for cmd in self.calls))
+        self.assertFalse(any("validation_projection" in cmd for cmd in self.calls))
 
     def test_release_refresh_preserves_typed_source_lock_failures_without_child_work(self):
         from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked
@@ -308,7 +352,7 @@ class DispatcherTests(unittest.TestCase):
              patch.object(jobs, "database_snapshot", return_value=self.current["database"]), \
              self.assertRaisesRegex(host.Hold, "LEARNING_RELEASE_REFRESH_INCOMPLETE"):
             jobs.run_release_evidence(root=self.root, identity=self.identity)
-        self.assertEqual(sum("validation_projection" in cmd for cmd in self.calls), 1)
+        self.assertEqual(sum("validation_projection" in cmd for cmd in self.calls), 0)
 
     def test_release_evidence_preserves_intraday_deferred_scope_and_zero_source_availability(self):
         details = release_details(self.current["source_sha"])
@@ -553,6 +597,7 @@ class DispatcherTests(unittest.TestCase):
             with self.subTest(arguments=bad), self.assertRaisesRegex(host.Hold, "SCHEDULER_DOCKER_BRIDGE_SCOPE"):
                 jobs.publisher_command(bad)
 
+    @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_only_introspection_preserves_its_classified_critical_exit_two(self):
         def run(command, **kwargs):
             self.calls.append((command, kwargs["timeout"]))
@@ -567,6 +612,7 @@ class DispatcherTests(unittest.TestCase):
             with self.assertRaisesRegex(host.Hold, "DOCKER_COMMAND_FAILED"):
                 jobs.run_job("porota-candle-integrity-rc6.service", root=self.root, identity=self.identity)
 
+    @frozen_scheduler_time("2026-12-30T23:21:00-03:00")
     def test_full_integrity_preserves_its_existing_fifteen_minute_limit(self):
         def call(*command, **kwargs):
             self.assertEqual(kwargs["timeout"], 900)
@@ -575,6 +621,7 @@ class DispatcherTests(unittest.TestCase):
              patch.object(jobs, "database_snapshot", return_value={}):
             jobs.run_job("porota-full-db-integrity-rc6.service", root=self.root, identity=self.identity)
 
+    @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_inmarket_uses_the_sample_source_of_the_verified_release(self):
         (self.identity.state / "inmarket-baseline-20260917").write_text("42\n")
         for profile, source, baseline in (({"market_provider": "IOL_REST"}, "IOL_REST_TRADE_SAMPLE", ()),
@@ -589,6 +636,7 @@ class DispatcherTests(unittest.TestCase):
                     "--sample-source", source, "--summary-path", "/app/data/validation/candle_inmarket_latest.json",
                     "--journal-receipt"))
 
+    @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_inmarket_iol_does_not_need_a_legacy_baseline_file(self):
         self.current["market_provider"] = "IOL_REST"
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
@@ -596,6 +644,7 @@ class DispatcherTests(unittest.TestCase):
              patch.object(jobs, "read_regular", side_effect=AssertionError("unexpected cursor read")):
             self.assertEqual(jobs.run_job(jobs.INMARKET, root=self.root, identity=self.identity)["exit_code"], 0)
 
+    @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_inmarket_journals_separate_red_and_green_checks_when_latest_file_is_replaced(self):
         self.current["market_provider"] = "IOL_REST"
         latest = self.root / "private-summary.json"

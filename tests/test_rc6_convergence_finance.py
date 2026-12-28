@@ -277,7 +277,7 @@ def test_u22_capacity_at_cut_is_unchanged_by_later_terminal_event(tmp_path, monk
     broker = PaperBroker(PaperStore(str(tmp_path / "paper.sqlite")), initial_cash="100000000",
         risk_pct="0.005", max_positions=10, participation="1", max_position_pct="1",
         max_total_exposure_pct="1", clock_fn=lambda: CUT, session_policy=None,
-        require_supervisor=False, ai_mode="OFF", economics_mode="SHADOW", daily_loss_pct="5")
+        require_supervisor=False, ai_mode="OFF", economics_mode="REPORT_ONLY", daily_loss_pct="5")
     broker.family_paper.open_future(dlr(), lifecycle_id="FUT-1", event_id="OPEN",
         entry_price="1500", entry_cost="100", quantity="1", occurred_at=OPEN, book_at=OPEN)
     before = portfolio_capacity(broker, "ARS", CUT)

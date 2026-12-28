@@ -39,11 +39,9 @@
   Para nuevas simulaciones por símbolo, usar el plazo de rescate publicado
   para ese fondo y moneda por IOL desde que se observó. Mostrar el plazo de
   la clase CAFCI y la fecha de cada fuente si difieren.
-- En SHADOW, identificar los escenarios CAFCI por el código de la clase.
-  Para un símbolo que IOL todavía no vincula con esa clase, mostrar su
-  carácter condicional y el origen del plazo de liquidación. Conciliar
-  débito, cuotapartes, valuación de rescate y efectivo disponible en fecha.
-  [Causas y datos observados en #249](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7441787869)
+- Usar el código de clase CAFCI como evidencia financiera, no como identidad
+  operable si IOL aún no vincula el símbolo. Conciliar débito, cuotapartes,
+  valuación de rescate y efectivo disponible según el ledger y los recibos.
 - En A3, resolver los símbolos mensuales del histórico público con el mapeador
   de CEM. Verificar producto, mes y año, conservar cierre y ajuste por separado
   y rechazar dos identidades que pidan el mismo contrato. La admisión usa su
@@ -60,13 +58,10 @@
   Registrar el primer fallo, el RCA y los avances en la
   [matriz histórica de migración](docs/auditoria-rc6/MATRIZ_MIGRACION_RUEDA.md)
   cuando corresponda y en la continuidad actual de GitHub.
-- Para FCI, cauciones, bonos y ON, abrir **Trading → Resultados SHADOW por
-  familia**. Contrastar la fuente, la hora, la moneda, los costos, la entrada,
-  la salida y la disponibilidad de caja con el recibo del worker y su SHA.
-  Una simulación retrospectiva conserva la fecha en que se conocieron los
-  datos. Usar el comprobante del ledger PAPER para acreditar un fill de esa
-  cuenta. Probar el reinicio con posición abierta, el dato vencido y la
-  continuidad cuando falta el preopen de acciones.
+- Para FCI, cauciones, bonos y ON, auditar entradas, gestión y salidas en
+  Trading por familia, con el comprobante del ledger PAPER, la identidad,
+  hora, moneda y costos. Probar reinicio con posición abierta, dato vencido
+  y continuidad cuando falta el preopen de acciones.
 
 La entrada de trabajo es AGENTS. El [índice de vigencia](docs/ACTIVE_DOCUMENTATION.md)
 distingue documentación activa de evidencia e historia. El procedimiento está en
@@ -91,7 +86,7 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
 
 ## Seguridad permanente
 
-- PAPER/SHADOW ONLY; modo esperado `PRODUCTION_PAPER / SIMULATION`.
+- PAPER ONLY; modo esperado `PRODUCTION_PAPER / SIMULATION`.
 - Órdenes reales bloqueadas. `real_orders_sent=0` es un requisito; sólo declararlo
   medido con evidencia del runtime correspondiente.
 - IOL REST es la única integración operativa de mercado; las fuentes propias
@@ -187,7 +182,9 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
 - Readiness es por instrumento y fail-closed. `ALL_CONTRACT_FAMILIES` no significa
   todos READY; CI verde, más operaciones o un replay rentable no prueban edge.
 - Cambios de estrategia conservan baseline, causalidad temporal y costos;
-  evaluar en SHADOW antes de cambiar decisiones. Preservar linaje y datos.
+  evaluar únicamente contrafácticos posrueda desde capturas factuales PAPER.
+  No hay autoridad de entrada o salida en los resultados contrafácticos.
+  Preservar linaje y datos.
 
 ## Evidencia y cierre
 

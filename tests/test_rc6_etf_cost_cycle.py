@@ -201,7 +201,7 @@ def test_scalping_etf_range_waits_for_exact_sized_cost(book, monkeypatch, commis
     # even the high-fee scenario pass projected economics; the observed
     # event range remains unchanged and must still veto that candidate.
     monkeypatch.setattr(runtime, "broker_from_environment", lambda store, **kwargs:
-        broker(store, clock, admission_guard=kwargs["admission_guard"], economics_mode="SHADOW",
+        broker(store, clock, admission_guard=kwargs["admission_guard"], economics_mode="REPORT_ONLY",
                target_gain_pct=".50"))
     record = {"ticker": "MERV", "instrument_type": "ACCIONES", "currency": "ARS", "market": "BYMA",
               "settlement": "A-24HS", "capability": "READY_PAPER_SPOT", "status": "AVAILABLE"}

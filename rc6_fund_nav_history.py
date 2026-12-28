@@ -22,13 +22,13 @@ MAX_MARKS = 64
 NATIVE_NAV_REFERENCE_POLICY = "LAST_KNOWN_NAV_PAPER_MODEL"
 SAME_DAY_NAV_CONFLICT = "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"
 NAV_CLOCK_REJECTED = "FCI_DAILY_NAV_PROVENANCE_INVALID"
-ARCHIVE_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_iol_history_20261205.json"
+ARCHIVE_FILE = Path(__file__).parent / "reference_data/financial/fci_iol_history_20261205.json"
 # The independent IOL receipt is also recorded in the dated IOL/CAFCI comparison.
 ARCHIVE_SHA256 = "7a7b28f59c58ff17009bd87205f9af273e2bf2552791c982bebaae8cde64f562"
 ARCHIVE_KNOWN_AT = "2026-12-05T14:04:41.031000+00:00"
-TERMS_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_cafci_terms_20261204.json"
+TERMS_FILE = Path(__file__).parent / "reference_data/financial/fci_cafci_terms_20261204.json"
 TERMS_SHA256 = "e242d4e8ba24465857b0f5c2ae969286d14dc0dc5688d8588c8b75cc6f584929"
-IOL_REDEMPTION_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_iol_redemption_20261205.json"
+IOL_REDEMPTION_FILE = Path(__file__).parent / "reference_data/financial/fci_iol_redemption_20261205.json"
 IOL_REDEMPTION_SHA256 = "a9c291fff7523fd5b8102e56f8bfa21a9bb88b30e42a88cdb0dc2acd6f406853"
 _DECIMAL = re.compile(r"[0-9]{1,18}(?:\.[0-9]{1,16})?\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -255,11 +255,11 @@ def business_date(day, sessions):
         for _ in range(32):
             day += timedelta(days=direction)
             if day.year not in ANIOS_AUDITADOS:
-                raise ValueError("FCI_SHADOW_SETTLEMENT_CALENDAR_UNKNOWN")
+                raise ValueError("FCI_SETTLEMENT_CALENDAR_UNKNOWN")
             if es_dia_habil_operativo(day):
                 break
         else:
-            raise ValueError("FCI_SHADOW_SETTLEMENT_CALENDAR_UNKNOWN")
+            raise ValueError("FCI_SETTLEMENT_CALENDAR_UNKNOWN")
     return day
 
 
@@ -490,7 +490,7 @@ def required_valuation_date(at):
     """Conservative PAPER requirement under the audited BYMA settlement model."""
     day = aware_datetime(at).astimezone(TZ).date()
     if day.year not in ANIOS_AUDITADOS:
-        raise ValueError("FCI_SHADOW_SETTLEMENT_CALENDAR_UNKNOWN")
+        raise ValueError("FCI_SETTLEMENT_CALENDAR_UNKNOWN")
     return business_date(day, -1)
 
 

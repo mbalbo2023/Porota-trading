@@ -7,7 +7,8 @@ import math
 import pytest
 
 from rc6_dynamic_universe.common import digest
-from rc6_shadow_runtime.persistence import EvidenceFiles, FrozenJSONDict, streamed_digest
+from rc6_paper_evidence_files import EvidenceFiles
+from rc6_json_codec import FrozenJSONDict, streamed_digest
 
 
 @pytest.mark.parametrize('seed', range(20))

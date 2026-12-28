@@ -15,7 +15,7 @@ def native(tmp_path, monkeypatch):
     monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "1000")
     monkeypatch.setenv("POROTA_BUILD_SHA", "c" * 40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "d" * 40)
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path / "market"))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path / "market"))
     store = runtime_store(path)
     with store.connect() as db:
         db.execute("UPDATE observer_state SET session_state='MARKET_CLOSED'")
@@ -100,7 +100,7 @@ def test_fci_summary_reads_received_history_and_preserves_nav_first_knowledge(na
            "fci_nav_reads":{symbol:{"symbol":symbol, "market":"BCBA", "currency":"ARS",
            "state":history["last_read_state"], "response_sha256":history["last_response_sha256"],
            "attempted_at":history["last_read_at"]}}}
-    root = Path(release.os.environ["POROTA_IOL_SHADOW_ROOT"])
+    root = Path(release.os.environ["POROTA_IOL_OBSERVATION_ROOT"])
     root.mkdir()
     (root / "iol_family_reference_latest.json").write_text(json.dumps(ref))
     monkeypatch.setattr(source, "_brief_call", lambda *_: pytest.fail("release metadata attempted a provider call"))
@@ -195,13 +195,15 @@ def test_release_never_runs_counterfactual_even_when_daily_owner_due(native, mon
     assert receipt["counterfactual"]["calendar_phase_due"] is canonical_due
     assert receipt["state"] == "PARTIAL_SCOPE" and receipt["real_orders_sent"] == 0
     assert learning_release_receipt_valid(receipt, "c" * 40)
-    # Monthly/Scalping share the artifact DB schema but may not add CF
-    # closures, attempts, or scheduled receipts on release.
+    # The shared artifact retains its historical filename; a release is
+    # never authorized to initialize even empty CF schema objects.
     import sqlite3
     artifact = close._reports(native[0], None) / close.DB_NAME
     with sqlite3.connect(artifact) as db:
-        for table in ("closures", "attempts", "scheduled_daily_receipts"):
-            assert db.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"monthly_performance", "scalping_audit_runs"} <= tables
+        assert not {"closures", "attempts", "scheduled_daily_receipts", "profile_result_cuts",
+                    "profile_result_rows", "comparisons", "evidence"} & tables
 
 
 def test_counterfactual_legacy_budget_failure_summary_remains_allowlisted():

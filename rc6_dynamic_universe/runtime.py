@@ -1,16 +1,17 @@
-"""Read-only bridge from existing runtime snapshots to SHADOW observation plans."""
+"""Read-only bridge from existing runtime snapshots to read-only PAPER observation plans."""
 from datetime import timedelta
 import sqlite3
 import json
 from pathlib import Path
 from time import monotonic
 from rc6_signal_contracts import CONFIRMED_INTRADAY_PRICE_STATES, CONFIRMED_INTERVAL_VOLUME
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 from .common import identity, stamp
 
 
 # The catalogue needs its full safety bound. Observation sources can carry
 # tens of thousands of same-day rows, while only the latest bounded slice is
-# used for SHADOW. A source cap reserves time for the following SQLite stages.
+# used for observation planning. A source cap reserves time for the following SQLite stages.
 OBSERVATION_SOURCE_CAP = 3000
 
 
@@ -89,8 +90,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
             return row["packed_payload"]
 
         connection.set_progress_handler(progress, 1000)
-        state = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if not state or state["mode"] != "PRODUCTION_PAPER" or state["real_orders_sent"] != 0:
+        if not exact_paper_ledger_zero(connection):
             raise ValueError("PAPER_SAFETY_REQUIRED")
         # The live planner consumes the READY projection. Only the archive
         # uses the full catalogue, so it derives READY from its single read.
@@ -118,7 +118,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
 
             iol_capacity_cycles = read_cycles(connection, through=at)
         if market_provider == "IOL_REST" and "market_snapshots" in tables:
-            from be_paper_engine import PaperStore
+            from rc6_quote_snapshot_read_contract import latest_quote_row, quote_from_snapshot
             from rc6_iol_intraday import FRESH_SECONDS, inputs, quote_matches, read_windows
             from rc6_signal_contracts import event_window_contract
             capacity = safe_iol_capacity(iol_capacity_cycles, as_of=at)
@@ -134,10 +134,10 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                     continue
                 if (at - stamp(points[-1]["event_at"])).total_seconds() > FRESH_SECONDS:
                     continue
-                row = PaperStore.latest_quote_row(connection,
+                row = latest_quote_row(connection,
                     dict(zip(("symbol", "asset_class", "market", "currency", "settlement"), key)))
                 if row:
-                    quote = PaperStore.quote_from_snapshot(row)
+                    quote = quote_from_snapshot(row)
                     if (quote_matches(quote, window) and not quote.opening_block_reason
                             and not quote.time_error(at.isoformat(), require_trade=True)
                             and 0 < quote.bid <= quote.ask and min(quote.bid_size, quote.ask_size) > 0):
@@ -309,7 +309,7 @@ def _read_tenure_books(connection, rows, at, target):
     The indexed latest-ID check rejects a superseding unusable/future quote.
     Never backfill from an older receipt or add these keys to intraday eligibility.
     """
-    from be_paper_engine import PaperStore
+    from rc6_quote_snapshot_read_contract import quote_from_snapshot
     from rc6_iol_intraday import FAMILIES, FRESH_SECONDS
     from rc6_paper_admission_gate import iol_market_quote_reason
     ids, seen = [], set()
@@ -339,7 +339,7 @@ def _read_tenure_books(connection, rows, at, target):
                AND length(q.contract_json)<=65536 AND length(q.iol_trade_evidence)<=65536"""
     for record in connection.execute(sql, (json.dumps(ids),)):
         try:
-            quote = PaperStore.quote_from_snapshot(record)
+            quote = quote_from_snapshot(record)
             key = tuple(record[k] for k in ("symbol", "asset_class", "market", "currency", "settlement"))
             if quote.contract and quote.contract.key == key and not iol_market_quote_reason(quote, at):
                 target[key] = quote

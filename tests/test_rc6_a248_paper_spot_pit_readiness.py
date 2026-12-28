@@ -198,8 +198,8 @@ def test_scanner_dispatches_only_unique_full_requests(store, scan_once, monkeypa
     # planner contract. The current IOL scanner cannot borrow that authority.
     _, _, _, _, _, historical = observer._runtime_readiness(store)
     assert {tuple(scope["identity"]) for scope in historical["active_plan"]["read_scopes"]} == historical_expected
-    if dynamic:
-        assert all(scope["priority"] == "WARM" for scope in historical["active_plan"]["read_scopes"])
+    assert not historical["active_plan"].get("dynamic_selection")
+    assert all(scope["priority"] != "WARM" for scope in historical["active_plan"]["read_scopes"])
     # IOL's wire has no currency selector. The historical two-currency ticker
     # must not authorize either native read. Supply a separate unambiguous
     # fixture before testing the real current queue for T0 and T1.

@@ -20,7 +20,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = ROOT / '.github/workflows/porota-deploy-v2-promote.yml'
+WORKFLOW = ROOT / '.github/workflows/porota-deploy-v2-promote-production.yml'
 CANDIDATE = 'a' * 40
 HELPER = b'# exact frozen A176 helper\nVALUE = 42\n'
 STAGED_START = (

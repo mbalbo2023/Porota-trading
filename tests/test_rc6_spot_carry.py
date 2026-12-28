@@ -81,9 +81,12 @@ def test_carry_restarts_weekend_and_closes_at_remaining_trading_minutes(broker):
             WHERE phase='ORIGINAL'""").fetchone()[0])["exit_clock"]
         assert trace["original_clock"] == "EOD_PAPER" and trace["intent_minus_deadline_s"] == 0
         assert not db.execute("SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON'").fetchone()
-    from tests.test_rc6_spot_horizon import shadow_replay
-    comparison = shadow_replay(restarted,p["paper_id"],at("31","18:00"))["comparison"]
-    assert D(comparison["actual_minus_eod_mark"]) == D(comparison["actual_net"]) - D(proof["immediate_exit_net"])
+        fills = [dict(row) for row in db.execute("SELECT * FROM paper_fills ORDER BY id")]
+        assert [row["side"] for row in fills] == ["BUY_SIMULATED", "SELL_SIMULATED"]
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+    closed, = restarted.store.recent_closed()
+    assert D(closed["net_pnl"]) == D(closed["gross_pnl"]) - sum(D(row["costs"]) for row in fills)
+    assert receipt(restarted) == proof
 
 
 @pytest.mark.parametrize("params,reason",[
@@ -164,20 +167,25 @@ def test_gap_sample_has_to_be_available_before_remaining_time_expires(broker, ar
         assert proof["reason"] == "CARRY_GAP_OUTSIDE_REMAINING_WINDOW"
         assert proof["gap_pairs_outside_deadline"] == 1
     else:
-        assert proof["gap_sensitivity"]["decision"] == "NO_VERIFICADO"
-        assert D(proof["gap_sensitivity"]["flat_gap_minus_immediate"]) <= 0
+        assert "gap_sensitivity" not in proof
+        assert proof["gap_inputs"]["observed_sessions"] == 1
+        assert len(proof["gap_inputs"]["scenario_nets"]) == 1
+        assert D(proof["reference_net"]) <= D(proof["immediate_exit_net"])
 
 
-def test_single_winning_gap_dependency_is_recorded_never_promoted(broker):
+def test_single_winning_gap_inputs_frozen_without_alternative_decision(broker):
     broker.store.add_quote(book("26","16:50","100"))
     broker.store.add_quote(book("27","10:30","100"))
     p,q = prepare(broker)
     assert sup(broker,q).supervise(p,q,q.observed_at).state == "OPEN"
     proof = receipt(broker)
     assert proof["decision"] == "CARRY"
-    sensitivity = proof["gap_sensitivity"]
-    assert sensitivity["decision"] == "EXIT" and sensitivity["decision_effect"] == "OBSERVE_ONLY"
-    assert D(sensitivity["leave_one_session_out_min_advantage"]) <= 0
+    assert "gap_sensitivity" not in proof
+    inputs = proof["gap_inputs"]
+    assert set(inputs) == {"schema", "observed_sessions", "scenario_nets"}
+    assert inputs["observed_sessions"] == 2
+    assert len(inputs["scenario_nets"]) == len(proof["gap_pairs"]) == 2
+    assert sum(map(D, inputs["scenario_nets"])) / 2 == D(proof["modeled_gap_net_mean"])
 
 
 def test_changed_session_does_not_extend_or_reauthorize_a_carry(broker):
@@ -216,11 +224,11 @@ def test_economic_ratio_and_gate_authority_are_separate(broker):
     broker.stop_loss_pct = D(".02")
     broker.slippage = D(".0002")
     broker.min_net_reward_risk = D("1.20")
-    broker.economics_mode = "SHADOW"
+    broker.economics_mode = "REPORT_ONLY"
     features = {}
     assert broker._economic_admission(q, features) == ""
     review = features["economics"]
-    assert not review["passed"] and features["economics_mode"] == "SHADOW"
+    assert not review["passed"] and features["economics_mode"] == "REPORT_ONLY"
     assert D(review["net_reward_risk"]).quantize(D(".00001")) == D(".94132")
     assert D(review["breakeven_win_rate"]).quantize(D(".0001")) == D(".5151")
     broker.economics_mode = "BINDING"
@@ -228,3 +236,51 @@ def test_economic_ratio_and_gate_authority_are_separate(broker):
     fast = {"execution_style":"SCALPING_PAPER"}
     assert broker._economic_admission(q, fast) == ""
     assert D(fast["economics"]["net_reward_risk"]).quantize(D(".00001")) == D("1.42838")
+
+
+def test_carry_gap_capture_budget_does_not_change_paper_decision(broker, monkeypatch):
+    import rc6_spot_carry as carry
+    monkeypatch.setattr(carry,"MAX_GAP_INPUTS",0)
+    p,q = prepare(broker)
+    assert sup(broker,q).supervise(p,q,q.observed_at).state == "OPEN"
+    proof = receipt(broker)
+    assert proof["decision"] == "CARRY"
+    assert D(proof["net_advantage_after_stress"]) > 0
+    assert "gap_sensitivity" not in proof
+    assert proof["gap_inputs"] == dict(schema=carry.GAP_INPUT_SCHEMA, observed_sessions=1,
+                                       reason="CARRY_GAP_INPUT_BUDGET_EXCEEDED")
+
+
+def test_real_carry_receipt_is_evaluated_only_by_postclose_materializer(broker, monkeypatch):
+    from datetime import datetime
+    import sqlite3
+    from pathlib import Path
+    from contextlib import closing
+    import rc6_counterfactual_close as close
+    import sys
+    # The audited December global postclose slot is admitted; do not
+    # bypass the existing calendar/closed-market guards in this test.
+    dates = {"26":"2026-11-30","27":"2026-12-01","28":"2026-12-02"}
+    monkeypatch.setattr(sys.modules[__name__],"at",lambda day,clock: f"{dates[day]}T{clock}:00-03:00")
+    broker.store.add_quote(book("26","16:50","100"))
+    broker.store.add_quote(book("27","10:30","100"))
+    p,q = prepare(broker)
+    assert sup(broker,q).supervise(p,q,q.observed_at).state == "OPEN"
+    proof = receipt(broker)
+    assert "gap_sensitivity" not in proof
+    # Synthetic fixture only; actual native PAPER receipt/event unchanged.
+    path = Path(broker.store.path)
+    monkeypatch.setenv("PAPER_V17_DB_PATH",str(path))
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
+    with broker.store.connect() as db:
+        db.execute("UPDATE observer_state SET mode='PRODUCTION_PAPER',real_orders_sent=0,session_state='MARKET_CLOSED' WHERE id=1")
+    target = close._reports(path,None)/close.DB_NAME
+    assert not target.exists()
+    closed = datetime.fromisoformat("2026-12-02T18:25:00-03:00")
+    assert close.materialize(at=closed)["daily_admission"] == "PUBLISHED"
+    with closing(sqlite3.connect(target)) as db:
+        result, = db.execute("SELECT result_json FROM carry_gap_evaluations").fetchone()
+        learned = json.loads(result)
+    assert learned["decision"] == "EXIT" and learned["paper_decision"] == "CARRY"
+    assert D(learned["leave_one_session_out_min_advantage"]) <= 0
+    assert receipt(broker) == proof

@@ -1,4 +1,4 @@
-"""View adapters to existing facts and a coherent future SHADOW cut."""
+"""View adapters to factual PAPER sources."""
 import json
 import os
 import re
@@ -42,7 +42,7 @@ SELECTION_REASONS = {
 def family_catalog_counts(p, *, reference_only=False):
     """Return zero only for successfully read tables, preserving both inventory clocks."""
     from bs_instrument_contracts import FAMILIES, family_name
-    from rc6_family_readiness import EXPLORATORY_FAMILIES, family_role
+    from rc6_family_readiness import EXPLORATORY_FAMILIES, active_family_role
     from .catalog_controls import family_controls, reference_family
 
     counts = {f: {} for f in sorted(EXPLORATORY_FAMILIES if reference_only else FAMILIES)}
@@ -77,7 +77,7 @@ def family_catalog_counts(p, *, reference_only=False):
             elif reference:
                 continue
             else:
-                _, parent = family_role(row["family"])
+                _, parent = active_family_role(row["family"])
                 try:
                     family = parent or family_name(row["family"])
                 except ValueError:
@@ -364,223 +364,14 @@ def iol_capacity_gaps(p, report):
     return tuple(open_capacity_gap(p, plan, json_object(plan.get("capacity"))) for plan in engines)
 
 
-def _published_empty_signal_lab(entry):
-    if not isinstance(entry, dict):
-        return False
-    count = entry.get("cohort_total", 0)
-    return "cohorts" not in entry and entry.get("rows") == [] and type(count) is int and count == 0
 
 
-def _lab_cut(p):
-    now = getattr(p, "now", None)
-    phase = byma_paper_spot_phase(now) if now is not None else None
-    if phase == "OPEN":
-        sample = getattr(p, "live_learning", {})
-        if sample.get("state") == "LIVE_LEARNING":
-            return sample, phase, True, False
-    cut = p.shadow
-    explicit_empty = _published_empty_signal_lab((cut.get("report") or {}).get("entry_signal_lab"))
-    previous_empty_format = explicit_empty and p.shadow_fresh
-    live = (phase not in {None, "CLOSED"} and p.shadow_fresh and cut.get("report", {}).get("phase") == phase
-            and isinstance(cut["report"].get("entry_signal_lab"), dict))
-    if now is not None and not live and not previous_empty_format:
-        cut = p.shadow_history
-    return cut, phase, live, previous_empty_format
 
 
-def _signal_cohort_measurements(row):
-    """Publish observed gross/modelled net fractions with their actual denominators.
-
-    These are not realized PAPER returns or an independent OOS sample. In an
-    old or malformed receipt a missing denominator never becomes zero, and a
-    fractional rate is converted to percentage points exactly once.
-    """
-    def count(key, limit=None):
-        value = row.get(key)
-        return value if type(value) is int and value >= 0 and (limit is None or value <= limit) else None
-
-    observations = count("observations")
-    def bounded_count(key):
-        return count(key, observations) if observations is not None else None
-
-    candidates = bounded_count("candidate_labels")
-    net = bounded_count("net_economic_observations")
-    net_candidates = (count("net_candidate_labels", min(candidates, net))
-                      if candidates is not None and net is not None else None)
-    distinct = bounded_count("distinct_native_market_inputs")
-    censored = bounded_count("path_censored_observations")
-    result = {"sample_size": observations, "observations": observations, "candidate_labels": candidates,
-              "net_economic_observations": net, "net_candidate_labels": net_candidates,
-              "distinct_native_market_inputs": distinct, "path_censored_observations": censored}
-    # Do not silently present mixed cost models as one versioned contract.
-    # Labels are fixed and counts must reconcile to the published net sample.
-    bases = {"FROZEN_VERSIONED_PAPER_COST_CONTRACT": "Contrato PAPER congelado",
-        "LEGACY_GENERIC_FAMILY_SENSITIVITY": "Sensibilidad genérica",
-        "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY": "Multiplicador/tarifa nativa congelada",
-        "LEGACY_BASIS_NO_VERIFICADO": "Base de costos histórica sin método acreditado"}
-    def cost_basis(key, denominator):
-        value = row.get(key)
-        if (denominator is None or not isinstance(value, dict) or not set(value) <= set(bases)
-                or any(type(n) is not int or n <= 0 for n in value.values())
-                or sum(value.values()) != denominator):
-            return None
-        return value
-    net_bases = cost_basis("net_cost_basis_counts", net)
-    candidate_bases = cost_basis("net_candidate_cost_basis_counts", net_candidates)
-    if (net_bases is None or candidate_bases is None
-            or any(n > net_bases.get(k, 0) for k, n in candidate_bases.items())):
-        result["net_cost_basis"] = "NO_VERIFICADO"
-    elif not net_bases:
-        result["net_cost_basis"] = "Sin neto medido"
-    else:
-        result["net_cost_basis"] = "; ".join(f"{bases[k]}: {n} (candidatas: {candidate_bases.get(k, 0)})"
-            for k, n in sorted(net_bases.items()))
-    identity = row.get("identity")
-    if (isinstance(identity, (list, tuple)) and len(identity) == 5
-            and all(isinstance(part, str) and part.strip() and part not in ("UNKNOWN", "NO_VERIFICADO") for part in identity)
-            and identity[1] == row.get("family") and identity[3] == row.get("currency")):
-        result["cohort_identity"] = " · ".join(identity)
-
-    for rate, denominator in (("hit_rate_gross", observations),
-                              ("candidate_hit_rate_gross", candidates),
-                              ("hit_rate_modeled_net", net),
-                              ("candidate_hit_rate_modeled_net", net_candidates)):
-        key = rate + "_pct"
-        value = decimal_amount(row.get(rate))
-        result[key] = str(value * 100) if denominator and value is not None and 0 <= value <= 1 else None
-        if result[key] is None:
-            result[key + "_reason"] = ("Sin observaciones medidas en este denominador." if denominator == 0 else
-                                        "Falta una tasa fraccional válida o su denominador en la publicación SHADOW.")
-    return result
 
 
-def _signal_lab_rows(p):
-    """Read a measured SHADOW sample without treating an archive as live selection."""
-    now = getattr(p, "now", None)
-    cut, phase, live, previous_empty_format = _lab_cut(p)
-    source = "CURRENT.json · laboratorio de entrada SHADOW"
-    report = cut.get("report") or {}
-    if live and cut.get("state") == "LIVE_LEARNING":
-        expected = "LIVE_LEARNING"
-        accepted = True
-        source = "live-learning.json.gz · laboratorio SHADOW de la rueda"
-    elif now is None:
-        # Other readers can supply an already observed cut without projection clocks.
-        expected = "OBSERVE_ONLY"
-        accepted = p.shadow_fresh and utc_clock(report.get("as_of")) is not None
-        source += " · muestra observada"
-    else:
-        expected = "COMMITTED_COHERENT_SHADOW" if live or previous_empty_format else "HISTORICAL_COHERENT_SHADOW"
-        accepted = cut.get("state") == expected and age(report.get("as_of"), now) is not None
-        source += (" · Mercado cerrado · corte histórico" if phase == "CLOSED" else
-                   " · corte vigente" if live else " · muestra observada" if previous_empty_format else
-                   " · corte histórico")
-    if not accepted:
-        reason = ("La lectura rechazó la generación SHADOW."
-                  if cut.get("reason") == "COMMITTED_GENERATION_REJECTED"
-                  else "Falta una generación SHADOW íntegra con reloj verificable.")
-        return Page(source, offset=p.offset, reason="Sin publicación verificable. " + reason)
-    entry = report.get("entry_signal_lab")
-    if _published_empty_signal_lab(entry):
-        return Page(source, total=0, state="AVAILABLE", offset=p.offset, as_of=report["as_of"],
-                    empty_message="El corte verificable no contiene cohortes en este alcance.")
-    if not isinstance(entry, dict):
-        return Page(source, offset=p.offset, as_of=report["as_of"],
-                    reason="Sin publicación verificable del laboratorio en este corte SHADOW.")
-    stamp = utc_clock(entry.get("as_of"))
-    if not stamp or stamp > utc_clock(report["as_of"]):
-        return Page(source, offset=p.offset, as_of=report["as_of"],
-                    reason="El laboratorio requiere un reloj propio válido anterior o igual al de la generación.")
-    cohorts = entry.get("cohorts")
-    count = entry.get("cohort_total")
-    if not isinstance(cohorts, list) or any(not isinstance(row, dict) or not row for row in cohorts):
-        return Page(source, offset=p.offset, as_of=entry["as_of"],
-                    reason="El laboratorio no publicó una lista válida de cohortes para este corte.")
-    if type(count) is int and count < len(cohorts):
-        return Page(source, offset=p.offset, as_of=entry["as_of"],
-                    reason="El total declarado de cohortes es menor que la cantidad de filas publicadas.")
-    if not cohorts:
-        if type(count) is not int or count != 0:
-            reason = (f"El corte declara {count} cohortes y faltan sus filas." if type(count) is int else
-                      "Falta un total entero de cohortes que acredite la publicación vacía.")
-            return Page(source, offset=p.offset, as_of=entry["as_of"],
-                        reason=reason)
-        message = ["El corte publicó cero cohortes con medición."]
-        observed = entry.get("native_decisions_observed")
-        registered = entry.get("registered")
-        if type(observed) is int and observed >= 0:
-            message.append(f"Se observaron {observed} decisiones nativas.")
-        if type(registered) is int and registered >= 0:
-            message.append(f"El laboratorio registró {registered} decisiones para evaluación prospectiva.")
-        message.append("Cada cohorte requiere una variante evaluada y una etiqueta de resultado con un libro posterior válido.")
-        return Page(source, total=0, state="AVAILABLE", offset=p.offset, as_of=entry["as_of"],
-                    empty_message=" ".join(message))
-    rows = []
-    filters = getattr(p, "filters", {})
-    for row in cohorts:
-        measures = {
-            "family": row.get("family"), "currency": row.get("currency"),
-            "strategy": row.get("strategy_id"), "cohort": row.get("variant"), "regime": row.get("regime"),
-            "horizon_seconds": row.get("horizon_seconds"), "entry_hour_art": row.get("entry_hour_art"),
-            "registry_version": row.get("registry_sha256"), "native_strategy_version": row.get("native_strategy_version"),
-            "state": UNKNOWN, "as_of": entry["as_of"], "score": None,
-            "cohort_total": count, **_signal_cohort_measurements(row),
-            "cohorts_truncated": entry.get("cohorts_truncated"),
-            "entry_authority": False, "promotion": "Deshabilitada",
-            "generation_id": cut.get("pointer", {}).get("generation_id"), "cut_state": expected, "source": source,
-            "reason": "Cohorte SHADOW observada. Falta una muestra independiente para acreditar OOS.",
-            "state_reason": "Falta validación fuera de muestra.",
-            "depth_reason": "La cohorte no publica una medición acreditada de profundidad por instrumento.",
-        }
-        if all(not filters.get(key) or str(measures[key]).upper() == filters[key].upper()
-               for key in ("family", "currency", "strategy")):
-            rows.append(measures)
-    denominator = str(count) if type(count) is int and count >= len(cohorts) else "sin total acreditado"
-    reason = (f"Cohortes del corte: {len(cohorts)}/{denominator}. "
-              "Los filtros de esta tabla son familia, moneda y estrategia.")
-    if not rows:
-        reason = "" if not cohorts or any(filters.get(k) for k in ("family", "currency", "strategy")) else reason
-    return Page(source, rows[p.offset:p.offset + 10], len(rows), "AVAILABLE", p.offset, entry["as_of"],
-                reason, empty_message="El corte verificable no contiene cohortes en este alcance.")
 
 
-def family_routing_page(p, payload, report_at):
-    """Distinguish the durable compact V2 receipt from live strategy metrics."""
-    source = "CURRENT.json · committed SHADOW generation · family_routing"
-    header = payload if isinstance(payload, dict) else {}
-    version = header.get("schema")
-    rejected = Page(source, offset=p.offset, as_of=report_at,
-                    reason="El esquema o las filas de enrutamiento SHADOW no son verificables.")
-    if version not in (None, "RC6_SHADOW_FAMILY_RUNTIME_V2"):
-        return rejected
-    if version:
-        payload = header.get("families")
-    elif header:
-        payload = next((header[k] for k in ("rows", "families", "evaluations", "registry")
-                        if isinstance(header.get(k), list)), None)
-    if not isinstance(payload, list):
-        return rejected
-    for row in payload:
-        if (not isinstance(row, dict) or not isinstance(row.get("family"), str) or not row["family"].strip()
-                or not isinstance(row.get("status"), str) or not row["status"].strip()
-                or row.get("entry_authority", False) is not False):
-            return rejected
-        if version and (type(row.get("catalog_count")) is not int or row["catalog_count"] < 0
-                        or row.get("entry_authority") is not False):
-            return rejected
-    partial = (not version or header.get("instruments_scope") == "FULL_COMPUTED_AUDIT"
-               or any(not row.get("strategy") for row in payload))
-    stamp = header.get("as_of") or report_at
-    rows = []
-    for item in payload:
-        rows.append({**item, "source": source, "schema": version,
-                     "as_of": item.get("as_of") or stamp, "mode": "SHADOW", "entry_authority": False,
-                     "source_authority": item.get("source_authority") or header.get("source_authority")})
-    reason = ("Recibo parcial por familia. Sólo se muestran campos publicados. La ausencia de estrategia, "
-              "aptitud o resultados económicos no equivale a cero." if partial else
-              "Enrutamiento por familia sin autoridad de entrada PAPER.")
-    return Page(source, rows[p.offset:p.offset+10], len(rows), "PARTIAL" if partial else "AVAILABLE",
-                p.offset, stamp, reason)
 
 
 def selection_count(plan):
@@ -599,47 +390,11 @@ def selection_count(plan):
 OPERATIONAL_KINDS = {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity"}
 
 
-def shadow_rows(p, kind):
-    """Analytical views use SHADOW only. Compatibility callers of old operational
-    kinds receive PAPER evidence, never a SHADOW plan or archive.
-    """
-    if kind in OPERATIONAL_KINDS:
-        return selection_rows(p, kind)
-    if kind in {"signals", "experiments"}:
-        return _signal_lab_rows(p)
-    cut = p.shadow
-    if not p.shadow_fresh:
-        # An independently verified parked worker is not an unknown worker;
-        # its historical data remains non-current, without a fabricated total.
-        state = "PARKED_NOT_DUE" if cut.get("state") == "SHADOW_PARKED_NOT_DUE" else UNKNOWN
-        return Page("CURRENT.json · laboratorio SHADOW", state=state, offset=p.offset,
-                    reason=cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
-    report = cut.get("report", {})
-    name = {"families": "family_routing", "strategies": "family_routing",
-            "exits": "economic_exit_lab", "event-risk": "event_risk"}.get(kind)
-    payload = report.get(name)
-    if name == "family_routing":
-        return family_routing_page(p, payload, report.get("as_of"))
-    if isinstance(payload, dict):
-        groups = [payload[k] for k in ("rows", "families", "evaluations", "registry")
-                  if isinstance(payload.get(k), list)]
-        payload = next((group for group in groups if group), groups[0] if groups else None)
-    if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
-        return Page("CURRENT.json · laboratorio SHADOW", offset=p.offset,
-                    as_of=report.get("as_of"), reason="DATASET_NOT_PUBLISHED")
-    # Validate the complete payload above, but only decorate the visible page.
-    # The original order and total are unchanged; do not duplicate all rows for
-    # each read-only dashboard request.
-    rows = [{**row, "entry_authority": False, "as_of": row.get("as_of") or report.get("as_of"),
-             "source": f"laboratorio SHADOW · {name}", "mode": "SHADOW"}
-            for row in payload[p.offset:p.offset+10]]
-    return Page("CURRENT.json · laboratorio SHADOW", rows, len(payload),
-                "AVAILABLE", p.offset, report.get("as_of"), "SHADOW; entry_authority=false")
 
 
 def selection_rows(p, kind):
     """Read current PAPER observation priority. Missing/stale/closed => unknown.
-    No coherent SHADOW generation, historical plan or lab can fill a gap.
+    No historical plan or lab can fill a current PAPER selection gap.
     """
     if kind not in OPERATIONAL_KINDS:
         raise ValueError("PAPER_OPERATIONAL_KIND")
@@ -1004,6 +759,11 @@ def config(p):
              "state_reason": f"{name} no está configurada en el entorno del dashboard.",
              "value_reason": f"El entorno del dashboard no publica {name}.",
              "origin_reason": "No hay un valor de entorno configurado para esta variable."} for name in names]
+    from rc6_runtime_default_contract import PAPER_ECONOMIC_MODES
+    for row in rows:
+        if (row["setting"] == "PAPER_ECONOMIC_GATE_MODE" and row["state"] == "CONFIGURED"
+                and str(row["value"]).upper() not in PAPER_ECONOMIC_MODES):
+            row.update(state=UNKNOWN, state_reason="Modo económico no admitido por el runtime actual; revisar configuración.")
     return Page("Entorno del dashboard. Ver el límite aplicado por moneda en Riesgo diario (paper_daily_risk).", rows, len(rows), "AVAILABLE")
 
 

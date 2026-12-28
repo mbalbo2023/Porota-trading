@@ -113,17 +113,12 @@ def _gather_weekly_data(days_back: int = 7) -> dict:
         "SUM(veto_risk) as vetoed FROM ai_decisions WHERE date(timestamp) >= ?",
         (since,),
     )
-    shadow = _query(
-        "SELECT COUNT(*) as n, SUM(agreed) as agreed FROM shadow_evaluations WHERE date(timestamp) >= ?",
-        (since,),
-    )
     return {
         "win_rate": win_rate,
         "rejected": rejected,
         "executed_n": executed[0]["n"] if executed else 0,
         "daily_pnl": daily_pnl,
         "ai_decisions": ai_decisions[0] if ai_decisions else {"n": 0, "avg_score": None, "vetoed": 0},
-        "shadow": shadow[0] if shadow else {"n": 0, "agreed": 0},
     }
 
 
@@ -136,7 +131,6 @@ def generate_weekly_html_report(days_back: int = 7) -> str:
     data = _gather_weekly_data(days_back)
     win_rate = data["win_rate"]
     ai = data["ai_decisions"]
-    shadow = data["shadow"]
 
     pnl_labels = [d["d"][5:] for d in data["daily_pnl"]]  # MM-DD
     pnl_values = [round(d["pnl"] or 0, 2) for d in data["daily_pnl"]]
@@ -152,7 +146,6 @@ def generate_weekly_html_report(days_back: int = 7) -> str:
     win_rate_txt = f"{win_rate['win_rate_pct']}%" if win_rate.get("win_rate_pct") is not None else "s/d"
     ai_score_txt = f"{ai['avg_score']:.2f}" if ai.get("avg_score") is not None else "s/d"
     ai_veto_pct = round((ai["vetoed"] or 0) / ai["n"] * 100, 1) if ai.get("n") else 0
-    shadow_agree_pct = round((shadow["agreed"] or 0) / shadow["n"] * 100, 1) if shadow.get("n") else None
 
     html = f"""<!DOCTYPE html>
 <html lang="es">
@@ -207,15 +200,6 @@ def generate_weekly_html_report(days_back: int = 7) -> str:
     <tr><th>Score macro promedio</th><td>{ai_score_txt}</td></tr>
     <tr><th>Tasa de veto (IA frenó por contexto macro/geopolítico)</th><td>{ai_veto_pct}%</td></tr>
   </table>
-
-  <h2>Grafo multi-agente (LangGraph, modo shadow/gating)</h2>
-  <table>
-    <tr><th>Evaluaciones registradas</th><td>{shadow.get('n', 0)}</td></tr>
-    <tr><th>Tasa de acuerdo con la lógica secuencial real</th>
-      <td>{f'{shadow_agree_pct}%' if shadow_agree_pct is not None else 's/d'}</td></tr>
-  </table>
-  <p style="font-size:0.85em;color:#666;">Esta es la evidencia que se acumula antes de evaluar un
-  futuro cutover a "gating real" — ver Documento Maestro, sección de roadmap.</p>
 
   <div class="footer">
     Informe generado automáticamente por z_reports_engine.py — Bot de Trading PPI v14.0.

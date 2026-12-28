@@ -1,9 +1,7 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 
-from rc6_shadow_runtime.persistence import EvidenceFiles
-from rc6_shadow_runtime.timing import PUBLICATION_HISTORY_FILE, PUBLICATION_HISTORY_SCHEMA
 from scripts.rc6_installed_runtime_metrics import CONTAINER_PROBE
 
 
@@ -55,38 +53,75 @@ def test_wal_size_distinguishes_absent_and_unavailable_without_writing(tmp_path,
     wal.symlink_to(database)
     assert probe['wal_size'](database) is None
 
+def _metrics_case(tmp_path):
+    from types import SimpleNamespace
+    manager = SimpleNamespace(root=tmp_path)
+    current = {'state': 'VALIDADO_RUNTIME', 'market_provider': 'IOL_REST',
+               'runtime_topology': 'PAPER_ONLY_V1', 'database': {'real_orders_sent': 0},
+               'source_sha': 'a' * 40, 'source_tree': 'b' * 40,
+               'image_id': 'sha256:' + 'c' * 64, 'attempt': '99-1',
+               'roles': {'observer': 'd' * 64, 'dashboard': 'e' * 64}}
+    containers = {
+        role: {'state': 'OBSERVED', 'role': role, 'container_id': cid,
+               'source_sha': current['source_sha'], 'source_tree': current['source_tree'],
+               'cgroup': {'state': 'OBSERVED', 'memory_current': 1024},
+               'sample_window': {'state': 'OBSERVED', 'duration_s': 1.0, 'cpu_cores_mean': 0.0}}
+        for role, cid in current['roles'].items()
+    }
+    return manager, current, containers
 
-def test_publication_window_fences_restart_pid_pointer_and_current_session(tmp_path, probe):
-    now = datetime(2026, 11, 27, 15, tzinfo=timezone.utc)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, _):
-            return now
+@pytest.mark.parametrize('failure', ['role_absent', 'role_probe_failed', 'wrong_cid', 'wrong_source_tree',
+                                    'wrong_role', 'cgroup_missing', 'cgroup_memory_missing',
+                                    'window_failed', 'window_cpu_missing', 'window_duration_zero',
+                                    'window_cpu_bool', 'window_cpu_infinite'])
+def test_aggregate_cannot_certify_partial_role_resource_evidence(tmp_path, monkeypatch, failure):
+    from scripts import rc6_installed_runtime_metrics as metrics
+    manager, current, containers = _metrics_case(tmp_path)
+    dashboard = containers['dashboard']
+    if failure == 'role_absent':
+        # An emitted role slot without result is not evidence.
+        containers['dashboard'] = {}
+    elif failure == 'role_probe_failed':
+        containers['dashboard'] = {'state': 'NO_VERIFICADO', 'reason': 'INSTALLED_CONTAINER_METRICS_UNAVAILABLE'}
+    elif failure == 'wrong_cid':
+        dashboard['container_id'] = current['roles']['observer']
+    elif failure == 'wrong_source_tree':
+        dashboard['source_tree'] = 'f' * 40
+    elif failure == 'wrong_role':
+        dashboard['role'] = 'observer'
+    elif failure == 'cgroup_missing':
+        dashboard.pop('cgroup')
+    elif failure == 'cgroup_memory_missing':
+        dashboard['cgroup'].pop('memory_current')
+    elif failure == 'window_failed':
+        dashboard['sample_window']['state'] = 'NO_VERIFICADO'
+    elif failure == 'window_cpu_missing':
+        dashboard['sample_window'].pop('cpu_cores_mean')
+    elif failure == 'window_duration_zero':
+        dashboard['sample_window']['duration_s'] = 0
+    elif failure == 'window_cpu_bool':
+        dashboard['sample_window']['cpu_cores_mean'] = True
+    elif failure == 'window_cpu_infinite':
+        dashboard['sample_window']['cpu_cores_mean'] = float('inf')
+    monkeypatch.setattr(metrics, 'database_snapshot', lambda _path: current['database'])
+    monkeypatch.setattr(metrics, '_host_capacity', lambda _manager: {})
+    monkeypatch.setattr(metrics, '_container_metrics', lambda _manager, _current, role: containers[role])
+    observed = metrics.observe_runtime_metrics(manager, current)
+    assert observed['state'] == 'NO_VERIFICADO'
+    assert observed['reason'] == 'INSTALLED_ROLE_RESOURCE_METRICS_INCOMPLETE'
+    assert observed['containers'] == containers
 
-    probe['datetime'] = Clock
-    start = now - timedelta(minutes=3)
-    worker = {'pid': 504, 'pid_alive': True, 'started_at': start.isoformat()}
-    observations = []
-    for sequence, age, duration in [(1, 90, 10), (2, 60, 30)]:
-        source = now - timedelta(seconds=age)
-        observations.append({'generation_id': str(sequence) * 64, 'sequence': sequence,
-            'manifest_sha256': 'a' * 64, 'phase': 'OPEN', 'source_as_of': source.isoformat(),
-            'publish_completed_at': (source + timedelta(seconds=duration)).isoformat(), 'total_seconds': duration})
-    latest = observations[-1]
-    status = {'status': 'SHADOW_OBSERVING', 'as_of': latest['source_as_of'],
-              'real_orders_sent': 0, 'real_routes': 'NOT_CALLED'}
-    sha, tree = 'b' * 40, 'c' * 40
-    with EvidenceFiles(tmp_path / 'shadow') as files:
-        files.write(PUBLICATION_HISTORY_FILE, {'schema': PUBLICATION_HISTORY_SCHEMA, 'worker_pid': worker['pid'],
-                    'source_sha': sha, 'source_tree': tree, 'observations': observations})
-        files.write('CURRENT.json', {key: latest[key] for key in ('generation_id', 'sequence', 'manifest_sha256')})
-        result = probe['publication_window'](files, worker, status, sha, tree)
-        assert result['open_cycle_samples'] == 2
-        assert result['open_cycle_p95_seconds'] == 29
-        assert result['last_generation']['generation_id'] == latest['generation_id']
-        assert probe['publication_window'](files, {**worker, 'pid': 505}, status, sha, tree)['state'] == 'NO_VERIFICADO'
-        restarted = {**worker, 'started_at': (start + timedelta(seconds=120)).isoformat()}
-        assert probe['publication_window'](files, restarted, status, sha, tree)['state'] == 'NO_VERIFICADO'
-        assert probe['publication_window'](files, worker, {**status, 'status': 'FAIL_CLOSED'}, sha, tree)[
-            'state'] == 'NO_VERIFICADO'
+
+def test_complete_bounded_role_resource_snapshot_does_not_certify_operational_window(tmp_path, monkeypatch):
+    from scripts import rc6_installed_runtime_metrics as metrics
+    manager, current, containers = _metrics_case(tmp_path)
+    monkeypatch.setattr(metrics, 'database_snapshot', lambda _path: current['database'])
+    monkeypatch.setattr(metrics, '_host_capacity', lambda _manager: {})
+    monkeypatch.setattr(metrics, '_container_metrics', lambda _manager, _current, role: containers[role])
+    observed = metrics.observe_runtime_metrics(manager, current)
+    assert observed['state'] == 'OBSERVED'
+    assert observed['scope'] == 'BOUNDED_ROLE_RESOURCE_SNAPSHOT'
+    assert observed['reason'] is None
+    assert observed['operational_window_state'] == 'NO_VERIFICADO'
+    assert observed['real_orders_sent'] == 0

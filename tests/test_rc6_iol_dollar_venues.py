@@ -12,26 +12,36 @@ RELATED = {"ars": "AAPL", "dollar": "AAPLD", "cable": "AAPLC"}
 
 
 @pytest.mark.parametrize("key", (MEP, CCL))
-def test_exit_diagnostic_reuses_verified_dollar_asset_without_another_read(tmp_path, tmp_path_factory, key):
-    from types import SimpleNamespace
+def test_exit_receipts_reuse_verified_dollar_asset_without_another_read(tmp_path, tmp_path_factory, key):
+    from datetime import timedelta
     from rc6_iol_market_gateway import IOLGatewayMarketReader
     from tests.test_rc6_iol_migration_offhost import register
-    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key) as (server, client, transport, _):
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key) as (_, client, transport, advance):
         register(client, "exit_reader")
         transport.currency = "USD"
         transport.overrides[key[0]] = {"related_symbols": RELATED}
         transport.overrides["depth"] = {"currency": "USD"}
-        seen = []
-        def inspect(identity, payload, received, *, asset=None):
-            seen.append((identity, payload.get("currency"), asset))
-        server.trade_stream = SimpleNamespace(compare_exit_depth=inspect, state="SUBSCRIBED")
         exit_reader = IOLGatewayMarketReader(client, consumer="exit_reader", clock=lambda: transport.now)
-        exit_reader.observe(key, priority="EXIT_CRITICAL", exit_only=True)
-        (identity, raw, asset), = seen
-        assert identity == key and raw == asset["currency"] == "USD"
-        validate_asset_identity(asset, key)
-        assert asset["related_symbols"] == RELATED
+        first = exit_reader.observe(key, priority="EXIT_CRITICAL", exit_only=True)
+        asset, depth = first.reads
+        assert (asset["endpoint"], depth["endpoint"]) == ("asset", "depth")
+        assert not asset["asset_reused"] and depth["wire_calls"] == 1
         assert transport.calls.count(key[0]) == transport.calls.count("depth") == 1
+        assert (first.quote.symbol, first.quote.asset_class, first.quote.market,
+                first.quote.currency, first.quote.settlement) == key
+        assert first.quote.opening_block_reason == "IOL_EXIT_OBSERVATION_ONLY"
+        assert first.current is None
+        advance(5)
+        transport.now += timedelta(seconds=5)
+        second = exit_reader.observe(key, priority="EXIT_CRITICAL", exit_only=True)
+        reused, next_depth = second.reads
+        assert reused["asset_reused"] and reused["wire_calls"] == 0
+        assert reused["received_at"] == asset["received_at"]
+        assert reused["generation"] == asset["generation"]
+        assert next_depth["wire_calls"] == 1
+        assert second.book.provider_at != first.book.provider_at
+        assert second.quote.monetary_identity() == first.quote.monetary_identity()
+        assert transport.calls.count(key[0]) == 1 and transport.calls.count("depth") == 2
 
 
 @pytest.mark.parametrize("key", (MEP, CCL))

@@ -132,7 +132,7 @@ def test_reviewed_static_bundle_binds_new_native_quotes_without_repinning(tmp_pa
                       observed_at=later.isoformat(), book_at=later.isoformat(),
                       trade_at=later.isoformat())
     second = load(changed, root, pin, at=later)
-    assert first["scenario"].status == second["scenario"].status == "SHADOW_HYPOTHESIS"
+    assert first["scenario"].status == second["scenario"].status == "INDICATIVE_RISK_SCENARIO"
     assert first["scenario"].signal == "POSITIVE_SCENARIO"
     assert first["runtime_evidence"]["manifest_sha256"] == pin
     assert second["runtime_evidence"]["manifest_sha256"] == pin
@@ -580,3 +580,40 @@ def test_iol_letter_keeps_reviewed_maturity_and_refuses_unproven_units(tmp_path,
         assert stale[0] == "HOLD" and stale[3]["reason_code"] == "FI_IOL_ENTRY_BOOK_OR_TRADE_STALE"
         assert_reviewed_letter_roundtrip(
             quote, root, broker, fresh_quote_at=lambda at: scanner_quote(server, client, transport, contract, at=at))
+
+
+def test_reviewed_pin_and_native_model_route_do_not_import_shadow_evaluator(tmp_path, monkeypatch):
+    import builtins
+    from rc6_fixed_income_scenario_contract import IndicativeScenario
+    import rc6_fixed_income_paper_model as native
+
+    quote, root, pin = reviewed_bundle(tmp_path)
+    expected = load(quote, root, pin)
+    original_import = builtins.__import__
+    def without_shadow(name, *args, **kwargs):
+        if name == "rc6_fixed_income_strategy_shadow":
+            raise AssertionError("PAPER input producer loaded the SHADOW evaluator")
+        return original_import(name, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "__import__", without_shadow)
+        actual = load(quote, root, pin)
+        assert actual == expected and type(actual["scenario"]) is IndicativeScenario
+        assert actual["scenario"].entry_authority is False
+        # The actual native model's economics are covered by its separate
+        # integration suite; this sentinel proves routing does not load SHADOW.
+        def native_only_import(name, *args, **kwargs):
+            if name == "rc6_fixed_income_scenario_model":
+                pytest.fail("Native liquidity path imported reviewed risk evaluator")
+            return without_shadow(name, *args, **kwargs)
+        m.setattr(builtins, "__import__", native_only_import)
+        m.delenv("POROTA_FI_EVIDENCE_MANIFEST_SHA256", raising=False)
+        m.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+        calls = []
+        marker = {"model_route": "SYNTHETIC_TEST_ONLY"}
+        def selected(store, quote, at, *, proposal_broker=None):
+            calls.append((quote.metadata_source, at))
+            return marker
+        m.setattr(native, "strategy_inputs", selected)
+        assert fixed_income_strategy_inputs(SimpleNamespace(), replace(quote, metadata_source="IOL_REST"),
+                                            AT.isoformat()) is marker
+        assert calls == [("IOL_REST", AT.isoformat())]

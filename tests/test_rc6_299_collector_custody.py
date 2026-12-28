@@ -13,7 +13,7 @@ import pytest
 
 from scripts import porota_rootless_host as host
 from scripts import porota_rootless_jobs as jobs
-from scripts import rc6_iol_shadow_collect as collector
+from scripts import rc6_iol_observation_collect as collector
 from scripts.rc6_source_cycle_dispatch import source_cycle_lock
 
 
@@ -48,7 +48,7 @@ def test_docker_client_timeout_does_not_free_an_active_child(tmp_path, custody, 
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from scripts import rc6_iol_shadow_collect as c
+from scripts import rc6_iol_observation_collect as c
 c._CUSTODY = Path(sys.argv[1])
 def start():
     print("started", flush=True)
@@ -139,7 +139,7 @@ def test_expired_future_malformed_or_missing_delivery_does_not_start(custody, mo
 def test_late_receipt_cannot_be_success_and_health_needs_no_custody(custody, monkeypatch):
     clock = iter([100, 110_000_000_100])
     monkeypatch.setattr(jobs, "monotonic_ns", lambda: next(clock))
-    command = Mock(return_value=subprocess.CompletedProcess((), 0, stdout="IOL_SHADOW_COLLECTION=COMPLETE"))
+    command = Mock(return_value=subprocess.CompletedProcess((), 0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE"))
     runtime = manager(SimpleNamespace(command_result=command))
     result = jobs._observer_iol_job(runtime, CURRENT, (), timeout=110)
     assert result.returncode == 124 and result.stdout == ""

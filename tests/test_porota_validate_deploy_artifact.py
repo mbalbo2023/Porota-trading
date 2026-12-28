@@ -674,13 +674,13 @@ def test_active_service_declaration_tracks_source_cycle_subprocess_and_import(tm
           "[Service]\nExecStart=/usr/bin/python3 "
           "/opt/porota-trading/scripts/rc6_source_cycle_dispatch.py\n")
     dispatcher = "scripts/rc6_source_cycle_dispatch.py"
-    child = "scripts/rc6_iol_shadow_collect.py"
+    child = "scripts/rc6_iol_observation_collect.py"
     write(repo, dispatcher, '''
 import subprocess
 import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
-STAGES = (("iol", "scripts/rc6_iol_shadow_collect.py", 110, "iol.json"),)
+STAGES = (("iol", "scripts/rc6_iol_observation_collect.py", 110, "iol.json"),)
 def run_cycle(runner=subprocess.run):
     for name, relative, timeout, output in STAGES:
         runner([sys.executable, str(ROOT / relative)])

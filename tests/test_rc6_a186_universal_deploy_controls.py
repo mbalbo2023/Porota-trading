@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 
-WORKFLOW = Path(__file__).resolve().parents[1] / '.github/workflows/porota-deploy-v2-promote.yml'
+WORKFLOW = Path(__file__).resolve().parents[1] / '.github/workflows/porota-deploy-v2-promote-production.yml'
 
 
 def steps():

@@ -10,26 +10,26 @@ EXPLICIT_ROLE_MAP={
     "aq_macro_backtest":"OPS_CLI_OFFLINE",
     "bj_sandbox_health_probe":"OPS_CLI_DIAGNOSTIC",
     "cy_a3_contract_bridge_hf6":"DEFERRED_INTEGRATION",
-    "cn_ppi_authenticated_family_scraper_hf6":"OPS_CLI_MANUAL_LEGACY",
+    "cn_ppi_authenticated_family_scraper_hf6":"RETIRED_LEGACY",
     "r_clear_kill_switch":"OPS_CLI_MANUAL",
     "fa_raw_evidence_store_rc6":"DEPLOYED_EVIDENCE_HELPER",
     "fm_critical_approval_unix_runtime_rc6":"HOST_RUNTIME_ACTIVE",
     "rc5_release_preflight":"RETIRED_LEGACY",
-    "rc6_trusted_browser_contract_collector":"HOST_RUNTIME_ACTIVE",
-    "rc6_contract_dom_collector":"HOST_RUNTIME_ACTIVE",
+    "rc6_trusted_browser_contract_collector":"RETIRED_LEGACY",
+    "rc6_contract_dom_collector":"RETIRED_LEGACY",
     "rc6_contract_dom_importer":"HOST_RUNTIME_ACTIVE",
 }
 EXPLICIT_ROLE_REASON={
     "aq_macro_backtest":"Backtest macro offline; se invoca a demanda.",
     "bj_sandbox_health_probe":"Probe Sandbox manual; no debe correr automáticamente en producción.",
     "cy_a3_contract_bridge_hf6":"A3 Primary privado no autenticado; bridge conservado sin inventar wiring.",
-    "cn_ppi_authenticated_family_scraper_hf6":"Scraper HF6 legacy con login explícito. Se conserva sólo para trazabilidad/manual; los timers RC4 usan exclusivamente trusted-device GET-only.",
+    "cn_ppi_authenticated_family_scraper_hf6":"Entrypoint PPI retirado por política IOL REST; sólo referencias y parsers de evidencia histórica.",
     "r_clear_kill_switch":"Emergency CLI humano; no debe ser llamado automáticamente.",
     "fa_raw_evidence_store_rc6":"Helper RC6 de archivo inmutable de evidencia; materializado y validado por el despliegue Wave 4, sin rutas de órdenes.",
     "fm_critical_approval_unix_runtime_rc6":"Entrypoint runtime RC6 invocado explícitamente por porota-critical-approval-rc6.service en el host.",
     "rc5_release_preflight":"Preflight exclusivo de RC5; sólo referenciado por workflows RC5 históricos y no pertenece al camino operativo RC6.",
-    "rc6_trusted_browser_contract_collector":"Collector W12 RC6 invocado dinámicamente por porota-contract-evidence-rc6-runtime.sh; superficie GET/HEAD/OPTIONS y sin rutas operativas.",
-    "rc6_contract_dom_collector":"Collector DOM RC6 desplegado como extensión read-only del runtime Contract Evidence; sólo cotizaciones autenticadas, GET/HEAD/OPTIONS, sin rutas /Operar ni capacidad de órdenes.",
+    "rc6_trusted_browser_contract_collector":"Entrypoint PPI retirado por política IOL REST; sólo referencias y parsers de evidencia histórica.",
+    "rc6_contract_dom_collector":"Entrypoint PPI retirado por política IOL REST; sólo referencias y parsers de evidencia histórica.",
     "rc6_contract_dom_importer":"Importer DOM RC6 invocado por el wrapper host Contract Evidence para materializar evidencia PPI_AUTHENTICATED_WEB sanitizada; no posee capacidad de órdenes.",
 }
 
@@ -56,10 +56,30 @@ def _referenced_modules(text, words, fallback):
     found.update(mod for mod, pattern in fallback.items() if pattern.search(text))
     return found
 
+def _package_sources(root):
+    # Only actual Python package trees. A nested fixture, unrelated checkout,
+    # symlink or directory without an __init__ marker cannot prove a live edge.
+    excluded = {'tests', 'scripts', 'docs', 'data', 'venv', '.venv', '__pycache__'}
+    def walk(directory, name):
+        for path in sorted(directory.iterdir()):
+            if path.is_symlink():
+                continue
+            if path.is_file() and path.suffix == '.py':
+                yield (name if path.name == '__init__.py' else f'{name}.{path.stem}'), path
+            elif (path.is_dir() and path.name not in excluded and path.name.isidentifier()
+                  and (path/'__init__.py').is_file() and not (path/'__init__.py').is_symlink()):
+                yield from walk(path, f'{name}.{path.name}')
+    for directory in sorted(root.iterdir()):
+        if (directory.is_dir() and not directory.is_symlink() and directory.name not in excluded
+                and directory.name.isidentifier() and (directory/'__init__.py').is_file()
+                and not (directory/'__init__.py').is_symlink()):
+            yield from walk(directory, directory.name)
+
+
 def build(root=ROOT):
     root=Path(root); modules={p.stem:p for p in root.glob('*.py') if p.name!='__init__.py'}
     imported_by=defaultdict(set); imports=defaultdict(set)
-    for mod,p in modules.items():
+    for mod,p in [*modules.items(), *_package_sources(root)]:
         try: tree=ast.parse(p.read_text(encoding='utf-8',errors='replace'))
         except Exception: continue
         for n in ast.walk(tree):
@@ -68,7 +88,7 @@ def build(root=ROOT):
                 for a in n.names:
                     name=a.name.split('.')[0]
                     if name in modules: imports[mod].add(name); imported_by[name].add(mod)
-            elif isinstance(n,ast.ImportFrom) and n.module:
+            elif isinstance(n,ast.ImportFrom) and n.module and n.level == 0:
                 name=n.module.split('.')[0]
                 if name in modules: imports[mod].add(name); imported_by[name].add(mod)
     text_refs=defaultdict(set)

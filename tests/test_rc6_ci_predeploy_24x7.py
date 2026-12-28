@@ -15,7 +15,9 @@ REPO = Path(__file__).resolve().parents[1]
 class TestPredeployTwentyFourSeven(unittest.TestCase):
     def test_predeploy_trigger_unconditional_on_market_hours(self):
         workflow = (REPO / ".github/workflows/porota-predeploy-v2.yml").read_text(encoding="utf-8")
-        self.assertIn("pull_request:", workflow)
+        self.assertNotIn("pull_request:", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn("if: false", workflow)
         self.assertIn("scripts/porota_ci.py", workflow)
         self.assertIn("scripts/porota_ci_functional.py", workflow)
         # Virtual 405-minute native sessions are allowed; these forbidden

@@ -17,8 +17,26 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 SCHEMA = "rc6.operator-dashboard-readonly.v1"
-CPU_SHARES = {"observer": 1024, "dashboard": 512, "shadow": 256}
+CPU_SHARES = {"observer": 1024, "dashboard": 512}
+_RETIRED_OPERATOR_ENV = frozenset({"POROTA_RC6_SHADOW_ISOLATED", "POROTA_SHADOW_DEFERRED_LEARNING",
+                                  "POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE"})
+
+
+def _require_native_topology(current):
+    """The current dashboard audit is not a predecessor-retirement validator."""
+    if (current.get("runtime_topology") != "PAPER_ONLY_V1"
+            or "shadow_isolated" in current or current.get("market_provider") != "IOL_REST"):
+        raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
+
+
+def _retired_operator_env_present(parsed_env):
+    return bool(_RETIRED_OPERATOR_ENV.intersection(parsed_env))
+
 IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
+ARCHIVE_LOCAL_HISTORY = {
+    "POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
+    "POROTA_ARCHIVE_HISTORY_STORAGE_MODE": "EXTERNAL_EXACT_V1",
+}
 # Only internally authored symbolic guard names may reach the receipt.
 ROOTLESS_SAFE_REASONS = frozenset({
     "ROOTLESS_SSH_IDENTITY_REQUIRED", "ROOTLESS_PRIVATE_HOME_UNVERIFIED",
@@ -136,7 +154,7 @@ class VisibleGaps(HTMLParser):
  def handle_starttag(self, tag, attrs):
   if tag in {"script","style"}: self.hidden+=1
   for name,value in attrs:
-   if name=='data-status' and value in {'NO_VERIFICADO','STALE','FRESH','BLOCKED','ERROR','RUNNING','DEGRADED','WAITING_MARKET','WAITING_WINDOW','NO_READY','RUNTIME_READY','COMMITTED_COHERENT_SHADOW','NO_VERIFICADO_AWAITING_RECONCILIATION','SHADOW_OBSERVING','FAIL_CLOSED','NO_OPERATIVO','OPERATIVO','AVAILABLE','UNAVAILABLE','READY','HOLD','WAITING','SAMPLED','PARTIAL','CONFLICT','HISTORY_STALE','HISTORY_GAPS','HISTORY_FUTURE_SESSION','HISTORY_CALENDAR_UNVERIFIED'}:
+   if name=='data-status' and value in {'NO_VERIFICADO','STALE','FRESH','BLOCKED','ERROR','RUNNING','DEGRADED','WAITING_MARKET','WAITING_WINDOW','NO_READY','RUNTIME_READY','PAPER_OPERATIONAL_SELECTION','PAPER_OPERATIONAL_CAPACITY','NO_VERIFICADO_AWAITING_RECONCILIATION','FAIL_CLOSED','NO_OPERATIVO','OPERATIVO','AVAILABLE','UNAVAILABLE','READY','HOLD','WAITING','SAMPLED','PARTIAL','CONFLICT','HISTORY_STALE','HISTORY_GAPS','HISTORY_FUTURE_SESSION','HISTORY_CALENDAR_UNVERIFIED'}:
     self.statuses[value]=min(1000,self.statuses.get(value,0)+1)
  def handle_endtag(self, tag):
   if tag in {"script","style"}: self.hidden=max(0,self.hidden-1)
@@ -537,15 +555,13 @@ def _rootless_context(*, runner=subprocess.run):
         raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
     sha, tree, image, attempt = (current.get(key) for key in
                                  ("source_sha", "source_tree", "image_id", "attempt"))
-    isolated = current.get("shadow_isolated", False)
-    provider = current.get("market_provider", "PPI")
-    expected_roles = ("observer", "dashboard", "shadow") if isolated is True else ("observer", "dashboard")
+    _require_native_topology(current)
+    expected_roles = ("observer", "dashboard")
     roles = current.get("roles")
     if (current.get("schema") != "porota.rootless.deploy.v1" or
             current.get("state") != "VALIDADO_RUNTIME" or current.get("phase") != "COMPLETE" or
             current.get("operating_mode") != "PRODUCTION_PAPER" or
             current.get("execution_mode") != "SIMULATION" or
-            type(isolated) is not bool or provider not in ("PPI", "IOL_REST") or
             type(current.get("real_orders_sent")) is not int or current["real_orders_sent"] != 0 or
             (current.get("health") or {}).get("orders_guard") != "BLOCKED" or
             not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or
@@ -621,10 +637,8 @@ def _rootless_context(*, runner=subprocess.run):
         def source_value(key):
             return parsed_env.get(key)
         state_row = item.get("State") if isinstance(item.get("State"), dict) else {}
-        iol_observer = provider == "IOL_REST" and role == "observer"
+        iol_observer = role == "observer"
         command = ["python", "o_dashboard.py" if role == "dashboard" else "bv_paper_runtime.py"]
-        if role == "shadow":
-            command.append("--dynamic-shadow-worker")
         if (item.get("Id") != roles[role] or
                 item.get("Name") != f"/porota-rc6-{role}-{attempt}" or
                 item.get("Image") != image or config.get("Image") != image or
@@ -636,12 +650,12 @@ def _rootless_context(*, runner=subprocess.run):
                 source_value("DASHBOARD_OPERATION_MODE") != "PRODUCTION_PAPER" or
                 source_value("EXECUTION_MODE") != "SIMULATION" or
                 source_value("REAL_ORDER_CAPABILITY") != "BLOCKED" or
-                parsed_env.get("POROTA_RC6_MARKET_PROVIDER", "PPI") != provider or
-                source_value("POROTA_RC6_SHADOW_ISOLATED") != ("1" if isolated and role == "observer" else None) or
+                parsed_env.get("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST" or
+                _retired_operator_env_present(parsed_env) or
                 source_value("POROTA_IOL_REST_CONFIG") != (IOL_CREDENTIAL_MOUNT if iol_observer else None) or
-                (provider == "IOL_REST" and {"IOL_USERNAME", "IOL_PASSWORD"}.intersection(parsed_env)) or
-                (role == "shadow" and any(key.startswith(("IOL_", "TELEGRAM_", "DASHBOARD_ACCESS_",
-                                                          "SESSION_", "COOKIE_")) for key in parsed_env)) or
+                {"IOL_USERNAME", "IOL_PASSWORD"}.intersection(parsed_env) or
+                any(key.startswith(("PPI_", "POROTA_PPI_", "PAPER_PPI_")) for key in parsed_env) or
+                {key: value for key, value in parsed_env.items() if key.startswith("POROTA_ARCHIVE_HISTORY_")} != ARCHIVE_LOCAL_HISTORY or
                 config.get("User") != "0:0" or config.get("WorkingDir") != "/app" or
                 config.get("Entrypoint") not in (None, []) or
                 config.get("Cmd") != command or
@@ -653,29 +667,21 @@ def _rootless_context(*, runner=subprocess.run):
         host = item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
         security = host.get("SecurityOpt") if isinstance(host.get("SecurityOpt"), list) else []
         network = str(host.get("NetworkMode", ""))
-        network_valid = network == "none" if role == "shadow" else (
-            network not in {"host", "none"} and not network.startswith("container:"))
+        network_valid = network not in {"host", "none"} and not network.startswith("container:")
         if (host.get("ReadonlyRootfs") is not True or host.get("Privileged") is not False or
                 host.get("CapDrop") != ["ALL"] or host.get("CapAdd") or
                 not any(value in {"no-new-privileges", "no-new-privileges:true"}
                         for value in security) or not network_valid or host.get("PidMode") == "host" or
                 type(host.get("PidsLimit")) is not int or not 0 < host["PidsLimit"] <= 512):
             raise ValueError("ROOTLESS_ROLE_ISOLATION_CHANGED")
-        if isolated:
-            if (host.get("Init") is not True or host.get("CpuShares") != CPU_SHARES[role] or
-                    any(host.get(key, 0) != 0 for key in ("Memory", "NanoCpus", "CpuQuota")) or host.get("CpusetCpus")):
-                raise ValueError("ROOTLESS_ROLE_ISOLATION_CHANGED")
-        elif any(type(host.get(key)) is not int or not 0 < host[key] <= limit
-                 for key, limit in (("Memory", 2 * 1024 ** 3), ("NanoCpus", 2_000_000_000))):
+        if (host.get("Init") is not True or host.get("CpuShares") != CPU_SHARES[role] or
+                any(host.get(key, 0) != 0 for key in ("Memory", "NanoCpus", "CpuQuota")) or host.get("CpusetCpus")):
             raise ValueError("ROOTLESS_ROLE_ISOLATION_CHANGED")
         root = Path("/opt/porota-trading")
         expected_mounts = {"/app/data": (str(root / "data"), True),
                            "/app/operator": (str(home / ".config/porota-rc6/operator"), False)}
         if iol_observer:
             expected_mounts[IOL_CREDENTIAL_MOUNT] = (str(state / "attempts" / attempt / "iol-rest.env"), False)
-        elif role == "observer":
-            expected_mounts["/run/secrets/ppi_production.json"] = (
-                str(root / ".secrets/ppi_production.json"), False)
         mounts = item.get("Mounts")
         tmpfs_sizes = {"/tmp": 128 * 1024 ** 2, "/home/botuser/.cache": 64 * 1024 ** 2,
                        "/home/botuser/.config": 16 * 1024 ** 2}
@@ -746,7 +752,7 @@ def audit_host(*, runner=subprocess.run):
                            "visible_status_counts": {key:value for key,value in
                                (item.get('visible_status_counts') if isinstance(item.get('visible_status_counts'),dict) else {}).items()
                                if key in {'NO_VERIFICADO','STALE','FRESH','BLOCKED','ERROR','RUNNING','DEGRADED',
-                                          'WAITING_MARKET','WAITING_WINDOW','NO_READY','RUNTIME_READY','COMMITTED_COHERENT_SHADOW','NO_VERIFICADO_AWAITING_RECONCILIATION','SHADOW_OBSERVING','FAIL_CLOSED','NO_OPERATIVO','OPERATIVO','AVAILABLE','UNAVAILABLE','READY','HOLD','WAITING','SAMPLED','PARTIAL','CONFLICT','HISTORY_STALE','HISTORY_GAPS','HISTORY_FUTURE_SESSION','HISTORY_CALENDAR_UNVERIFIED'}
+                                          'WAITING_MARKET','WAITING_WINDOW','NO_READY','RUNTIME_READY','PAPER_OPERATIONAL_SELECTION','PAPER_OPERATIONAL_CAPACITY','NO_VERIFICADO_AWAITING_RECONCILIATION','FAIL_CLOSED','NO_OPERATIVO','OPERATIVO','AVAILABLE','UNAVAILABLE','READY','HOLD','WAITING','SAMPLED','PARTIAL','CONFLICT','HISTORY_STALE','HISTORY_GAPS','HISTORY_FUTURE_SESSION','HISTORY_CALENDAR_UNVERIFIED'}
                                and type(value) is int and 0<=value<=1000}})
         scope = data.get("audit_scope")
         expected = POSTCLOSE_ROUTES if scope == "POSTCLOSE_ALL" else ROUTES if scope == "MARKET_CRITICAL" else ()

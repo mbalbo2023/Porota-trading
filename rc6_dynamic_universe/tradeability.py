@@ -1,4 +1,4 @@
-"""Causal, non-directional EquitySpot attention hypotheses (SHADOW/OOS).
+"""Causal, non-directional EquitySpot attention hypotheses (OBSERVATION/OOS).
 
 Daily history needs an audited session and both observation/publication clocks.
 Volumes require explicit units; monetary turnover requires the identity currency.
@@ -17,13 +17,13 @@ from zoneinfo import ZoneInfo
 from bs_instrument_contracts import family_name
 from .common import digest, identity, number, percentile, stamp
 
-VERSION = "WS-PERF-03-TRADEABILITY-v2"
+VERSION = "WS-PERF-03-TRADEABILITY-v3"
 _MARKET_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 EQUITY_FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 # These are prospective hypotheses, deliberately unrelated to historical P&L.
 DEFAULT_CONFIG = {
     "hypothesis_version": VERSION,
-    "evaluation": "SHADOW/OOS",
+    "evaluation": "OBSERVATION/OOS",
     "min_activity5": 0.6,
     "min_activity20": 0.5,
     "max_spread_bps": 50.0,
@@ -48,10 +48,10 @@ def _configuration(config):
     result = dict(DEFAULT_CONFIG)
     if config:
         if set(config) - set(result):
-            raise ValueError("UNKNOWN_SHADOW_HYPOTHESIS")
+            raise ValueError("UNKNOWN_OBSERVATION_HYPOTHESIS")
         result.update(config)
-    if result["evaluation"] != "SHADOW/OOS" or not result["hypothesis_version"]:
-        raise ValueError("SHADOW_OOS_REQUIRED")
+    if result["evaluation"] != "OBSERVATION/OOS" or not result["hypothesis_version"]:
+        raise ValueError("OBSERVATION_OOS_REQUIRED")
     for name, default in DEFAULT_CONFIG.items():
         if isinstance(default, (int, float)):
             value = number(result[name])
@@ -397,7 +397,7 @@ def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper
         for index, row in enumerate(sorted(members, key=lambda item: (-(item["tradeability_score"] or 0), item["identity"])), 1):
             row["rank"] = index
     rejected = {"history": rejected_history, "observations": rejected_quotes}
-    return {"version": VERSION, "mode": "SHADOW", "evaluation": "OOS_PENDING",
+    return {"version": VERSION, "mode": "OBSERVE_ONLY", "evaluation": "OOS_PENDING",
             "knowledge_cutoff": known_at.isoformat(),
             "cutoff": cut.isoformat(), "sessions": audited, "config": cfg,
             "config_fingerprint": digest(cfg), "rows": rows, "concentration_curves": curves,
@@ -435,8 +435,8 @@ def _preopen_payload(report, *, frozen_at, session_open, capacity_fingerprint):
         raise ValueError("PREVIOUS_SESSION_ONLY")
     if not capacity_fingerprint:
         raise ValueError("CAPACITY_FINGERPRINT_REQUIRED")
-    if report.get("mode") != "SHADOW" or report.get("real_orders_sent") != 0:
-        raise ValueError("SHADOW_PAPER_REQUIRED")
+    if report.get("mode") != "OBSERVE_ONLY" or report.get("real_orders_sent") != 0:
+        raise ValueError("OBSERVATION_PAPER_REQUIRED")
     if (report.get("version") != VERSION or report.get("config_fingerprint") != digest(report["config"])
             or stamp(report["provenance"]["cutoff"]) != cut):
         raise ValueError("REPORT_PROVENANCE_OR_CONFIG_MISMATCH")
@@ -477,7 +477,7 @@ def freeze_preopen_owned(report, *, frozen_at, session_open, capacity_fingerprin
     Hashing uses the strict public JSON policy, including no default coercion.
     """
     import hashlib
-    from rc6_shadow_runtime.persistence import _canonical_chunks
+    from rc6_json_codec import _canonical_chunks
     payload = _preopen_payload(report, frozen_at=frozen_at, session_open=session_open,
                                capacity_fingerprint=capacity_fingerprint)
     encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -612,7 +612,7 @@ def anomaly_events(history, observations, *, as_of, config=None):
                        "provenance": {"source": latest.get("source"), "published_at": latest["published_at"],
                                       "profile_sessions": sorted(profiles), "cutoff": cut.isoformat()},
                        "cedear_features": _cedear_features({}, current_rows, cut) if family == "CEDEARS" else {}})
-    return {"version": VERSION, "mode": "SHADOW", "as_of": cut.isoformat(), "config": cfg,
+    return {"version": VERSION, "mode": "OBSERVE_ONLY", "as_of": cut.isoformat(), "config": cfg,
             "config_fingerprint": digest(cfg), "events": events,
             "inputs_hash": digest({"history": history, "observations": observations}),
             "rejected_inputs": {"history": h_rejected, "observations": o_rejected},

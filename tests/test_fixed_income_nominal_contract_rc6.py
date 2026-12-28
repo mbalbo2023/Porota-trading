@@ -20,7 +20,8 @@ def test_below_minimum_and_step_are_blocked():
     except m.NominalContractError as e: assert str(e)=='NOMINAL_STEP_MISMATCH'
 def test_unknown_identity_is_fail_closed(): assert m.evaluate(ev(market='UNKNOWN'))['status']=='IDENTITY_UNVERIFIED'
 def test_offline_no_db_network_orders():
-    m.assert_shadow_only(); tree=ast.parse(inspect.getsource(m)); imports=[]
+    assert m.NominalContract.__dataclass_fields__["paper_execution_authorized"].default is False
+    tree=ast.parse(inspect.getsource(m)); imports=[]
     for n in ast.walk(tree):
         if isinstance(n,ast.Import): imports.extend(a.name for a in n.names)
         elif isinstance(n,ast.ImportFrom) and n.module: imports.append(n.module)

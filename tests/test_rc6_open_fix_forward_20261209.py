@@ -13,7 +13,7 @@ import rc6_fund_paper_runtime as funds
 from rc6_trader_dashboard.projection import Projection, Store
 from tests.test_rc6_iol_exit_wire_capacity import adaptive_window
 from tests.test_rc6_iol_migration_offhost import AT, GGAL
-from tests.test_rc6_shadow_runtime_wiring import make_store
+from tests.fixtures.rc6_paper_market_fixtures import make_store
 
 
 def test_mixed_iol_catalog_keeps_the_valid_identity_and_explains_the_rejection(tmp_path, monkeypatch):

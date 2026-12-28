@@ -121,6 +121,11 @@ def test_sre_y_backup_incluyen_restore_real(tmp_path, monkeypatch):
     source = inspect.getsource(services.collect_sre)
     assert "PRAGMA quick_check" not in source
     assert "DELEGATED_TO_RC6_FULL_DB_INTEGRITY" in source
+    # This positive restore fixture writes a genuinely small SQLite/gzip
+    # backup. Its admission must not depend on the free bytes of the CI host;
+    # keep the real admission formula and later restore checks in place.
+    monkeypatch.setattr(services.shutil, "disk_usage",
+                        lambda _path: type("Usage", (), {"free": 4 * 1024 ** 3})())
     result = services.create_backup(store, force=True)
     assert result and Path(result).exists()
     with gzip.open(result, "rb") as source:
@@ -162,6 +167,10 @@ def test_backup_admission_accounts_for_two_copies_and_reserve(tmp_path, monkeypa
                         lambda _path: type("Usage", (), {"free": reserve + 2047})())
     assert services._backup_disk_admission(source, tmp_path) == (
         False, reserve + 2047, reserve + 2048)
+    monkeypatch.setattr(services.shutil, "disk_usage",
+                        lambda _path: type("Usage", (), {"free": reserve + 2048})())
+    assert services._backup_disk_admission(source, tmp_path) == (
+        True, reserve + 2048, reserve + 2048)
 
 
 def test_remove_sqlite_bundle_elimina_principal_wal_y_shm(tmp_path):

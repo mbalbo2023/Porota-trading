@@ -9,7 +9,7 @@ import bg_paper_dashboard as dashboard
 import eq_dashboard_table_layout_rc6 as table_layout
 import ops_introspection_rc6 as introspection
 import rc6_dashboard_responsive_ux as responsive
-import zz_wave8_dashboard_live_rc6 as live_overlay
+from rc6_trader_dashboard.design_system import CSS as TERMINAL_CSS
 
 
 def test_heartbeat_age_is_never_negative_during_concurrent_update():
@@ -137,15 +137,11 @@ def test_navigation_and_cell_controls_are_voice_and_keyboard_accessible():
 
 
 def test_navigation_never_requires_horizontal_swipe_at_required_widths():
-    combined = live_overlay.CLASSIC_CSS + responsive.CSS
-    for width in (360, 600, 800, 1024):
-        assert width > 0  # explicit acceptance matrix
-        assert "#porota-canonical-nav" in combined
-        assert "flex-wrap:wrap!important" in combined
-        assert "#porota-canonical-nav{position:sticky!important" in combined
-        canonical_rule = combined.split("#porota-canonical-nav{", 1)[1].split("}", 1)[0]
-        assert "overflow-x:auto" not in canonical_rule
-        assert "overflow:visible" in canonical_rule
+    rule = TERMINAL_CSS.split(".subnav{", 1)[1].split("}", 1)[0]
+    assert "position:sticky" in rule and "flex-wrap:wrap" in rule
+    assert "overflow-x:auto" not in rule
+    assert ".sidebar.is-open{display:flex}" in TERMINAL_CSS
+    assert "@media(max-width:600px)" in TERMINAL_CSS
 
 
 def test_scope_does_not_change_paper_or_real_order_invariants():
@@ -155,12 +151,12 @@ def test_scope_does_not_change_paper_or_real_order_invariants():
         "eq_dashboard_table_layout_rc6.py",
         "ops_introspection_rc6.py",
         "rc6_dashboard_responsive_ux.py",
-        "zz_wave8_dashboard_live_rc6.py",
+        "rc6_trader_dashboard/design_system.py",
     }
     assert changed <= {
         "bg_paper_dashboard.py",
         "da_dashboard_ux_hf6.py",
-        "zz_wave8_dashboard_live_rc6.py",
+        "rc6_trader_dashboard/design_system.py",
         "eq_dashboard_table_layout_rc6.py",
         "rc6_dashboard_responsive_ux.py",
         "ops_introspection_rc6.py",

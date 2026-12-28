@@ -3,7 +3,7 @@
 
 The systemd timer fires each minute during the currently audited IOL window.
 IOL and public BYMA/CNV/A3 capture retain their one-minute cadence because
-the live SHADOW radar consumes the public snapshot directly. Full-universe
+PAPER source evidence consumes the public snapshot directly. Full-universe
 evidence has a five-minute TTL. These deadlines are
 durably recorded so a slow IOL run cannot accidentally skip a boundary.
 
@@ -12,6 +12,8 @@ Each child is an explicit allowlisted observational script, admitted only
 after a read-only PAPER/zero-order check and one exclusive source-cycle lock.
 """
 from __future__ import annotations
+
+from rc6_iol_observation_paths import observation_root
 
 import argparse
 from contextlib import closing, contextmanager
@@ -30,7 +32,8 @@ import time
 from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as calendar
-from iol_shadow_collector_rc6 import exact_t1_observation_phase, is_late_observation_window
+from co_market_sessions_hf6 import postclose_phase_status, postclose_window
+from iol_market_collector_rc6 import exact_t1_observation_phase, is_late_observation_window
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,17 +51,17 @@ MORNING_END = clock_time(9, 0)
 # regular T+1 equities/options and postclose still depend on the 18:00 close.
 COM19031_EFFECTIVE = date(2026, 11, 2)
 COM19031_REVIEWED_THROUGH = date(2026, 12, 31)
-# This is a live SHADOW input, not an optional background scraper. A longer
-# TTL would silently change source-observation cadence and SHADOW checkpoints.
+# This is a live observation input, not an optional background scraper. A longer
+# TTL would silently change source-observation cadence and market observation checkpoints.
 PUBLIC_TTL_SECONDS = 60
 EVIDENCE_TTL_SECONDS = 5 * 60
 STATE_SCHEMA = "rc6.source-cycle-dispatch.v1"
-DEFAULT_MARKET_ROOT = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", "/opt/porota-trading/data/market"))
+DEFAULT_MARKET_ROOT = observation_root()
 DEFAULT_DB = Path(os.getenv("PAPER_V17_DB_PATH", "/opt/porota-trading/data/paper_v17/observer_v17.db"))
 DEFAULT_LOCK = Path("/var/lock/porota-rc6-source-cycle.lock")
 STAGES = (
-    ("iol", "scripts/rc6_iol_shadow_collect.py", 110,
-     "iol_shadow_latest.json"),
+    ("iol", "scripts/rc6_iol_observation_collect.py", 110,
+     "iol_observation_latest.json"),
     ("public", "scripts/rc6_public_source_capture.py", 50,
      "rc6_public_sources_latest.json"),
     ("evidence", "scripts/rc6_full_universe_evidence.py", 25,
@@ -70,14 +73,6 @@ RELEASE_LOCK_WAIT_SECONDS = sum(stage[2] for stage in STAGES) + 15
 
 class SourceCycleBlocked(ValueError):
     """An unproven clock, state, identity or safety condition fails closed."""
-
-
-def postclose_window(day):
-    from co_market_sessions_hf6 import byma_eod_publication_floor
-    # Reuse the existing eight-minute cushion after the source's publication
-    # floor, rather than publishing seven minutes before the source is due.
-    floor = byma_eod_publication_floor(day)
-    return floor + timedelta(minutes=8), floor + timedelta(minutes=15)
 
 
 def next_postclose_window(now, completed_day=None):
@@ -96,6 +91,8 @@ def phase_status(instant: datetime, phase: str) -> tuple[bool, str]:
     The OPEN phase is intentionally the current *collector* window, not an
     assertion that every family closes at 17:00 after the COM19031 transition.
     """
+    if phase == "postclose_snapshot":
+        return postclose_phase_status(instant)
     if instant.tzinfo is None or instant.utcoffset() is None:
         return False, "CLOCK_MISSING_TIMEZONE"
     local = instant.astimezone(ART)
@@ -117,13 +114,6 @@ def phase_status(instant: datetime, phase: str) -> tuple[bool, str]:
     if phase == "db_postclose":
         allowed = clock_time(23, 20) <= local.time() < clock_time(23, 45)
         return allowed, "DB_POSTCLOSE_WINDOW" if allowed else "OUTSIDE_DB_POSTCLOSE"
-    if phase == "postclose_snapshot":
-        # COM18782 closes regular PPT at 17 until 01-Nov. COM19031 retains
-        # regular equities/options to 18 starting 02-Nov while caucions remain
-        # 17. The single global snapshot belongs after the LAST verified close.
-        start, end = postclose_window(local.date())
-        allowed = start <= local < end
-        return allowed, "VERIFIED_PPT_CLOSE" if allowed else "PPT_STILL_OPEN_OR_TOO_LATE"
     if phase == "open":
         allowed = OPEN <= local.time() < CLOSE
         return allowed, "COLLECTOR_BASELINE_WINDOW" if allowed else "OUTSIDE_COLLECTOR_WINDOW"
@@ -384,7 +374,7 @@ def _child_environment(market_root: Path, db: Path, environment=None) -> dict[st
     conflicting .tmp writers or make the published evidence follow another DB.
     """
     canonical = {
-        "POROTA_IOL_SHADOW_ROOT": market_root,
+        "POROTA_IOL_OBSERVATION_ROOT": market_root,
         "POROTA_PUBLIC_SOURCE_CAPTURE_PATH": market_root / "rc6_public_sources_latest.json",
         "POROTA_EVIDENCE_ROOT": market_root,
         "POROTA_FULL_EVIDENCE_PATH": market_root / "rc6_instrument_evidence_latest.json",
@@ -435,7 +425,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
         from rc6_iol_family_reference import funds_reference_due
         if not funds_reference_due(root=market_root, db_path=str(db), now=now):
             return {"status": "NOT_DUE", "reason": reason, "stages": {}}
-        if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
+        if os.getenv("POROTA_IOL_OBSERVATION_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
             raise SourceCycleBlocked("OBSERVE_ONLY_REQUIRED")
         if not market_root.is_absolute() or market_root.is_symlink():
             raise SourceCycleBlocked("SOURCE_CYCLE_OUTPUT_ROOT_UNSAFE")
@@ -445,7 +435,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
             before = _published_file_identity(output)
             try:
                 child = (funds_runner(timeout=110) if funds_runner is not None else
-                         runner([sys.executable, str(ROOT / "scripts/rc6_iol_shadow_collect.py"), "--funds-only"],
+                         runner([sys.executable, str(ROOT / "scripts/rc6_iol_observation_collect.py"), "--funds-only"],
                                 cwd=str(ROOT), env=_child_environment(market_root, db, environment),
                                 capture_output=True, text=True, timeout=110, check=False))
             except (OSError, subprocess.TimeoutExpired):
@@ -479,7 +469,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
         status = "COMPLETE" if state in {"OK", "OBSERVED_NO_NAV"} else "NOT_DUE" if state == "NOT_DUE" else "DEGRADED"
         return {"status": status, "reason": "FCI_DAILY_REFERENCE", "stages": {"fci": state},
                 "fci_effects": effects, "real_orders_sent": 0}
-    if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
+    if os.getenv("POROTA_IOL_OBSERVATION_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
         raise SourceCycleBlocked("OBSERVE_ONLY_REQUIRED")
     if not market_root.is_absolute() or market_root.is_symlink():
         raise SourceCycleBlocked("SOURCE_CYCLE_OUTPUT_ROOT_UNSAFE")
@@ -493,7 +483,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
         state = _state_read(state_path, now)
         public_due = _due(state, "last_public_success_at", now, PUBLIC_TTL_SECONDS)
         # A public refresh does not imply that the heavier full-universe
-        # projection must run at every SHADOW source tick. Its own bounded TTL
+        # projection must run at every observation source tick. Its own bounded TTL
         # is independent, and consumers still recompute evidence freshness.
         evidence_due = _due(state, "last_evidence_success_at", now, EVIDENCE_TTL_SECONDS)
         due = {"iol": True, "public": public_due, "evidence": evidence_due}
@@ -533,23 +523,23 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
             # A successful Python process is not proof of an IOL observation.
             if name == "iol":
                 markers = [line for line in (result.stdout or "").splitlines()
-                           if line.startswith("IOL_SHADOW_COLLECTION=")]
+                           if line.startswith("IOL_OBSERVATION_COLLECTION=")]
                 marker = markers[0] if len(markers) == 1 else ""
                 checked = clock()
                 skipped = None
                 if ((exact_t1 or exact_t1_observation_phase(checked))
-                        and marker.startswith("IOL_SHADOW_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 ")):
+                        and marker.startswith("IOL_OBSERVATION_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 ")):
                     skipped = "NOT_DUE_LATE_EXACT_CONTRACT"
-                if (marker.partition(" ")[0] == "IOL_SHADOW_COLLECTION=NOT_DUE_OUTSIDE_MARKET"
+                if (marker.partition(" ")[0] == "IOL_OBSERVATION_COLLECTION=NOT_DUE_OUTSIDE_MARKET"
                         and not phase_status(checked, "open")[0] and not exact_t1_observation_phase(checked)):
                     skipped = "NOT_DUE_PHASE"
                 if skipped:
                     effects = _iol_effects(marker)
                     results[name] = skipped if _published_file_identity(output_path) == before_publication else "UNEXPECTED_PUBLICATION"
                     continue
-                if not exact_t1 and marker.startswith("IOL_SHADOW_COLLECTION=FAMILY_REFERENCE_ONLY "):
+                if not exact_t1 and marker.startswith("IOL_OBSERVATION_COLLECTION=FAMILY_REFERENCE_ONLY "):
                     output_path, before_publication = family_path, before_family
-                elif not marker.startswith("IOL_SHADOW_COLLECTION=COMPLETE "):
+                elif not marker.startswith("IOL_OBSERVATION_COLLECTION=COMPLETE "):
                     results[name] = "COLLECTOR_NOT_COMPLETED"
                     continue
                 effects = _iol_effects(marker)

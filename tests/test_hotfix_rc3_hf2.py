@@ -83,7 +83,7 @@ def test_factibilidad_separa_foco_de_rotacion(monkeypatch):
     assert result["rotation_estimated_samples_per_window"] < 6
 
 
-def test_economia_shadow_cuenta_apertura_con_fallo(tmp_path):
+def test_economia_report_only_cuenta_apertura_con_fallo(tmp_path):
     store = engine.PaperStore(str(tmp_path / "paper.db"))
     with store.connect() as connection:
         connection.execute("""INSERT INTO trade_gate_evaluations
@@ -93,9 +93,9 @@ def test_economia_shadow_cuenta_apertura_con_fallo(tmp_path):
           (engine.now_iso(), "key", "GGAL", "APPROVE", "NOT_USED", "APPROVE",
            "OPENED_SIMULATED", "test", "PAPER-test",
            json.dumps({"economics": {"passed": False}})))
-    result = observer._economic_shadow_summary(store)
+    result = observer._economic_report_summary(store)
     assert result == {"evaluated": 1, "passed": 0, "failed": 1,
-                      "opened_with_failure": 1, "blocked_with_failure": 0}
+                      "opened_with_failure": 1, "blocked_with_failure": 0, "unknown_mode_opened_with_failure": 1}
 
 
 def test_ingesta_background_se_limita_a_una_vez_por_rueda_postcierre(tmp_path):
@@ -200,18 +200,11 @@ def test_dashboard_expone_binding_y_guardas_hf3(tmp_path, monkeypatch):
     assert "PAPER_FOCUS_COVERAGE" in keys
     assert "PPI_BACKGROUND_INGEST" in keys
     page = dashboard.motor_page()
-    # The v17 HF2 standalone panel is retained for historical callers.
-    # Importing the canonical o_dashboard installs the later RC6 truth-layer
-    # panel, which correctly labels economics as counterfactual SHADOW instead
-    # of falsely promising a mandatory PAPER veto. Both import orders must
-    # pass without weakening the economic audit or hiding its actual policy.
-    if "Portón económico de aperturas PAPER" in page:
-        assert "Etapa de aprendizaje SHADOW" in page
-        assert "NO veta PAPER" in page
-        assert "PORTÓN ECONÓMICO OBLIGATORIO" not in page
-    else:
-        assert "PORTÓN ECONÓMICO OBLIGATORIO" in page
-        assert "Economía matemática SHADOW" in page
+    # Both legacy panel import orders must describe the configured mode
+    # without falsely promising a mandatory veto or a hypothetical evaluator.
+    assert "REPORT_ONLY" in page and "renta fija" in page.lower()
+    assert "Would block" not in page and "Would allow" not in page
+    assert "PORTÓN ECONÓMICO OBLIGATORIO" not in page
 
 
 def test_economic_health_full_art_day_and_invalid_receipts(tmp_path, monkeypatch):
@@ -242,15 +235,15 @@ def test_economic_health_full_art_day_and_invalid_receipts(tmp_path, monkeypatch
             AND julianday(evaluated_at)<julianday(?)""",
             (previous.isoformat(), (current+timedelta(days=1)).isoformat())).fetchall()
         assert any("idx_gate_economic_session" in str(tuple(row)) for row in plan)
-    assert observer._economic_shadow_summary(store) == {
+    assert observer._economic_report_summary(store) == {
         "evaluated": 5003, "passed": 1, "failed": 5002,
         "opened_with_failure": 0, "blocked_with_failure": 5002,
         "invalid_evidence": 5,
     }
     monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "BINDING")
-    observer._publish_economic_shadow_health(store)
+    observer._publish_economic_report_health(store)
     with store.connect() as conn:
-        row = conn.execute("SELECT state,detail FROM api_health WHERE component='PAPER_ECONOMIC_GATE_SHADOW'").fetchone()
+        row = conn.execute("SELECT state,detail FROM api_health WHERE component='PAPER_ECONOMIC_GATE_REPORT'").fetchone()
     assert row["state"] == "AMARILLO"
     assert "inválida=5" in row["detail"]
 
@@ -263,7 +256,7 @@ def test_economic_health_does_not_block_scanner_and_uses_existing_cadence(monkey
         calls.append(tick[0])
         if tick[0] == 400:
             raise sqlite3.OperationalError('fixture lock')
-    monkeypatch.setattr(observer, '_publish_economic_shadow_health', publish)
+    monkeypatch.setattr(observer, '_publish_economic_report_health', publish)
     monkeypatch.setattr(observer, '_health', lambda *a, **k: degraded.append((a, k)))
     monkeypatch.setattr(observer, 'READINESS_CHECK_SECONDS', 300)
     last = observer._economic_health_tick(fake, None, clock=lambda: tick[0])
@@ -291,9 +284,33 @@ def test_economic_health_distinguishes_fi_experiment_not_profit(tmp_path, monkey
             VALUES(?, 'fi', 'AL30','APPROVE','NOT_USED','APPROVE','OPENED_SIMULATED','fixture',NULL,?)""",
             (datetime.now(observer.TZ).isoformat(), json.dumps({'economics': {'passed': True, 'paper_model': model}})))
     monkeypatch.setenv('PAPER_ECONOMIC_GATE_MODE', 'BINDING')
-    summary = observer._publish_economic_shadow_health(store)
+    summary = observer._publish_economic_report_health(store)
     assert summary['fi_experiment_passed'] == 1 and summary['passed'] == 1
     with store.connect() as conn:
-        state, detail = conn.execute("SELECT state,detail FROM api_health WHERE component='PAPER_ECONOMIC_GATE_SHADOW'").fetchone()
+        state, detail = conn.execute("SELECT state,detail FROM api_health WHERE component='PAPER_ECONOMIC_GATE_REPORT'").fetchone()
     assert state == 'VERDE' and 'no certifican edge ni pronóstico de ganancia' in detail
     assert 'todas superaron el umbral económico' not in detail
+
+
+def test_report_only_health_cannot_hide_a_binding_violation(tmp_path, monkeypatch):
+    store = engine.PaperStore(str(tmp_path / "binding-health.db"))
+    observer._support_schema(store)
+    with store.connect() as connection:
+        for mode in ("REPORT_ONLY", "BINDING", "SHADOW"):
+            connection.execute("""INSERT INTO trade_gate_evaluations
+              (evaluated_at,decision_key,symbol,technical_gate,ai_gate,
+               patrimonial_gate,final_result,reason,paper_id,detail_json)
+              VALUES(?,?,?,?,?,?,?,?,?,?)""",
+              (engine.now_iso(), mode, "GGAL", "APPROVE", "NOT_USED", "APPROVE",
+               "OPENED_SIMULATED", "fixture", None, json.dumps({"economics":{"passed":False},
+                                                                "economics_mode":mode})))
+    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "REPORT_ONLY")
+    result = observer._publish_economic_report_health(store)
+    assert result["opened_with_failure"] == 3
+    assert result["binding_opened_with_failure"] == 1
+    assert "unknown_mode_opened_with_failure" not in result
+    with store.connect() as connection:
+        row = connection.execute("SELECT state FROM api_health WHERE component='PAPER_ECONOMIC_GATE_REPORT'").fetchone()
+        assert row[0] == "ROJO"
+        assert not connection.execute("SELECT 1 FROM api_health WHERE component='PAPER_ECONOMIC_GATE_SHADOW'").fetchone()
+        assert connection.execute("SELECT count(*) FROM trade_gate_evaluations").fetchone()[0] == 3

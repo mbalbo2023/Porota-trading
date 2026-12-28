@@ -1,0 +1,13 @@
+# RC6 #323 — typed negative and archival source custody
+
+**EVIDENCE. LOCAL ONLY.** Source cut 983aafe62e0bcba736f759652b6d58f8d9c3782f includes root graph retirement, IOL migration and native FI receipts.
+
+**ERROR/RCA:** Retired identities in deliberate reject/quarantine tests and read-only historical adapters would otherwise be lexical failures. Exempting entire code or test files would silently permit reintroduction. Merely renaming a literal to a neutral variable also permits accidental alias reuse.
+
+**FIX/GUARD:** Finite exact typed top-level source scopes only (function, assignment or import); their hashes cover original source including decorators and comments. A changed scope, missing function/file, duplicate scope, newly introduced reference or use outside a reviewed source span fails closed. The neutral legacy identity variables themselves are additionally fenced against out-of-scope use. Legitimate cases: historical SQLite graph table denial; IOL old environment/file rejection and timer drain/negative mask transition; native PAPER selector negative publication/legacy input denial; FI dated reason/fee/policy digest and read-only dashboard display adapters; dated CAFCI schema verification; focused negative FI imports and old-status rejection. No live producer or general out-of-date tests exempted. Custody is a lexical defense, not semantic or physical proof; focused behavioral tests and complete source validation remain necessary.
+
+**ARCHIVE:** Seven dated FI/FCI reference JSON assets match their own existing consumer SHA-256 pins; the three v1 FI synthetic evidence files match exact agreed SHA-256 (AL30 00b79ddaf4e170ac056a0bbb7dc624ae1dddb1c0adf67e53851a170bed0b0e00, S29E7 ba2be04c61ea60495de2a2e033b19a5c832daaa8be6b18e172cc4143e48ef4c7, YMCJO f5dbf3cc5caf461b560da050f31442f732a4e3b587a90abbc430906dd8bbf7fa). No evidence bytes, digests or order authorization changed. Exact FI RCA registered and hash-pinned.
+
+**TEST/EVIDENCE:** 32 focused retire guard tests PASS (including mutation, decorator, missing file/scope, external neutral alias, new BYMA review). Local retirement recheck 1,582 refs / 373 paths REVIEW_REQUIRED; no additional custody errors. Docs authority GREEN (8 active). Dual source plan mismatch after integrated test changes; regenerate only once final candidate test partition is reconciled. No host, Actions, Predeploy or deploy executed.
+
+**LESSON:** Exact archival identity and negative proof are not operational entitlement. Preserve narrowly typed reject/read-only boundaries and test against both textual reintroduction and neutral alias reuse. Re-run full regression and physical audit only on the single final candidate.

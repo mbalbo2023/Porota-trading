@@ -1,0 +1,25 @@
+name: RC6 security rotation metadata only (HOLD)
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: rc6-security-rotation-metadata-readonly
+  cancel-in-progress: false
+jobs:
+  observe-metadata:
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.event_name == 'workflow_dispatch' && github.ref_protected == true && github.repository_id == '1338680554' && github.actor_id == '151845499' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Observe GitHub metadata only and remain HOLD
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -m scripts.rc6_rotation_metadata_observer

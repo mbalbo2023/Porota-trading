@@ -13,7 +13,8 @@ repository:
 operating_mode:
   required_mode: PRODUCTION_PAPER
   execution_mode: SIMULATION
-  shadow_allowed: true
+  auxiliary_execution_engine_allowed: false
+  counterfactual_schedule: POSTCLOSE_ONLY
   real_trading_allowed: false
   real_orders_sent_required: 0
 
@@ -83,7 +84,7 @@ deployment:
   release_authority_state: SOURCE_BRIDGE_HOLD
   canonical_release_ref: null
   canonical_predeploy_workflow: .github/workflows/porota-predeploy-v2.yml
-  canonical_deploy_workflow: .github/workflows/porota-deploy-v2-promote.yml
+  canonical_deploy_workflow: .github/workflows/porota-deploy-v2-promote-production.yml
   concurrency_group: rc6-unified-paper-deploy
   cancel_in_progress: false
   rootless_runtime_required: true

@@ -19,7 +19,7 @@ WORKFLOW_PATH = (
     Path(__file__).resolve().parents[1]
     / ".github"
     / "workflows"
-    / "porota-deploy-v2-promote.yml"
+    / "porota-deploy-v2-promote-production.yml"
 )
 PRODUCT_BRANCH = "deploy/rc6-pr69-isolated-20260915"
 REVIEWED_R252_MAIN_SHA = "1b397b2cc5cf7645e5dfcb9abc4566a89efe8d96"

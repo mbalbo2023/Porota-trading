@@ -3,7 +3,7 @@ import pytest
 
 from fb_history_reconciler_rc6 import (
     HistoryCandidate, HistoryIdentity, HistoryReconciliationError,
-    choose_winner, classify, discrepancy, assert_shadow_only,
+    choose_winner, classify, discrepancy, PRICE_BASES,
 )
 
 
@@ -87,7 +87,8 @@ def test_consumer_minimum_quality_filters_before_source_authority():
 
 
 def test_no_db_or_network_capability_contract():
-    assert_shadow_only()
+    assert not hasattr(HistoryCandidate,"append")
+    assert "RAW" in PRICE_BASES and "SPLIT" in PRICE_BASES
     import ast, inspect, fb_history_reconciler_rc6 as module
     tree=ast.parse(inspect.getsource(module))
     imports=[]

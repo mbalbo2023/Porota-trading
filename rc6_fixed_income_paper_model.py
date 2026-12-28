@@ -1,11 +1,12 @@
 """Native IOL intraday PAPER model on dated, exact nominal economics.
 
 This uses the version-locked PAPER v1 debt model and dated assumptions,
-without an operational dependency on the SHADOW runtime.
+without an operational dependency on the retired experiment.
 It does not attest issuer terms, account tariffs, OOS edge or actual payments.
 The PAPER broker still owns cash/risk and its independent signed Book2 sale.
 """
 from __future__ import annotations
+from rc6_iol_observation_paths import observation_root
 
 from copy import deepcopy
 from functools import lru_cache
@@ -20,7 +21,7 @@ from pathlib import Path
 from bs_instrument_contracts import aware_datetime, decimal_value
 
 SCHEMA = "rc6.fi-native-iol-intraday-paper-model.v1"
-EVIDENCE_SCHEMA = "rc6.fi-native-iol-intraday-input.v1"
+EVIDENCE_SCHEMA = "rc6.fi-native-iol-intraday-input.v2"
 AUTHORITY = "VERSIONED_PAPER_INTRADAY_MODEL_IOL_DATED_NOMINAL_ECONOMICS"
 FAMILIES = frozenset({"BONOS", "LETRAS", "OBLIGACIONES"})
 STRATEGY_IDS = {family: "FI_NATIVE_INTRADAY_" + family + "_PAPER_V1" for family in FAMILIES}
@@ -38,16 +39,17 @@ def digest(value):
 
 def policy_digest():
     import rc6_fixed_income_paper_contract as debt
+    import rc6_fixed_income_terms_contract as terms
     proposal = os.getenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY")
-    return digest({"schema": SCHEMA, "schedule": debt.SCHEDULE_SHA256,
-                   "schedule_supplement": debt.SUPPLEMENT_SHA256,
-                   "normalized_nominals": debt.ADAPTIVE_SHA256,
-                   "schedule_review": debt.REVIEW_SHA256,
-                   "quote_recovery": debt.QUOTE_RECOVERY_SHA256,
+    return digest({"schema": SCHEMA, "schedule": terms.SCHEDULE_SHA256,
+                   "schedule_supplement": terms.SUPPLEMENT_SHA256,
+                   "normalized_nominals": terms.ADAPTIVE_SHA256,
+                   "schedule_review": terms.REVIEW_SHA256,
+                   "quote_recovery": terms.QUOTE_RECOVERY_SHA256,
                    "issuer_checks": debt.debt_issuer.ISSUER_SHA256,
                    "treasury_terms_dec15": debt.debt_issuer.DEC15_SHA256,
-                   "treasury_schedule_dec15": debt.LECAP_SHA256,
-                   "market": debt.MARKET_SHA256, "max_quantity_vn": debt.MAX_QUANTITY,
+                   "treasury_schedule_dec15": terms.LECAP_SHA256,
+                   "market": terms.MARKET_SHA256, "max_quantity_vn": debt.MAX_QUANTITY,
                    **({"proposal": proposal} if proposal != "LEGACY" else {}),
                    "max_cash_ars": debt.MAX_CASH_ARS, "horizon_seconds": debt.HORIZON.total_seconds(),
                    "entry_model": "EXISTING_DEBT_SHADOW_LIQUIDITY_MODEL",
@@ -57,7 +59,7 @@ def policy_digest():
 def _reference_path(store):
     from rc6_iol_family_reference import DEFAULT_ROOT
     fallback = Path(store.path).parent.parent / "market" if store is not None else DEFAULT_ROOT
-    root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", str(fallback)))
+    root = observation_root(fallback)
     return root / "iol_family_reference_latest.json"
 
 
@@ -176,9 +178,10 @@ def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
     except ValueError as exc:
         # An archived rejection is itself dated evidence. The original
         # archive can be present in the index before its collection time.
-        if (str(exc) == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" and receipt and receipt.get("reason")
+        if (str(exc) == "FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED" and receipt and receipt.get("reason")
                 and tuple(receipt["identity"]) == key and aware_datetime(receipt["known_at"]) <= at):
-            raise ValueError(receipt["reason"]) from exc
+            from rc6_fixed_income_terms_contract import _archived_reason
+            raise ValueError(_archived_reason(receipt)) from exc
         raise
     if (contract.cash_multiplier * terms["lot"] != 1 or
             contract.quantity_step != terms.get("quantity_step", Decimal(1)) or
@@ -246,7 +249,7 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
     if key[3] in ("USD_MEP", "USD_CCL", "USD"):
         # A native two-sided observation supports a dimensionless spread.
         # Never substitute the ARS line's flows, lot, fees or allocation.
-        reason = "FI_SHADOW_NATIVE_QUOTE_ONLY"
+        reason = "FI_MODEL_NATIVE_QUOTE_ONLY"
         review = {"status": "NATIVE_QUOTE_ONLY", "identity": list(key),
                   "quote_currency": key[3], "payment_currency": None, "known_at": quote.observed_at,
                   "next_payment_date": None, "next_payment_per_vn": None, "maturity": None,
@@ -256,7 +259,7 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
                   "risk": "Se observa el diferencial del libro. Faltan flujos y costos de la especie en esta moneda.",
                   "sources": ["IOL_REST:" + quote.iol_native_rest_book["receipt_sha256"]]}
         return {"paper_model": SCHEMA, "source_kind": "IOL_REST",
-                "case": {"state": "HOLD", "reason": reason, "detail": {"investment_review": review}},
+                "case": {"schema": debt.CASE_SCHEMA, "state": "HOLD", "reason": reason, "detail": {"investment_review": review}},
                 "runtime_evidence": {"entry_authority": False, "paper_only": True, "real_routes_used": []}}
     terms = nominal_terms(key, quote.contract, at, store=store)
     # The model does not pass historical books to the broker. Its top, trade
@@ -286,14 +289,14 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
                                      risk_pct=proposal_broker.risk_pct)
     elif proposal != "LEGACY":
         raise ValueError("FI_MODEL_PROPOSAL_POLICY_UNVERIFIED")
-    # Preserve the legacy nested case's sealed vocabulary for compatibility.
-    # It is an observed, deterministic native v1 model result, not a SHADOW
-    # runtime decision. Authority is established by the exact native receipt,
-    # broker risk/market admission and independent signed EXIT later.
+    # Candidate v2 records only observed inputs, modeled entry costs and lot.
+    # It does not calculate unused alternative exit outcomes. Broker admission
+    # and the independent signed EXIT remain separate authority.
     from rc6_iol_public_secondary_cost_model import BASIS as CURRENT_NATIVE_COST
     native_cost = costs if costs.fee_assumption_basis == CURRENT_NATIVE_COST else None
     opened = debt._step(case, key, terms, at, book, propose=propose, cost_policy=native_cost)
-    receipt = {"schema": EVIDENCE_SCHEMA, "model": SCHEMA, "model_policy_sha256": policy_digest(),
+    receipt = {"schema": EVIDENCE_SCHEMA, "case_schema": debt.CASE_SCHEMA,
+               "model": SCHEMA, "model_policy_sha256": policy_digest(),
                "decision_at": at.isoformat(), "exit_at": (at + debt.HORIZON).isoformat(),
                "identity": list(key), "quote_sha256": quote_sha256(quote),
                "book_receipt_sha256": quote.iol_native_rest_book["receipt_sha256"],
@@ -319,13 +322,14 @@ def decide(quote, engine, at, inputs):
     from rc6_fixed_income_paper_strategy import NATIVE_MARKET_EXIT_MODE, _hold
     family = quote.asset_class
     case, evidence = inputs["case"], inputs["runtime_evidence"]
-    if (inputs.get("paper_model") == SCHEMA and case["state"] == "HOLD"
-            and case.get("reason") == "FI_SHADOW_NATIVE_QUOTE_ONLY"):
+    from rc6_fixed_income_paper_contract import CASE_SCHEMA, HORIZON
+    if (inputs.get("paper_model") == SCHEMA and case.get("schema") == CASE_SCHEMA
+            and case["state"] == "HOLD" and case.get("reason") == "FI_MODEL_NATIVE_QUOTE_ONLY"):
         return _hold(case["reason"], family, investment_review=case["detail"]["investment_review"])
-    if inputs.get("paper_model") != SCHEMA or case["state"] != "OPEN":
+    if (inputs.get("paper_model") != SCHEMA or case.get("schema") != CASE_SCHEMA
+            or case["state"] != "ENTRY_CANDIDATE"):
         return _hold("FI_MODEL_INPUTS_INVALID", family)
     at = aware_datetime(at)
-    from rc6_fixed_income_paper_contract import HORIZON
     diagnostic = inputs["cost_contract"]
     plan = {"mode": NATIVE_MARKET_EXIT_MODE, "verified": True,
             "strategy_id": STRATEGY_IDS[family], "identity": list(quote.contract.key),

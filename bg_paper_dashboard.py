@@ -1,6 +1,8 @@
 """Dashboard 24x7 v17 RC6, independiente y sin credenciales PPI."""
 
 from __future__ import annotations
+from rc6_runtime_default_contract import (PAPER_ECONOMIC_MODES, ECONOMICS_REPORT_ONLY,
+                                          HISTORICAL_ECONOMICS_MODE, recorded_economics_mode)
 
 import html
 import gzip
@@ -71,7 +73,9 @@ PAPER_INITIAL_CAPITALS = {
 }
 PAPER_INITIAL_CAPITAL = PAPER_INITIAL_CAPITALS["ARS"]
 PAPER_ACTIVE_SYMBOL_LIMIT = int(os.getenv("PAPER_ACTIVE_SYMBOL_LIMIT", "20"))
-PAPER_ECONOMIC_GATE_MODE = os.getenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW").upper()
+PAPER_ECONOMIC_GATE_MODE = os.getenv("PAPER_ECONOMIC_GATE_MODE", "REPORT_ONLY").upper()
+if PAPER_ECONOMIC_GATE_MODE not in PAPER_ECONOMIC_MODES:
+    PAPER_ECONOMIC_GATE_MODE = "NO_VERIFICADO"
 PAPER_SCALPING_MODE = os.getenv("PAPER_SCALPING_MODE", "ACTIVE_OBSERVE").upper()
 REFRESH_SECONDS = max(0, int(os.getenv("DASHBOARD_REFRESH_SECONDS", "30")))
 _installed = False
@@ -592,7 +596,7 @@ def snapshot(*, include_quotes=True):
           ORDER BY s.symbol,s.asset_class,s.settlement""")
     spot = _spot_snapshot()
     opened, closed = spot['open'],spot['closed']
-    decisions = _rows("SELECT * FROM paper_decisions ORDER BY id DESC LIMIT 100")
+    decisions = _rows("SELECT * FROM paper_decisions WHERE source='PRODUCTION_PAPER' ORDER BY id DESC LIMIT 100")
     equity = (_rows("SELECT * FROM paper_equity ORDER BY id DESC LIMIT 1") or [{}])[0]
     learning = (_rows("SELECT COUNT(*) total,SUM(CASE WHEN label_timestamp IS NOT NULL THEN 1 ELSE 0 END) labeled FROM paper_learning_samples") or [{}])[0]
     caucion_data = _caucion_snapshot()
@@ -1023,7 +1027,7 @@ def _health_components():
         "Capacidad de reunir seis muestras dentro de 90 minutos")
     add("Muestreo del universo rotativo", "PAPER_SIGNAL_ROTATION", "SIMULACIÓN PRODUCTIVA",
         "Cadencia estimada de instrumentos no prioritarios")
-    add(f"Economía matemática {PAPER_ECONOMIC_GATE_MODE}", "PAPER_ECONOMIC_GATE_SHADOW", "SIMULACIÓN PRODUCTIVA",
+    add(f"Economía matemática {PAPER_ECONOMIC_GATE_MODE}", "PAPER_ECONOMIC_GATE_REPORT", "SIMULACIÓN PRODUCTIVA",
         "BINDING debe bloquear toda apertura cuya economía resulte rechazada")
 
     tg = _report_state("telegram")
@@ -1243,17 +1247,24 @@ def _features(value):
 
 
 def _economics_status(payload):
-    economics = _features(payload).get("economics", {})
-    if not economics:
+    detail = _features(payload)
+    economics = detail.get("economics")
+    if not isinstance(economics, dict) or type(economics.get("passed")) is not bool:
         return "SIN_REGISTRO"
-    return "APPROVE" if economics.get("passed") else \
-           "BLOCKED" if PAPER_ECONOMIC_GATE_MODE == "BINDING" else "SHADOW_REVIEW"
+    if economics["passed"]:
+        return "APPROVE"
+    mode = recorded_economics_mode(detail.get("economics_mode"))
+    if mode == "BINDING":
+        return "BLOCKED"
+    if mode in (HISTORICAL_ECONOMICS_MODE, ECONOMICS_REPORT_ONLY):
+        return "REPORT_ONLY_REVIEW"
+    return "NO_VERIFICADO"
 
 
-def _economic_shadow_metrics():
+def _economic_report_metrics():
     today = datetime.now(TZ).date()
     result = {"evaluated": 0, "passed": 0, "failed": 0,
-              "opened_with_failure": 0, "blocked_with_failure": 0}
+              "opened_with_failure": 0, "blocked_with_failure": 0, "binding_opened_with_failure": 0}
     if not _table("trade_gate_evaluations"):
         return result
     for row in _rows("""SELECT evaluated_at,final_result,detail_json
@@ -1261,8 +1272,9 @@ def _economic_shadow_metrics():
         try:
             if aware_datetime(row["evaluated_at"]).astimezone(TZ).date() != today:
                 continue
-            economics = _features(row.get("detail_json")).get("economics")
-            if not isinstance(economics, dict) or "passed" not in economics:
+            detail = _features(row.get("detail_json"))
+            economics = detail.get("economics")
+            if not isinstance(economics, dict) or type(economics.get("passed")) is not bool:
                 continue
         except (ValueError, TypeError):
             continue
@@ -1273,23 +1285,26 @@ def _economic_shadow_metrics():
             result["failed"] += 1
             if row.get("final_result") == "OPENED_SIMULATED":
                 result["opened_with_failure"] += 1
+                if detail.get("economics_mode") == "BINDING":
+                    result["binding_opened_with_failure"] += 1
             elif row.get("final_result") == "BLOCKED":
                 result["blocked_with_failure"] += 1
     return result
 
 
-def _economic_shadow_panel():
-    metrics = _economic_shadow_metrics()
+def _economic_report_panel():
+    from eo_dashboard_truth_semantics_rc6 import policy_description
+    metrics = _economic_report_metrics()
     cards = "".join((
         _card("Evaluaciones económicas", metrics["evaluated"], "Señales BUY evaluadas hoy", "gray"),
-        _card("Aprueban", metrics["passed"], "Superan el umbral matemático vigente", "green"),
-        _card("Fallan", metrics["failed"], "No superan el umbral económico obligatorio", "red" if PAPER_ECONOMIC_GATE_MODE == "BINDING" else "yellow"),
-        _card("Abren pese al fallo", metrics["opened_with_failure"], "Debe permanecer en cero con BINDING", "red" if metrics["opened_with_failure"] else "green"),
+        _card("Aprueban", metrics["passed"], "Superan el umbral matemático registrado", "green"),
+        _card("Fallan", metrics["failed"], "Resultados económicos negativos registrados", "yellow"),
+        _card("Abren pese al fallo", metrics["opened_with_failure"], "Separar el modo registrado de cada decisión", "yellow" if metrics["opened_with_failure"] else "green"),
+        _card("Violaciones vinculantes", metrics["binding_opened_with_failure"], "Debe permanecer en cero en toda decisión BINDING", "red" if metrics["binding_opened_with_failure"] else "green"),
     ))
     return (f"<div class='paper-card'><h2>Economía matemática {_e(PAPER_ECONOMIC_GATE_MODE)}</h2>"
-            "<div class='paper-warning'><b>PORTÓN ECONÓMICO OBLIGATORIO.</b> "
-            "Una señal que no cubre comisión, derechos, spread, deslizamiento y reward/risk neto no puede abrir. "
-            "Las operaciones siguen siendo 100% simuladas.</div>"
+            f"<div class='paper-notice'>{_e(policy_description(PAPER_ECONOMIC_GATE_MODE))} "
+            "Renta fija y scalping mantienen controles económicos vinculantes. Las operaciones siguen siendo simuladas.</div>"
             f"<div class='paper-grid'>{cards}</div></div>")
 
 
@@ -1590,7 +1605,7 @@ def motor_page():
                   "Su Cantidad remanente, realizaciones y resultado permanecen conciliados en Aprendizaje y Reportes.</div>"
                   if previous else "")
     body=f"<h1>Motor de trading — rueda actual</h1><p class='paper-muted'>Trazabilidad técnica → economía matemática → patrimonio/liquidez → resultado.</p><div class='paper-warning'><b>Todas las operaciones de esta página son simuladas.</b> Nunca representan una orden enviada a PPI.</div>{history_note}{trade_cards}<div class='paper-card'><h2>Decisiones bloqueadas o aprobadas de hoy</h2><table class='paper-table'><tr><th>Hora</th><th>Instrumento</th><th>Economía</th><th>Patrimonial</th><th>Final</th><th>Explicación</th></tr>{gate_rows}</table></div>"
-    return _document("Motor de trading",_spot_warning(spot["state"])+_daily_risk_panel() + _exit_supervision_panel() + _economic_shadow_panel() + body + _rejection_funnel() + _universe_execution_panel() + _balances_panel() + "<div class='paper-notice'><b>Lectura por etapas:</b> RUNTIME_READY no equivale a STRATEGY_ELIGIBLE ni a una apertura. Cada estrategia aplica sus propios gates y toda ejecución permanece simulada.</div>")
+    return _document("Motor de trading",_spot_warning(spot["state"])+_daily_risk_panel() + _exit_supervision_panel() + _economic_report_panel() + body + _rejection_funnel() + _universe_execution_panel() + _balances_panel() + "<div class='paper-notice'><b>Lectura por etapas:</b> RUNTIME_READY no equivale a STRATEGY_ELIGIBLE ni a una apertura. Cada estrategia aplica sus propios gates y toda ejecución permanece simulada.</div>")
 
 
 def _next_check(component, checked):
@@ -1950,7 +1965,7 @@ def _decision_evidence_status(value):
 
 
 def _decision_evidence_panel():
-    """Tablet-safe read-only comparison of factual PAPER vs SHADOW profiles."""
+    """Tablet-safe factual PAPER evidence; no hypothetical evaluation on GET."""
     evidence = decision_evidence_view.read()
     counts = evidence["counts"]
     cards = "".join((
@@ -1965,31 +1980,14 @@ def _decision_evidence_panel():
               "Se preserva el límite; nunca se reconstruye con hindsight",
               "yellow" if counts["INSUFFICIENT_EVIDENCE"] else "green"),
     ))
-    labels={"BASELINE_CONSERVATIVE_V1":"Conservador",
-            "SHADOW_BALANCED_V1":"Balanceado",
-            "SHADOW_AGGRESSIVE_V1":"Agresivo"}
     decision_rows=[]
     for row in evidence["rows"]:
-        profile_rows="".join(
-            "<tr>"
-            f"<td><b>{_e(labels.get(item.get('name'),item.get('name')))}</b><br>"
-            f"<span class='paper-muted'>{_e(item.get('name'))}</span></td>"
-            f"<td><b>{_e(item.get('decision'))}</b></td>"
-            f"<td>{_decision_evidence_status(item.get('state'))}</td>"
-            f"<td>{_e(item.get('reason') or 'Sin detalle publicado')}</td></tr>"
-            for item in row["profiles"])
-        profiles=(
-            "<details class='paper-trade counterfactual-profile-detail'>"
-            f"<summary>Ver {len(row['profiles'])} perfiles y qué habría hecho cada uno</summary>"
-            "<div class='trade-body'><table class='paper-table'>"
-            "<tr><th>Perfil</th><th>Qué habría hecho</th><th>Evidencia</th><th>Motivo</th></tr>"
-            +profile_rows+"</table>"
-            f"<p class='paper-muted'><b>Decisión:</b> <code>{_e(row['decision_key'])}</code><br>"
-            f"<b>Fuentes:</b> {_e(row['sources'])}</p></div></details>")
         decision_rows.append(
             f"<tr><td><b>{_e(row['symbol'])}</b><br>{_decision_evidence_status(row['state'])}</td>"
             f"<td><b>{_e(row['factual_decision'])}</b><br><span class='paper-muted'>{_e(row['reason'])}</span></td>"
-            f"<td>{profiles}</td><td>{_local_time(row['at'])}</td></tr>")
+            f"<td>{_e(row.get('outcome','NO_VERIFICADO'))}<br><code>{_e(row['decision_key'])}</code>"
+            f"<br><span class='paper-muted'>{_e(row['sources'])}</span></td>"
+            f"<td>{_local_time(row['at'])}</td></tr>")
     rows_html="".join(decision_rows) or (
         "<tr><td colspan='4'>Aún no hay evidencia por decisión publicada. Esto indica que el pipeline está en "
         "preparación o no registró decisiones; no equivale a una decisión negativa del motor.</td></tr>")
@@ -2002,15 +2000,13 @@ def _decision_evidence_panel():
     range_text=("Mostrando 0 de 0" if not loaded else
                 f"Mostrando 1-{min(10,loaded)} de {total}; usar «Mostrar 10 más» para avanzar.")
     return (
-        "<div class='paper-card'><h2>Evidencia por decisión y perfiles SHADOW — histórica</h2>"
+        "<div class='paper-card'><h2>Evidencia factual por decisión PAPER — histórica</h2>"
         "<div class='paper-grid'>"+cards+"</div>"
-        "<div class='paper-notice'><b>Perfiles evaluados en modo SHADOW, sólo para análisis.</b> "
-        "Conservador = referencia factual congelada. Balanceado = umbral de score 90%, spread máximo 110% y una confirmación menos. "
-        "Agresivo = umbral 80%, spread máximo 125% y una confirmación menos. "
-        "ninguno puede alterar ni autorizar órdenes; la decisión factual PAPER no se modifica.</div>"
+        "<div class='paper-notice'>La decisión factual no se modifica ni se inventan resultados de otros perfiles. "
+        "Las comparaciones contrafactuales requieren su publicación posrueda verificada y no autorizan órdenes.</div>"
         f"<p class='paper-muted'>{_e(range_text)}</p>"
         "<table class='paper-table counterfactual-main-table'><tr><th>Instrumento / evidencia</th>"
-        "<th>Factual PAPER</th><th>Perfiles contrafácticos</th><th>Momento</th></tr>"
+        "<th>Factual PAPER</th><th>Resultado y fuentes</th><th>Momento</th></tr>"
         +rows_html+"</table>"
         "<h3>Aprendizaje acumulado publicado</h3><table class='paper-table'><tr><th>Métrica</th><th>Valor</th></tr>"
         +aggregate_rows+"</table>"
@@ -2837,12 +2833,12 @@ def trading_page(section=''):
     if section=='estrategias':
         if PAPER_SCALPING_MODE=="OFF":
             body=("<h1>Trading — Estrategias</h1>"+subnav+
-                  "<div class='paper-warning'><b>Scalping PAPER/SHADOW en observación.</b> "
+                  "<div class='paper-warning'><b>Scalping PAPER desactivado.</b> "
                   "La ruta está disponible y muestra el estado del scanner; mientras la evidencia "
                   "intradiaria esté STALE o incompleta no se habilitan candidatos ni fills operativos.</div>"
                   "<div class='paper-card'><h2>Estado de estrategia</h2>"
                   "<p>El motor PAPER sólo evalúa una identidad cuando además de RUNTIME_READY cumple los gates de la estrategia. Las velas e "
-                  "históricos generan señales en <b>SHADOW</b>; Riesgo, costos, liquidación, "
+                  "históricos requieren evidencia temporal y contractual; Riesgo, costos, liquidación, "
                   "take-profit, End of Day y Max Hold quedan registrados como portones explicables."
                   "</p></div>")
         else:
@@ -2898,8 +2894,8 @@ def trading_page(section=''):
           "libro y último trade frescos → muestras de precio → momentum, spread y umbral → "
           "riesgo/capital/economía configurada. Sólo después se registra una apertura PAPER.</p>"
           "<p><b>Velas e históricos:</b> se calculan con protección anti-lookahead "
-          "(barra conocida y cerrada antes de la decisión). Su delta y decisión contrafactual "
-          "quedan en SHADOW: hoy no cambian BUY/HOLD ni tamaño.</p>"
+          "(barra conocida y cerrada antes de la decisión). Las comparaciones posrueda "
+          "no sustituyen la decisión factual PAPER ni cambian BUY/HOLD o tamaño.</p>"
           "<p><b>Contexto externo histórico:</b> sólo se conserva evidencia persistida para candidatos "
           "base BUY. Es OBSERVE_ONLY: no bloquea, no cambia tamaño y no consulta red durante rueda.</p>"
           "<p><b>Salida simulada:</b> el supervisor compara libro fresco con Stop y Take Profit; "
@@ -3424,40 +3420,6 @@ def backups_content():
             "<th>Tamaño</th><th>Restore test</th><th>SHA-256</th><th>Detalle</th></tr>"+''.join(html)+"</table></div>")
 
 
-def validation_page():
-    import ck_policy_gate_hf6 as policy
-    modes=policy.active_policies()
-    samples=[]
-    if _table('trade_gate_evaluations'):
-        for row in _rows("SELECT evaluated_at,detail_json FROM trade_gate_evaluations ORDER BY evaluated_at DESC LIMIT 5000"):
-            try:
-                detail=json.loads(row.get('detail_json') or '{}')
-            except Exception:
-                continue
-            ev=detail.get('rc4_policy_evaluation') if isinstance(detail,dict) else None
-            if isinstance(ev,dict): samples.append((row.get('evaluated_at'),ev))
-    first=min((x[0] for x in samples if x[0]),default=None)
-    days=len({str(x[0])[:10] for x in samples if x[0]})
-    cards=[]
-    for key,label,modekey in (('expectancy','Expectancy','expectancy'),('regime','Régimen','regime'),('sector','Concentración sectorial','sector_concentration')):
-        would=sum(1 for _,ev in samples if (ev.get('gates',{}).get(key,{}) or {}).get('would_block'))
-        insufficient=sum(1 for _,ev in samples if (ev.get('gates',{}).get(key,{}) or {}).get('state')=='INSUFFICIENT_EVIDENCE')
-        mode=modes.get(modekey,'UNKNOWN')
-        state='BINDING_ACTIVE' if mode=='BINDING' else 'COLLECTING_EVIDENCE'
-        cards.append(_card(label,state,f"modo {mode} · would_block {would} · evidencia insuficiente {insufficient}",
-                           'green' if mode=='BINDING' else 'gray'))
-    body=("<h1>Validación — SHADOW → BINDING</h1>"
-          "<div class='paper-warning'><b>El dashboard nunca promociona una policy.</b> Sólo puede mostrar "
-          "ELIGIBLE_FOR_BINDING_DECISION; la activación requiere cambio versionado, tests, auditoría y autorización.</div>"
-          f"<div class='paper-grid'>{''.join(cards)}</div>"
-          f"<div class='paper-card'><h2>Ventana real de evidencia</h2><p>Inicio observado: {_local_time(first)} · "
-          f"ruedas/días con evaluación: {days}. PAPER_BINDING_EVIDENCE no equivale a REAL_BINDING_EVIDENCE.</p>"
-          "<p><b>Costos realmente cobrados por PPI:</b> NOT_OBSERVABLE_IN_PAPER.</p>"
-          "<p class='paper-muted'>La campaña económica de cuatro semanas no vuelve BINDING automáticamente "
-          "Expectancy, Régimen o Sector; cada control mantiene su readiness independiente.</p></div>")
-    return _document('Validación',body,refresh=60)
-
-
 def system_page(section="introspeccion"):
     requested_section = section
     if section not in {key for key,_ in SYSTEM_SECTIONS}:
@@ -3502,9 +3464,9 @@ def config_page():
         if key == "PAPER_MAX_OPEN_POSITIONS":
             return "LEGACY/compatibilidad; NO gobierna admisión normal en RC4"
         if key == "PAPER_EMERGENCY_MAX_OPEN_POSITIONS":
-            return "anti-runaway técnico; valor heredado NO derivado, revisar en Validación"
+            return "anti-runaway técnico; valor heredado NO derivado, revisar en Riesgo"
         if key in {"PAPER_EXPECTANCY_POLICY","PAPER_MARKET_REGIME_POLICY","PAPER_SECTOR_CONCENTRATION_POLICY"}:
-            return "policy con evaluación SHADOW/autoridad explícita RC4"
+            return "política PAPER con autoridad explícita"
         return f"runtime env generado por gestor de modo {VERSION}"
     rows=''.join(f"<tr><td><code>{_e(key)}</code></td><td>{_e(os.getenv(key,'NO_DEFINIDO'))}</td><td>{_e(_config_origin(key))}</td></tr>" for key in keys)
     mismatch,effective=_mode_mismatch()
@@ -3585,8 +3547,6 @@ def install(app,check_auth):
     def sistema(request:Request,section:str=Query(default="introspeccion"),token:str=Query(default=""),authorization:str|None=Header(default=None)): auth(request,token,authorization); return HTMLResponse(system_page(section))
     @app.get("/scalping",response_class=HTMLResponse)
     def scalping(request:Request,token:str=Query(default=""),authorization:str|None=Header(default=None)): auth(request,token,authorization); return HTMLResponse(scalping_page())
-    @app.get("/validacion",response_class=HTMLResponse)
-    def validacion(request:Request,token:str=Query(default=""),authorization:str|None=Header(default=None)): auth(request,token,authorization); return HTMLResponse(validation_page())
     @app.get("/informacion-financiera",response_class=HTMLResponse)
     def financial(request:Request,token:str=Query(default=""),authorization:str|None=Header(default=None)): auth(request,token,authorization); return HTMLResponse(financial_page())
     @app.get("/reportes",response_class=HTMLResponse)
@@ -3684,7 +3644,6 @@ def install(app,check_auth):
             "/testing":lambda:paper_page(True),
             "/salud":health_page,
             "/scalping":scalping_page,
-            "/validacion":validation_page,
             "/historicos":history_page,
             "/aprendizaje":learning_page,
             "/telegram":telegram_page,
@@ -3769,7 +3728,7 @@ def install(app,check_auth):
         if "id='porota-canonical-nav'" in content and "paper-page" in content:
             headers=dict(response.headers); headers.pop("content-length",None)
             return HTMLResponse(_dedupe_refresh(content),status_code=response.status_code,headers=headers)
-        replacements={"/":home_page,"/vivo":live_page,"/en-vivo":live_page,"/testing":lambda:paper_page(True),"/salud":health_page,"/scalping":scalping_page,"/validacion":validation_page,"/historicos":history_page,"/aprendizaje":learning_page,"/telegram":telegram_page,"/dashboard/logs":logs_page,"/config":config_page}
+        replacements={"/":home_page,"/vivo":live_page,"/en-vivo":live_page,"/testing":lambda:paper_page(True),"/salud":health_page,"/scalping":scalping_page,"/historicos":history_page,"/aprendizaje":learning_page,"/telegram":telegram_page,"/dashboard/logs":logs_page,"/config":config_page}
         if request.url.path=="/sre": content=sre_page(request.query_params.get("section","overview"))
         elif request.url.path in replacements:
             try:

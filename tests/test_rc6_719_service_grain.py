@@ -9,7 +9,7 @@ def page(row):
 
 
 def test_service_drawer_omits_inapplicable_instrument_identity_but_retains_check_state():
-    row = {"component": "PAPER_ECONOMIC_GATE_SHADOW", "state": "NO_VERIFICADO",
+    row = {"component": "PAPER_ECONOMIC_GATE_REPORT", "state": "NO_VERIFICADO",
            "observed_state": "VERDE", "check_freshness": "STALE",
            "checked_age_seconds": 184.6, "source": "api_health", "grain": "SERVICE_CHECK"}
     html = table(page(row), "Integraciones", fields("component|Componente;state|Estado|status"),

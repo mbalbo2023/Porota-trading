@@ -142,15 +142,16 @@ def _committed_ready_cursor(target, source_id):
 def _sample_session(series, day):
     """Project verified sample windows to the archive's ART clock only."""
     if series.market in {"NYSE", "NASDAQ"}:
-        from am_us_equity_calendar_rc6 import (NY_TZ, REGULAR_OPEN, REGULAR_CLOSE, EARLY_CLOSE,
-            US_EQUITY_EARLY_CLOSES_2026, us_equity_business_day)
+        from am_us_equity_calendar_rc6 import us_equity_regular_session
         from types import SimpleNamespace
         if (series.asset_class not in {"ACCIONES", "ETFS"} or series.currency != "USD"
-                or series.settlement not in {"INMEDIATA", "A-24HS"} or not us_equity_business_day(day)):
+                or series.settlement not in {"INMEDIATA", "A-24HS"}):
             return None
-        end = EARLY_CLOSE if day.isoformat() in US_EQUITY_EARLY_CLOSES_2026 else REGULAR_CLOSE
-        return SimpleNamespace(regular_open=datetime.combine(day, REGULAR_OPEN, NY_TZ).astimezone(TZ).time(),
-                               regular_close=datetime.combine(day, end, NY_TZ).astimezone(TZ).time())
+        window = us_equity_regular_session(day)
+        if window is None:
+            return None
+        return SimpleNamespace(regular_open=window[0].astimezone(TZ).time(),
+                               regular_close=window[1].astimezone(TZ).time())
     if (series.market, series.asset_class, series.currency, series.settlement) == (
             "BYMA", "OPCIONES", "ARS", "INMEDIATA"):
         # Preserve sampled premiums in the common verified window. The

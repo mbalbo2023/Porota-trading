@@ -26,6 +26,54 @@ STATE = Path("/app/data/paper_v17/market_watch_silence.json")
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 WORKFLOW = ".github/workflows/rc6-market-watch-readonly.yml"
 MAX_AGE_SECONDS = 25 * 60  # Two ten-minute intervals plus five minutes of jitter.
+ROOT = Path(__file__).resolve().parent
+RETIREMENT_POLICY = "ops/policy/retired-workflows.json"
+PRODUCER_RETIRED = "PRODUCER_RETIRED_NO_ADMITTED_SUCCESSOR"
+PRODUCER_UNVERIFIED = "PRODUCER_AUTHORITY_UNVERIFIED"
+MAX_POLICY_BYTES = 1024 * 1024
+
+
+def _unique_mapping(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("DUPLICATE_POLICY_KEY")
+        result[key] = value
+    return result
+
+
+def producer_block_reason(root=ROOT):
+    """No current source-admitted successor to the retired schedule.
+
+    Never infer admission from a missing retirement row or a restored file.
+    A successor needs its own reviewed producer/receipt identity and independent
+    workflow-authority gate; the historical endpoint is not that successor.
+    Read only the immutable packaged policy, never remote GitHub metadata.
+    """
+    path = root / RETIREMENT_POLICY
+    try:
+        meta = path.lstat()
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > MAX_POLICY_BYTES:
+            return PRODUCER_UNVERIFIED
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_POLICY_BYTES + 1)
+        if len(raw) > MAX_POLICY_BYTES:
+            return PRODUCER_UNVERIFIED
+        policy = json.loads(raw, object_pairs_hook=_unique_mapping)
+        if policy["schema"] != "porota.retired-workflows.v1":
+            return PRODUCER_UNVERIFIED
+        catalog, retired = policy["workflow_catalog"], policy["retired"]
+        if not isinstance(catalog, dict) or not isinstance(retired, list):
+            return PRODUCER_UNVERIFIED
+        rows = [row for row in retired if row["path"] == WORKFLOW]
+        if (len(rows) == 1 and rows[0]["compaction"]["status"] == "SOURCE_RETIRED_ONLY_PROPOSED"
+                and Path(WORKFLOW).name not in catalog
+                and not (root / WORKFLOW).exists()
+                and not (root / WORKFLOW).is_symlink()):
+            return PRODUCER_RETIRED
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return PRODUCER_UNVERIFIED
+    return PRODUCER_UNVERIFIED
 
 
 def active_window(now: datetime) -> bool:
@@ -41,6 +89,8 @@ def active_window(now: datetime) -> bool:
 
 
 def latest_schedule(*, opener=urlopen):
+    if reason := producer_block_reason():
+        raise ValueError(reason)
     request = Request(RUNS_URL, headers={"Accept": "application/vnd.github+json",
                                          "User-Agent": "porota-rc6-paper-silence/1"})
     with opener(request, timeout=6) as response:
@@ -116,6 +166,10 @@ def tick(*, now=None, path=STATE, fetch=latest_schedule, send=None):
         return {"status": "BLOCKED_NON_PAPER", "delivery": "NOT_CALLED"}
     if not active_window(now):
         return {"status": "OUTSIDE_WINDOW", "delivery": "NOT_CALLED"}
+    if reason := producer_block_reason():
+        # Do not mutate the old transition state or notify for a nonexistent
+        # producer. The degraded receipt is deliberately not success.
+        return {"status": reason, "delivery": "NOT_CALLED"}
     try:
         last = fetch()
         status = classify(now, last)
@@ -147,9 +201,14 @@ def tick(*, now=None, path=STATE, fetch=latest_schedule, send=None):
     return {"status": status, "delivery": "SENT", "message_id": mid}
 
 
+def result_exit_code(result):
+    return (0 if result["delivery"] in {"SENT", "NO_TRANSITION", "NOT_CALLED"}
+            and result["status"] not in {"STATE_UNVERIFIED", "BLOCKED_NON_PAPER",
+                                         PRODUCER_RETIRED, PRODUCER_UNVERIFIED}
+            else 2)
+
+
 if __name__ == "__main__":
     result = tick()
     print(json.dumps(result, sort_keys=True))
-    raise SystemExit(0 if result["delivery"] in {"SENT", "NO_TRANSITION", "NOT_CALLED"}
-                     and result["status"] not in {"STATE_UNVERIFIED", "BLOCKED_NON_PAPER"}
-                     else 2)
+    raise SystemExit(result_exit_code(result))

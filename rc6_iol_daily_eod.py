@@ -66,13 +66,16 @@ def digest(value):
 
 def latest_complete_session(now, market="BCBA"):
     if market in ("NYSE", "NASDAQ"):
-        from am_us_equity_calendar_rc6 import AUDITED_YEAR, NY_TZ, us_equity_business_day
+        from am_us_equity_calendar_rc6 import NY_TZ, us_equity_year_audited, us_equity_regular_session
         local = aware_datetime(now).astimezone(NY_TZ)
-        if local.year != AUDITED_YEAR:
+        if not us_equity_year_audited(local.date()):
             raise ValueError("IOL_EOD_CALENDAR_UNVERIFIED")
         for offset in range(15):
             day = local.date() - timedelta(days=offset)
-            if us_equity_business_day(day) and local >= _source_close(day, "ACCIONES", market):
+            if not us_equity_year_audited(day):
+                break
+            session = us_equity_regular_session(day)
+            if session is not None and local >= session[1]:
                 return day
         raise ValueError("IOL_EOD_SESSION_UNVERIFIED")
     if market != "BCBA":
@@ -136,12 +139,11 @@ def read_session_envelope(client, symbol, market, session):
 
 def _source_close(session, family, market="BCBA"):
     if market in ("NYSE", "NASDAQ"):
-        from am_us_equity_calendar_rc6 import (NY_TZ, us_equity_business_day, EARLY_CLOSE,
-            REGULAR_CLOSE, US_EQUITY_EARLY_CLOSES_2026)
-        if family not in {"ACCIONES", "ETFS"} or not us_equity_business_day(session):
+        from am_us_equity_calendar_rc6 import us_equity_regular_session
+        window = us_equity_regular_session(session)
+        if family not in {"ACCIONES", "ETFS"} or window is None:
             raise ValueError("IOL_EOD_SESSION_UNVERIFIED")
-        end = EARLY_CLOSE if session.isoformat() in US_EQUITY_EARLY_CLOSES_2026 else REGULAR_CLOSE
-        return datetime.combine(session, end, NY_TZ)
+        return window[1]
     if market != "BCBA":
         raise ValueError("IOL_EOD_SESSION_UNVERIFIED")
     if family in {"OPCIONES", "INDICES"}:

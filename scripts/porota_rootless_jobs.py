@@ -17,7 +17,6 @@ import math
 import os
 from pathlib import Path
 import re
-from shutil import disk_usage
 import sqlite3
 import stat
 import subprocess
@@ -29,7 +28,6 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 from rc6_paper_admission_gate import IOL_T10_STATES, iol_recovery_due
-from rc6_validation_runtime import PROOF_SOURCE
 from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
 from rc6_scheduler_snapshot import instant
 from scripts.porota_rootless_host import (
@@ -90,18 +88,12 @@ def execute_postclose(manager, current, root, identity, deadline):
             postclose_call(manager, current, role, command, deadline)
             results.append({"role": role, "command": stage, "exit_code": 0,
                             "elapsed_seconds": round(monotonic()-started, 3), "result": "EXIT_ZERO"})
-        stage = "VALIDATION"
-        started = monotonic()
-        result = publish_validation(manager, current, root, identity, postclose_deadline=deadline)
-        require(result.get("result") in {"PUBLISHED", "UNCHANGED"}, "POSTCLOSE_VALIDATION_NOT_DUE")
-        results.append({**result, "elapsed_seconds": round(monotonic()-started, 3)})
         return results, None
     except (Hold, OSError, ValueError, subprocess.SubprocessError) as exc:
         # Never claim a partial sequence as successful. Retain only controlled
         # stage/reason names, without child stdout or exception contents.
         safe_reasons = {"POSTCLOSE_TIME_BUDGET_EXHAUSTED", "POSTCLOSE_CHILD_TIMEOUT",
-                        "POSTCLOSE_CHILD_FAILED", "SCHEDULER_RUNTIME_STOPPED",
-                        "VALIDATION_PUBLICATION_UNVERIFIED", "POSTCLOSE_VALIDATION_NOT_DUE"}
+                        "POSTCLOSE_CHILD_FAILED", "SCHEDULER_RUNTIME_STOPPED"}
         reason = str(exc) if str(exc) in safe_reasons else "POSTCLOSE_STAGE_UNVERIFIED"
         return results, {"stage": stage, "reason": reason}
 
@@ -230,15 +222,39 @@ PREOPEN = "porota-preopen-rc6.service"
 PUBLISH = "porota-introspection-publish-rc6.service"
 INMARKET = "porota-rc6-candle-inmarket-verify.service"
 INTROSPECTION = "porota-introspection-rc6.service"
-IOL_COLLECTOR = "porota-iol-shadow-collector-rc6.service"
+IOL_COLLECTOR = "porota-iol-observation-rc6.service"
 IOL_HEALTH = "porota-iol-oauth-health-rc6.service"
 IOL_JOBS = frozenset({IOL_COLLECTOR, IOL_HEALTH})
+# The legacy host ExecCondition is not release-bound. Recheck its exact phase
+# contract in the private, current-release dispatcher under the deploy fence.
+# POSTCLOSE already has its own phase and cumulative-deadline guard.
+SCHEDULED_PHASES = {
+    "porota-candle-integrity-rc6.service": "business_day",
+    "porota-full-db-integrity-rc6.service": "db_postclose",
+    INMARKET: "open",
+}
+
+
+def scheduled_phase_denial(unit, at):
+    phase = SCHEDULED_PHASES.get(unit)
+    if phase is None:
+        return None
+    from scripts.rc6_source_cycle_dispatch import phase_status
+    allowed, reason = phase_status(at, phase)
+    if allowed:
+        return None
+    known_not_due = reason in {"NON_TRADING_DAY", "OUTSIDE_DB_POSTCLOSE",
+                               "OUTSIDE_COLLECTOR_WINDOW"}
+    return {"phase": phase, "reason": reason,
+            "state": "NOT_DUE" if known_not_due else "BLOQUEADO",
+            "exit_code": 0 if known_not_due else 2,
+            "commands": [], "real_orders_sent": 0}
 # Existing systemd TimeoutStartSec limits. Leave margin for launch and DB postflight.
 IOL_JOB_TIMEOUT_SECONDS = {IOL_COLLECTOR: 210, IOL_HEALTH: 60}
 IOL_JOB_MARGIN_SECONDS = 5
 ADAPTED_SERVICES = frozenset((*DOCKER_JOBS, PREOPEN, PUBLISH, INMARKET))
 PRESERVED_SERVICES = frozenset({
-    "porota-runtime-evidence-rc6.service", "porota-iol-shadow-collector-rc6.service",
+    "porota-runtime-evidence-rc6.service", "porota-iol-observation-rc6.service",
     "porota-iol-oauth-health-rc6.service", "porota-byma-morning-watch-rc6.service",
     "porota-scheduler-export-rc6.service",
 })
@@ -417,8 +433,7 @@ def verified_host(root, identity):
     manager = Host(root, identity)
     require(manager.boundary() == current.get("daemon_id"), "SCHEDULER_DAEMON_CHANGED")
     require(set(current.get("roles", {})) == set(runtime_roles(current)), "SCHEDULER_PAIR_REQUIRED")
-    # Scheduled PAPER work requires the observer and dashboard. SHADOW has
-    # its own restart boundary and is independently observed by the inventory.
+    # Scheduled PAPER work requires the exact observer and dashboard pair.
     for role in ROLES:
         require(manager.check_role(current, role)["State"].get("Running") is True, "SCHEDULER_RUNTIME_STOPPED")
     database_snapshot(root / DB_RELATIVE)
@@ -584,65 +599,6 @@ def read_release_revalidation(output, code):
     return summary
 
 
-def recover_failed_close(expected, *, root=Path("/opt/porota-trading"), identity=None):
-    """Explicit controller repair. Never invoked by a timer or by installation."""
-    identity = identity or Identity.current()
-    require(isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected), "SCHEDULER_UNIT_SCOPE")
-    with scheduler_lock(identity), user_lock(identity.state / "postclose-recovery.lock"):
-        manager, current, _ = verified_host(root, identity)
-        before = database_snapshot(root / DB_RELATIVE)
-        require(before == current.get("database") and current.get("market_provider") == "IOL_REST"
-                and (current.get("health") or {}).get("orders_guard") == "BLOCKED",
-                "PAPER_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
-        role, commands = DOCKER_JOBS[POSTCLOSE]
-        archive = ("python", "-B", "-m", "rc6_postclose_recovery", "--archive-failed", expected)
-        execute_commands(manager, current, role, (archive, *commands), timeout=150)
-        require(database_snapshot(root / DB_RELATIVE) == before, "PAPER_RELEASE_DATABASE_IDENTITY_CHANGED")
-        result = publish_validation(manager, current, root, identity, recovery=expected)
-        require(result.get("result") in {"PUBLISHED", "UNCHANGED"} and result.get("records") == 12,
-                "VALIDATION_PUBLICATION_UNVERIFIED")
-        return {"state": result["result"], "session_date": result["session_date"], "records": result["records"],
-                "failed_sha256": expected, "source_sha": current["source_sha"], "on_time": False}
-
-
-def publish_validation(manager, current, root, identity, *, recovery=None, postclose_deadline=None):
-    """Pass the already verified rootless identity to the fixed container command."""
-    health = current.get("health") or {}
-    controller = current.get("controller") or {}
-    proof = {
-        "source": PROOF_SOURCE, "observed_at": datetime.now(timezone.utc).isoformat(),
-        "candidate_sha": current.get("source_sha"), "candidate_tree_sha": current.get("source_tree"),
-        "deployment_sha": current.get("deployment_sha"), "image_id": current.get("image_id"),
-        "download_receipt_sha256": current.get("download_receipt_sha256"),
-        "orders_guard": health.get("orders_guard"), "rootless_pair": True,
-        "startup_verified": (health.get("observer") == "running" and health.get("dashboard") == "healthy"
-                             and controller.get("status") == "READY"
-                             and controller.get("source_sha") == current.get("source_sha")
-                             and controller.get("source_tree") == current.get("source_tree")),
-        "data_free_bytes": disk_usage(root / "data").free,
-        "docker_free_bytes": disk_usage(identity.store).free,
-    }
-    cid = current["roles"]["dashboard"]
-    extra = ("--recover-failed-close", recovery) if recovery is not None else ()
-    command = ("python", "-B", "/app/rc6_validation_publish.py",
-               "--runtime-proof", json.dumps(proof, separators=(",", ":")), *extra)
-    if postclose_deadline is not None:
-        raw = postclose_call(manager, current, "dashboard", command, postclose_deadline, maximum=60)
-    else:
-        raw = manager.docker.call("container", "exec", cid, *command, timeout=60)
-    receipt = json.loads(raw)
-    state = receipt.get("state")
-    require(state in {"PUBLISHED", "UNCHANGED", "NOT_DUE"}, "VALIDATION_PUBLICATION_UNVERIFIED")
-    entry = {"role": "dashboard", "cid": cid, "command": "validation_publish", "exit_code": 0,
-             "result": state}
-    if state != "NOT_DUE":
-        day, records = receipt.get("session_date"), receipt.get("records")
-        require(isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)
-                and type(records) is int and records > 0, "VALIDATION_PUBLICATION_UNVERIFIED")
-        entry.update(session_date=day, records=records)
-    return entry
-
-
 def _observer_iol_job(manager, current, arguments, *, timeout):
     require(manager.check_role(current, "observer")["State"].get("Running") is True,
             "SCHEDULER_RUNTIME_STOPPED")
@@ -653,12 +609,12 @@ def _observer_iol_job(manager, current, arguments, *, timeout):
         started = monotonic_ns()
         dispatch = ("--env", f"POROTA_IOL_COLLECTOR_DISPATCH={started},{timeout}")
     child = manager.docker.command_result("container", "exec",
-        "--env", "POROTA_IOL_SHADOW_MODE=OBSERVE_ONLY",
-        "--env", "POROTA_IOL_SHADOW_SCOPE=AUDIT_ALL",
-        "--env", "POROTA_IOL_SHADOW_ROOT=/app/data/market",
+        "--env", "POROTA_IOL_OBSERVATION_MODE=OBSERVE_ONLY",
+        "--env", "POROTA_IOL_OBSERVATION_SCOPE=AUDIT_ALL",
+        "--env", "POROTA_IOL_OBSERVATION_ROOT=/app/data/market",
         "--env", "POROTA_IOL_OPERATIONAL_DB=/app/data/paper_v17/observer_v17.db",
         *dispatch,
-        current["roles"]["observer"], "python", "-B", "-m", "scripts.rc6_iol_shadow_collect",
+        current["roles"]["observer"], "python", "-B", "-m", "scripts.rc6_iol_observation_collect",
         *arguments, timeout=timeout)
     if dispatch and monotonic_ns() >= started + timeout * 1_000_000_000:
         # Never publish a successful receipt delivered beyond its deadline.
@@ -1049,12 +1005,7 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
                      "python", "-B", "/app/rc6_iol_daily_eod.py", timeout=30)
         require(native.returncode == 0, "NATIVE_EOD_RELEASE_REFRESH_FAILED")
         native_eod = native_eod_receipt(native.stdout, current["source_sha"])
-        # Technical M0/M1 evidence does not depend on P7/P8 reconstruction.
-        # Publish the same existing daily producer even when learning later
-        # fails; that failure still blocks the integral release acceptance.
         require(database_snapshot(root / DB_RELATIVE) == before, "PAPER_RELEASE_DATABASE_IDENTITY_CHANGED")
-        execute_commands(manager, current, "dashboard",
-                         (("python", "-B", "/app/az_maintenance_job.py", "validation_projection"),), timeout=90)
         learned = manager.docker.command_result("container", "exec", current["roles"]["observer"],
                     "python", "-B", "-m", "scripts.rc6_learning_release_refresh", timeout=150)
         details, decode_state, encoded = _learning_child(learned.stdout)
@@ -1163,8 +1114,8 @@ def run_iol_job(unit, root, identity, current, *, manager, verify_rest=False, ru
     sealed_db = current.get("database")
     require(sealed_db == database_snapshot(db), "IOL_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
     if unit == IOL_COLLECTOR:
-        env = {**identity.environment(), "POROTA_IOL_SHADOW_MODE": "OBSERVE_ONLY",
-               "POROTA_IOL_SHADOW_SCOPE": "AUDIT_ALL", "POROTA_RC6_MARKET_PROVIDER": "IOL_REST", "PYTHONDONTWRITEBYTECODE": "1",
+        env = {**identity.environment(), "POROTA_IOL_OBSERVATION_MODE": "OBSERVE_ONLY",
+               "POROTA_IOL_OBSERVATION_SCOPE": "AUDIT_ALL", "POROTA_RC6_MARKET_PROVIDER": "IOL_REST", "PYTHONDONTWRITEBYTECODE": "1",
                "PYTHONPATH": str(source_directory(identity, current))}
         cycle = run_cycle(db=db, market_root=root / "data/market", lock=identity.state / "iol-source-cycle.lock",
                           release_database=sealed_db, environment=env, runner=run,
@@ -1243,6 +1194,13 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
     require(unit in ADAPTED_SERVICES | IOL_JOBS and (not verify_rest or unit == IOL_HEALTH)
             and (not revalidate_paper_gate or unit == PREOPEN), "SCHEDULER_UNIT_SCOPE")
     with scheduler_lock(identity):
+        phase_denial = (scheduled_phase_denial(unit, datetime.now(timezone.utc))
+                        if unit in SCHEDULED_PHASES else None)
+        if phase_denial is not None:
+            current, _ = read_release_state(identity)
+            return {"schema": "porota.rootless.job.v1", "unit": unit,
+                    "source_sha": current["source_sha"], "image_id": current["image_id"],
+                    **phase_denial}
         if unit in {INTROSPECTION, PUBLISH}:
             phase = byma_paper_spot_phase(datetime.now(timezone.utc))
             if phase != "OPEN":

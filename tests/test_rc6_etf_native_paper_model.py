@@ -404,7 +404,7 @@ def test_model_cannot_discard_known_native_quantity_constraints(family, trading)
 def test_native_merv_amount_is_a_monetary_floor_not_lot_or_forced_size(
         tmp_path, tmp_path_factory, monkeypatch, term):
     from rc6_etf_minimum_investment import admission_amount, minimum_for_quote, BELOW
-    from rc6_ppi_shared_feed import _sha
+    from rc6_readonly_unix_transport import _sha
     key = ("MERV", "ETFS", "BYMA", "ARS", term)
     store = PaperStore(str(tmp_path / "paper.db"))
     observer._support_schema(store)
@@ -458,3 +458,27 @@ def test_native_merv_amount_is_a_monetary_floor_not_lot_or_forced_size(
         with store.connect() as db:
             assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
             assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def test_etf_receipt_uses_neutral_digest_without_historical_provider_import():
+    import subprocess
+    import sys
+    from pathlib import Path
+    script = '''
+import importlib.abc, hashlib, json, sys
+class DenyWithdrawnProvider(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "rc6_ppi_shared_feed":
+            raise AssertionError("retired provider import in ETF receipt")
+sys.meta_path.insert(0, DenyWithdrawnProvider())
+from rc6_etf_minimum_investment import native_asset_terms
+key = ("MERV", "ETFS", "BYMA", "ARS", "A-24HS")
+asset = {"currency":"ARS", "provider_trading_info":{"minimum_investment":1500}, "label":"término"}
+expected = hashlib.sha256(json.dumps(asset, ensure_ascii=True, sort_keys=True,
+                 separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+assert native_asset_terms(asset,key) == {"amount":"1500", "asset_sha256":expected}
+assert "rc6_ppi_shared_feed" not in sys.modules
+'''
+    result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

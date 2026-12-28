@@ -186,3 +186,35 @@ def test_explicit_provider_labels_conflict_closed(tmp_path):
     validate_asset_identity(asset, key)
     with pytest.raises(IOLRestError, match="FAMILY_UNVERIFIED"):
         validate_asset_identity(dict(asset, provider_asset_type="LETRAS"), key)
+
+
+@pytest.mark.parametrize("historical", ["OBSERVED_REFERENCE", "OBSERVED_SHADOW"])
+def test_reference_only_inventory_read_and_candidate_projection_never_grant_entry(tmp_path, historical):
+    from be_paper_engine import PaperStore
+    from bu_instrument_catalog import persist, sync_candidate_universe
+    from rc6_reference_observation_status import OBSERVED_REFERENCE
+
+    from bf_production_paper_observer import _support_schema
+    catalog = PaperStore(tmp_path / "reference.db")
+    init_schema(catalog)
+    _support_schema(catalog)
+    key = ("FUND0", "FCI", "BYMA", "ARS", "INMEDIATA")
+    add(catalog, key, BYMA, status=historical)
+    with sqlite3.connect(catalog.path) as db:
+        original = db.execute("SELECT * FROM financial_instrument_catalog").fetchone()
+    refs, daily, rows = observe(catalog)
+    assert not refs and not daily and rows[key][1] == "FUND_NAV"
+    # A read of either spelling retains its exact dated source row. A new
+    # derived candidate publication is neutral, and still never READY.
+    with sqlite3.connect(catalog.path) as db:
+        assert db.execute("SELECT * FROM financial_instrument_catalog").fetchone() == original
+        sync_candidate_universe(db, NOW.isoformat())
+        allowed,status,detail = db.execute("SELECT can_simulate,status,detail FROM candidate_identity_v2").fetchone()
+        assert (allowed,status) == (0,OBSERVED_REFERENCE)
+        assert "CATALOG_STATUS:"+OBSERVED_REFERENCE in detail
+        assert db.execute("SELECT * FROM financial_instrument_catalog").fetchone() == original
+        # Reused metadata cannot create a second writer for the historical state.
+        persist(db, dict(ticker="FUND1", instrument_type=key[1], market=key[2], currency=key[3],
+            settlement=key[4], settlement_source=BYMA, description="new reference",
+            last_seen_at=NOW.isoformat(), run_id="NEW", status=historical, capability="NONE", raw={}))
+        assert db.execute("SELECT status FROM financial_instrument_catalog WHERE ticker='FUND1'").fetchone()[0] == OBSERVED_REFERENCE

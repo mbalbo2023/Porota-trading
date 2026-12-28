@@ -12,7 +12,11 @@ def test_observer_reads_host_structured_byma_only_in_session_and_on_close():
     assert 'collect_public_sources()' not in source
 
 
-def test_scheduler_exposes_cascade_cadences():
-    source = Path("de_scheduler_catalog_hf6.py").read_text(encoding="utf-8")
-    for key in ("PPI_FOCUS_QUOTES", "PPI_UNIVERSE_COVERAGE", "IOL_MISSING_FIELDS", "BYMA_STRUCTURED_CAPTURE"):
-        assert key in source
+def test_scheduler_exposes_single_read_only_byma_publication_not_retired_cascade():
+    from de_scheduler_catalog_hf6 import INTERNAL_JOBS
+    by = {job.key: job for job in INTERNAL_JOBS}
+    assert not {"PPI_FOCUS_QUOTES", "PPI_UNIVERSE_COVERAGE", "IOL_MISSING_FIELDS"} & by.keys()
+    capture = by["BYMA_STRUCTURED_CAPTURE"]
+    assert capture.cadence_seconds >= 900
+    assert "no ejecuta un segundo capturador" in capture.description
+    assert "sin autoridad de ejecución" in capture.condition

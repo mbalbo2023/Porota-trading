@@ -109,7 +109,7 @@ def read_paper_selector_timing(root, *, as_of, selection, expected_source_identi
         else:
             # Historical diagnostics join only to the currently retained PAPER
             # envelope, never to an operational report supplied with a fake
-            # evaluation clock, a failed publication, or any SHADOW artifact.
+            # evaluation clock, a failed publication, or any historical artifact.
             envelope = read_selection_envelope(root)
             if (set(envelope) != {"schema", "publisher", "source_sha", "source_tree",
                                  "report", "sha256", "retained_receipt"}

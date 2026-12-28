@@ -29,7 +29,7 @@ class ContextTests(unittest.TestCase):
         binding=self.entry("BINDING","BINDING")
         self.assertEqual(shadow["economic_correctness"],"RECORDED_GATE_FAILED")
         self.assertEqual(binding["economic_correctness"],"RECORDED_GATE_FAILED")
-        self.assertEqual(shadow["economic_admission_effect"],"SHADOW_FAILURE_OBSERVATIONAL")
+        self.assertEqual(shadow["economic_admission_effect"],"REPORT_ONLY_FAILURE_RECORDED")
         self.assertEqual(binding["economic_admission_effect"],"BINDING_FAILURE_ADMISSION_REVIEW")
         self.assertEqual(shadow["gate_receipts"][0]["economics_mode"],"SHADOW")
         self.assertEqual(shadow["edge_state"],"NO_VERIFICADO")
@@ -115,3 +115,12 @@ def test_gate_payload_decoded_once_even_when_economics_conflict_checks_all_rows(
     assert decode.call_count == len(rows)
     assert result["gate_receipts_truncated"] is True
     assert result["economic_admission_effect"] == "ECONOMIC_RECEIPT_CONFLICT"
+
+
+def test_current_report_only_and_historical_tokens_are_not_merged_as_receipts():
+    for mode in ("SHADOW", "REPORT_ONLY"):
+        result = _economics_context([gate(mode)], {"atomic_economics_mode": mode}, {False}, True)
+        assert result["recorded_economics_mode"] == mode
+        assert result["economic_admission_effect"] == "REPORT_ONLY_FAILURE_RECORDED"
+    conflict = _economics_context([gate("SHADOW")], {"atomic_economics_mode": "REPORT_ONLY"}, {False}, True)
+    assert conflict["economic_admission_effect"] == "ECONOMIC_RECEIPT_CONFLICT"

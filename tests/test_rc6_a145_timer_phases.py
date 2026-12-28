@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import iol_shadow_collector_rc6 as iol
+import iol_market_collector_rc6 as iol
 from scripts import rc6_source_cycle_dispatch as dispatch
 
 
@@ -32,14 +32,14 @@ class StubRunner:
     def __init__(self, market):
         self.market = market
         self.calls = []
-        self.response = "IOL_SHADOW_COLLECTION=COMPLETE READY=1 OBSERVED=1\n"
+        self.response = "IOL_OBSERVATION_COLLECTION=COMPLETE READY=1 OBSERVED=1\n"
 
     def __call__(self, command, **kwargs):
         self.calls.append(Path(command[1]).name)
         assert kwargs["capture_output"] and kwargs["text"]
         assert kwargs["timeout"] <= 110
         assert kwargs["cwd"] == str(ROOT)
-        outputs = {"rc6_iol_shadow_collect.py": "iol_shadow_latest.json",
+        outputs = {"rc6_iol_observation_collect.py": "iol_observation_latest.json",
                    "rc6_public_source_capture.py": "rc6_public_sources_latest.json",
                    "rc6_full_universe_evidence.py": "rc6_instrument_evidence_latest.json"}
         (self.market / outputs[self.calls[-1]]).write_text("{}")
@@ -64,16 +64,16 @@ def test_cycle_iol_public_minute_shadow_parity_evidence_5m_persistent_ttl(tmp_pa
     runner.calls.clear()
     second = _cycle(tmp_path, runner, instant(minute=31))
     assert second["status"] == "COMPLETE"
-    assert runner.calls == ["rc6_iol_shadow_collect.py", "rc6_public_source_capture.py"]
+    assert runner.calls == ["rc6_iol_observation_collect.py", "rc6_public_source_capture.py"]
     runner.calls.clear()
     third = _cycle(tmp_path, runner, instant(minute=35))
     assert third["status"] == "COMPLETE"
-    assert runner.calls == ["rc6_iol_shadow_collect.py", "rc6_public_source_capture.py",
+    assert runner.calls == ["rc6_iol_observation_collect.py", "rc6_public_source_capture.py",
                             "rc6_full_universe_evidence.py"]
     runner.calls.clear()
     fourth = _cycle(tmp_path, runner, instant(minute=45))
     assert fourth["status"] == "COMPLETE"
-    assert runner.calls == ["rc6_iol_shadow_collect.py", "rc6_public_source_capture.py",
+    assert runner.calls == ["rc6_iol_observation_collect.py", "rc6_public_source_capture.py",
                             "rc6_full_universe_evidence.py"]
     durable = json.loads((market / "rc6_source_cycle_dispatch_state.json").read_text())
     assert durable["schema"] == dispatch.STATE_SCHEMA
@@ -97,13 +97,14 @@ def test_december_9_reopens_paper_with_independent_family_clocks():
     from co_market_sessions_hf6 import byma_paper_spot_phase, phase_for, session_for
     from di_caucion_cash_sweep_runtime_hf6 import paper_schedule
     from rc6_preopen import preopen_phase
-    from rc6_shadow_runtime.fund_execution import _window
+    from rc6_fund_paper_runtime import _native_session_error
+    from rc6_fund_paper_strategy import NATIVE_PAPER_POLICY
 
     for day in (7, 8):
         at = instant(day=day, month=12, hour=13)
         assert byma_paper_spot_phase(at) == "CLOSED"
         assert paper_schedule(at) is None
-        assert not _window(at)
+        assert _native_session_error(at, NATIVE_PAPER_POLICY) == "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN"
     assert iol.exact_t1_observation_phase(instant(day=7, month=12, hour=13)) == "LIMITED_T1"
     assert iol.exact_t1_observation_phase(instant(day=8, month=12, hour=13)) is None
 
@@ -113,8 +114,8 @@ def test_december_9_reopens_paper_with_independent_family_clocks():
     assert preopen_phase(day.replace(hour=10, minute=20)) == "T_MINUS_10"
     assert byma_paper_spot_phase(day.replace(hour=10, minute=29)) == "PREOPEN"
     assert byma_paper_spot_phase(day.replace(hour=10, minute=30)) == "OPEN"
-    assert _window(day.replace(hour=14, minute=59))
-    assert not _window(day.replace(hour=15))
+    assert _native_session_error(day.replace(hour=13, minute=59), NATIVE_PAPER_POLICY) == ""
+    assert _native_session_error(day.replace(hour=14), NATIVE_PAPER_POLICY) == "FCI_NATIVE_SUBSCRIPTION_CLOSED"
     repo = paper_schedule(day.replace(hour=13))
     assert repo["sweep_start_at"] == day.replace(hour=16, minute=30)
     assert repo["order_cutoff_at"] == day.replace(hour=16, minute=55)
@@ -168,7 +169,7 @@ def test_legacy_collector_zero_exit_not_promoted_to_success(tmp_path, monkeypatc
     market = tmp_path / "market"
     market.mkdir()
     runner = StubRunner(market)
-    runner.response = "IOL_SHADOW_COLLECTION=NOT_DUE_OUTSIDE_MARKET\n"
+    runner.response = "IOL_OBSERVATION_COLLECTION=NOT_DUE_OUTSIDE_MARKET\n"
     result = _cycle(tmp_path, runner, instant())
     assert result["status"] == "DEGRADED"
     assert result["stages"]["iol"] == "COLLECTOR_NOT_COMPLETED"

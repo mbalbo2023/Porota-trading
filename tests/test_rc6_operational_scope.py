@@ -1,7 +1,4 @@
-from types import SimpleNamespace
-
 import da_dashboard_ux_hf6 as ux
-import historical_candle_shadow_rc6 as candle_shadow
 
 
 def test_trading_navigation_exposes_ten_paper_families_without_claiming_readiness():
@@ -21,13 +18,14 @@ def test_trading_navigation_exposes_ten_paper_families_without_claiming_readines
     assert "OBLIGACIONES" in ux.families_for_group("on")
 
 
-def test_historical_shadow_accepts_operational_bond_family_but_stays_observe_only_without_data():
-    quote = SimpleNamespace(
-        symbol="AL30", asset_class="BONOS", market="BYMA",
-        currency="ARS", settlement="CI",
-    )
-
-    result = candle_shadow.collect(store=None, q=quote, at="2026-09-16T10:00:00-03:00")
-
-    assert result["state"] == "INSUFFICIENT_DATA"
-    assert result["decision_effect"] == "OBSERVE_ONLY"
+def test_bond_historical_scope_never_implies_operational_readiness(tmp_path):
+    import sqlite3
+    from cu_history_store_v2_hf6 import coverage, init_schema
+    from tests.test_rc6_history_convergence import Store
+    store = Store(tmp_path / "history.sqlite")
+    init_schema(store)
+    with store.connect() as conn:
+        row = coverage(conn, symbol="AL30", instrument_type="BONOS", market="BYMA",
+                       currency="ARS", settlement="CI", as_of="2026-09-16T13:00:00+00:00")
+    assert row["identity"] == ["AL30", "BONOS", "BYMA", "ARS", "CI"]
+    assert row["rows"] == 0 and row["readiness_implication"] == "NONE"

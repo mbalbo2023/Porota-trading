@@ -39,7 +39,7 @@ def receipt(db, key, at=LAST, *, rejected=None):
 @pytest.fixture
 def path(tmp_path, monkeypatch):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     file = tmp_path / "paper.db"
     with sqlite3.connect(file) as db:
         db.executescript("""
@@ -282,3 +282,32 @@ def test_exact_contract_and_evidence_have_different_purpose_and_preserve_identit
         evidence = _render(p, "instrumentos", "evidencia")
     assert "VN 100" not in contract and "VN 100" not in evidence
     assert "difiere del hash publicado" in evidence
+
+
+def test_catalog_reference_and_parent_classification_never_use_historical_report_roles(path, monkeypatch):
+    import rc6_family_readiness as readiness
+    from rc6_trader_dashboard import catalog_controls as controls
+
+    def historical_role(*args, **kwargs):
+        pytest.fail("The dashboard must not query historical report roles")
+
+    monkeypatch.setattr(readiness, "family_role", historical_role)
+    monkeypatch.setattr(controls, "family_role", historical_role, raising=False)
+    assert [controls.reference_family(name) for name in ("INDICES", "ACCIONESUSA", "FCIEXTERIOR")] == [
+        "INDICES", "ACCIONES_USA", "FCI_EXTERIOR"]
+    assert controls.reference_family("LEBAC") is None
+    assert controls.reference_family("ACCIONES") is None
+    with sqlite3.connect(path) as db:
+        for symbol, family in (("I", "INDICES"), ("U", "ACCIONESUSA"), ("F", "FCIEXTERIOR"),
+                               ("L", "LEBAC"), ("N", "NOBAC")):
+            add(db, (symbol, family, "BYMA", "ARS", "INMEDIATA"))
+    with Store(path, now=NOW) as store:
+        view = Projection(store)
+        references = datasets.family_catalog_counts(view, reference_only=True)
+        native = datasets.family_catalog_counts(view)
+        assert set(references) == {"INDICES", "ACCIONES_USA", "FCI_EXTERIOR"}
+        assert all(row["catalog_variants"] == 1 for row in references.values())
+        assert native["LETRAS"]["catalog_variants"] == 2
+        assert not set(references).intersection(native)
+        assert "LEBAC 1" in native["LETRAS"]["inventory_labels"]
+        assert "NOBAC 1" in native["LETRAS"]["inventory_labels"]

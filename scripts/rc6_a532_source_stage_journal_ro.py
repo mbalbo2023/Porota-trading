@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 SCHEMA = "rc6.a532.source-cycle-stage-journal-readonly.v1"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
-UNIT = "porota-iol-shadow-collector-rc6.service"
+UNIT = "porota-iol-observation-rc6.service"
 MARKER = "RC6_SOURCE_CYCLE_DISPATCH="
 LOOKBACK_MINUTES = 45
 MAX_JOURNAL_LINES = 80

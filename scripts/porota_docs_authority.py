@@ -15,6 +15,11 @@ import unicodedata
 
 import yaml
 
+if __package__:
+    from .rc6_workflow_authority_guard import require_hold_predeploy, WorkflowAuthorityRed
+else:
+    from rc6_workflow_authority_guard import require_hold_predeploy, WorkflowAuthorityRed
+
 
 INDEX = "docs/ACTIVE_DOCUMENTATION.md"
 REQUIRED_ACTIVE = frozenset({INDEX, "README.md", "AGENTS.md", "SECURITY.md",
@@ -37,7 +42,7 @@ EVIDENCE_PREFIXES = ("docs/audit/", "docs/auditoria-rc6/", "docs/history/",
                      "docs/evidence/", "docs/releases/")
 POLICY = "ops/policy/porota-policy.yaml"
 PREDEPLOY = ".github/workflows/porota-predeploy-v2.yml"
-PROMOTE = ".github/workflows/porota-deploy-v2-promote.yml"
+PROMOTE = ".github/workflows/porota-deploy-v2-promote-production.yml"
 HISTORICAL_PRODUCT_REF = "deploy/rc6-pr69-isolated-20260915"
 MAX_MARKDOWN = 512 * 1024
 MAX_INDEX = 64 * 1024
@@ -52,7 +57,8 @@ CLASSIFIED_END = "<!-- porota:classified-documents:end -->"
 POLICY_REQUIRED = {
     ("operating_mode", "required_mode"): "PRODUCTION_PAPER",
     ("operating_mode", "execution_mode"): "SIMULATION",
-    ("operating_mode", "shadow_allowed"): True,
+    ("operating_mode", "auxiliary_execution_engine_allowed"): False,
+    ("operating_mode", "counterfactual_schedule"): "POSTCLOSE_ONLY",
     ("operating_mode", "real_trading_allowed"): False,
     ("operating_mode", "real_orders_sent_required"): 0,
     ("paper_admission_governance", "real_order_routes_must_remain_blocked"): True,
@@ -99,9 +105,9 @@ CONTRADICTIONS = {
         r"\breal[- ]orders?\s+(?:are |is )?(?:allowed|permitted|enabled|authorized)\b",
         r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:activar|habilitar|enable)\s+(?:el |the )?(?:trading real|ordenes reales|real trading|real orders)\b",
     ),
-    "SHADOW_PAPER_AUTHORITY": (
-        r"\bshadow\s+(?:puede|debe|can|may|must)\s+(?:autorizar|habilitar|authorize|enable)\s+(?:las? |the )?(?:ordenes |entradas |operaciones |orders? |admission |admisiones )?paper\b",
-        r"\bpaper\s+(?:depende|depends|requires|requiere)\s+(?:de |on )?(?:la autorizacion de |authorization from )?shadow\s+(?:para |for |to )(?:admitir|admit|autorizar|authorize|operar|trade)\b",
+    "COUNTERFACTUAL_PAPER_AUTHORITY": (
+        r"\b(?:contrafacticos|counterfactuals)\s+(?:puede|debe|can|may|must)\s+(?:autorizar|habilitar|authorize|enable)\s+(?:las? |the )?(?:ordenes |entradas |operaciones |orders? |admission |admisiones )?paper\b",
+        r"\bpaper\s+(?:depende|depends|requires|requiere)\s+(?:de |on )?(?:la autorizacion de |authorization from )?(?:contrafacticos|counterfactuals)\s+(?:para |for |to )(?:admitir|admit|autorizar|authorize|operar|trade)\b",
     ),
     "ROLLBACK_ALLOWED": (
         r"\brollback_allowed\s*[:=]\s*true\b",
@@ -123,6 +129,27 @@ MAIN_CURRENT = (
     r"\bmain\s+(?:es|is)\s+(?:ya |actualmente |now |currently )?(?:la |the )?(?:unica |sole |only )?(?:rama canonica de release|rama productiva|release branch|canonical release branch)\b(?!\s+(?:objetivo|futur[ao]|future|target))",
     r"\b(?:promover|promote)\s+(?:ahora |now )?(?:desde|from)\s+main\b",
 )
+
+# HOLD-specific positive authority claims only; conditional post-cutover
+# procedure remains valid. Dated history, quoted examples and retired
+# documents never become current instructions by containing these words.
+HOLD_OPERATIONS_CURRENT = (
+    r"\bsource_bridge_hold\s+(?:permite|autoriza|allows|authorizes)\s+(?:ejecutar |disparar |run |dispatch )?(?:predeploy|promote|deploy v2|paper rearm|rearm|rootless host|market watch|mantenimiento host)\b",
+    r"\b(?:predeploy(?: v2)?|promote(?: v2)?|deploy v2|paper rearm|market watch|mantenimiento host)\s+(?:esta|queda|is)\s+(?:habilitad[oa]|autorizad[oa]|enabled|authorized)\s+(?:durante|en|under|during|in)\s+(?:el |the )?source_bridge_hold\b",
+    r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:ejecutar|disparar|run|dispatch)\s+(?:el |the )?(?:predeploy(?: v2)?|promote(?: v2)?|deploy v2|paper rearm|market watch|mantenimiento host)\s+(?:ahora|now|durante source_bridge_hold|during source_bridge_hold)\b",
+)
+HOLD_REMOTE_CURRENT = (
+    r"\bsource_bridge_hold\s+(?:revoca|inhabilita|deshabilita|revokes|disables)\s+(?:las? |los |the )?(?:rutas|credenciales|permisos|workflows|routes|credentials|permissions)\s+(?:remot[ao]s?|historic[ao]s?|remote|historical)\b",
+)
+SOURCE_RETIREMENT_CURRENT = (
+    r"\b(?:retiro|compactacion) de fuente\s+(?:acredita|certifica|garantiza)\s+(?:el |la )?(?:retiro fisico|ausencia fisica|deshabilitacion remota|revocacion de secretos)\b",
+)
+REPO_SOURCE_LINK = re.compile(
+    r"^https?://(?:(?:www\.)?github\.com/mbalbo2023/Porota-trading/(?:blob|tree|raw)/|"
+    r"raw\.githubusercontent\.com/mbalbo2023/Porota-trading/)([^/#?]*)", re.I)
+SOURCE_SUFFIXES = frozenset({".py", ".sh", ".yaml", ".yml", ".json", ".toml",
+                             ".service", ".timer"})
+
 
 
 class AuthorityError(ValueError):
@@ -250,8 +277,12 @@ def _paragraphs(text):
 
 def contradictions(text: str, branch_state: str):
     rules = dict(CONTRADICTIONS)
+    rules["SOURCE_RETIREMENT_PHYSICAL_UNVERIFIED"] = SOURCE_RETIREMENT_CURRENT
     if branch_state in {"PENDING_CUTOVER", "SOURCE_BRIDGE_HOLD"}:
         rules["MAIN_CUTOVER_NOT_CONFIGURED"] = MAIN_CURRENT
+    if branch_state == "SOURCE_BRIDGE_HOLD":
+        rules["SOURCE_HOLD_OPERATION_NOT_AUTHORIZED"] = HOLD_OPERATIONS_CURRENT
+        rules["SOURCE_HOLD_REMOTE_EXCLUSIVITY_UNVERIFIED"] = HOLD_REMOTE_CURRENT
     for line, paragraph in _paragraphs(text):
         # Sentence boundaries retain negative context: e.g. "No efectuar
         # rollback" is not the same assertion as "Efectuar rollback".
@@ -293,8 +324,11 @@ def _policy_and_workflows(root: Path, state: str):
     _require(deployment.get("release_authority_state") == state
              and "canonical_release_ref" in deployment, "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
     if state == "SOURCE_BRIDGE_HOLD":
-        _require(deployment["canonical_release_ref"] is None and build_gate is False and gate is False
-                 and branches in ([HISTORICAL_PRODUCT_REF], ["main"]),
+        try:
+            require_hold_predeploy(predeploy)
+        except WorkflowAuthorityRed as exc:
+            raise AuthorityError("DOC_AUTHORITY_SOURCE_HOLD_MISMATCH") from exc
+        _require(deployment["canonical_release_ref"] is None and gate is False,
                  "DOC_AUTHORITY_SOURCE_HOLD_MISMATCH")
         branch = None
     else:
@@ -339,18 +373,28 @@ def verify(root: Path) -> dict:
                          _resolve_link(path, link) == INDEX for link in links
                          if not link.startswith("/")), "DOC_AUTHORITY_BACKLINK_MISSING:" + path)
         if path in active:
-            # Retired workflow paths cannot masquerade as live source links.
-            # Immutable https history links and historical indexes are not
-            # current local workflow references.
+            # Current source links must resolve to tracked files; an
+            # external source permalink to this repo must pin an exact SHA.
+            # Historical indexes are not active links or release authority.
             for link in re.findall(r"\[[^\]\n]+\]\(([^)\n]+)\)", text):
+                remote = REPO_SOURCE_LINK.match(link)
+                if remote:
+                    _require(link.lower().startswith("https://") and
+                             re.fullmatch(r"[0-9a-f]{40}", remote.group(1)) is not None,
+                             "DOC_AUTHORITY_MOVING_SOURCE_LINK:" + path)
+                    continue
                 target = link.split("#", 1)[0]
                 if not re.fullmatch(r"[A-Za-z0-9_./-]+", target) or target.startswith("/"):
                     continue
                 resolved = _resolve_link(path, target)
-                if resolved.startswith(".github/workflows/"):
+                workflow = resolved.startswith(".github/workflows/")
+                if workflow or PurePosixPath(resolved).suffix.lower() in SOURCE_SUFFIXES:
+                    parts = PurePosixPath(resolved).parts
                     _require(resolved in tracked_paths and (root / resolved).is_file()
-                             and not (root / resolved).is_symlink(),
-                             "DOC_AUTHORITY_WORKFLOW_LINK_MISSING:" + path + ":" + resolved)
+                             and not any((root / PurePosixPath(*parts[:i])).is_symlink()
+                                         for i in range(1, len(parts) + 1)),
+                             ("DOC_AUTHORITY_WORKFLOW_LINK_MISSING:" if workflow
+                              else "DOC_AUTHORITY_SOURCE_LINK_MISSING:") + path + ":" + resolved)
         errors = list(contradictions(text, state)) if path in active else []
         if errors:
             line, rule = errors[0]

@@ -1,0 +1,346 @@
+{
+  "schema": "rc6.withdrawn-test-case-custody.v1",
+  "source_commit": "9c1453f222fd188ca1d25cf27ff465ebb1cdc4ae",
+  "status": "SOURCE_LOCAL_ONLY",
+  "files": [
+    {
+      "path": "tests/test_rc6_shadow_owned_state.py",
+      "blob": "d295576a972e2853ae8d5ac21dea0015e86ddd1e",
+      "sha256": "ff8a110efbccc155ea88ff29fc580e4703b3dbfa7dfcb4028b1e60626f2fa0dc",
+      "test_functions": [
+        {
+          "node": "tests/test_rc6_shadow_owned_state.py::test_private_funnel_preserves_every_report_field_and_causal_hash",
+          "start": 14,
+          "end": 36,
+          "sha256": "5e3eb598635087d82dd10c331253107e9b44d7ba3ade9f504a5ef6b157e57860",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_owned_state.py::test_private_funnel_still_revokes_invalid_checkpoint",
+          "start": 39,
+          "end": 49,
+          "sha256": "609524b60a7e326c1f051161edc86815504c9e6702eab18c30a643b4f3b718ca",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_owned_state.py::test_planner_reads_verified_freeze_without_copying_its_payload",
+          "start": 52,
+          "end": 70,
+          "sha256": "30457cfad1f3cf54d30101814f9bba3e0854ca20b6109f373407708f3d7985ec",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_owned_state.py::test_equal_freeze_rows_share_storage_without_merging_different_evidence",
+          "start": 73,
+          "end": 86,
+          "sha256": "1107101340aab8ca88c26a38c85cf3e3c14614d958118d6f86d5985f3cd46624",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        }
+      ],
+      "successor_tests": [
+        "tests/test_rc6_paper_preopen_gate.py",
+        "tests/test_rc6_owned_preopen.py",
+        "tests/test_rc6_owned_funnel_details.py"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_shadow_shared_audit.py",
+      "blob": "5587dd87d811e9e35d0d648511c7f096d410a831",
+      "sha256": "43db694b5a55a3013309b5b0f10cec22a5a0a7c2862ed60f71f085b06de81ecf",
+      "test_functions": [
+        {
+          "node": "tests/test_rc6_shadow_shared_audit.py::test_shared_rows_encode_once_and_match_standard_json",
+          "start": 40,
+          "end": 47,
+          "sha256": "83474d99adecc744eda50f60af4b321fbdc703f5d2014a1ff045ef9f6084e3b1",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_shared_audit.py::test_cache_budget_falls_back_to_actual_serialization",
+          "start": 50,
+          "end": 57,
+          "sha256": "0915acc283a0294fdd1ebe5a9c1df4ef718ad95c083ff97db577a7ef72fcbac7",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_shared_audit.py::test_each_write_gets_a_fresh_snapshot_and_digest",
+          "start": 60,
+          "end": 73,
+          "sha256": "34b8f17470a6194147c4fb04ca63aa4bc8e76a18b627c50c3c5cc5709318dacb",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_shared_audit.py::test_corrupt_cached_bytes_leave_prior_evidence_and_no_staging",
+          "start": 76,
+          "end": 100,
+          "sha256": "63b8aa54f34a7a2c6d4e36f08230447461c92f418b6b564b77f17dd66d9dac92",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_shared_audit.py::test_cached_path_rejects_invalid_payload_atomically",
+          "start": 103,
+          "end": 116,
+          "sha256": "46f770e33b6d02f1a19f17141b260e249e1c57b838e04bbc5bb3327bae5335da",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_shared_audit.py::test_giant_scalar_capture_and_replay_use_bounded_zlib_buffers",
+          "start": 119,
+          "end": 138,
+          "sha256": "0f115c84e1293b7fdcbea68c7867cb5bcf30ba468eb5f776c7fd5d57a79977cb",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_shared_audit.py::test_only_shared_owned_preopen_lists_are_selected",
+          "start": 141,
+          "end": 152,
+          "sha256": "e37da0d488de880592933bbd5cd63aba97398769bdfed91d5535066614c29490",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_shared_audit.py::test_worker_supplies_owned_rows_and_preserves_committed_metadata",
+          "start": 155,
+          "end": 176,
+          "sha256": "bd9eba9b97bacf129ac92f6eeaff7d865648be574fc9ccc0c166051039e8be85",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        }
+      ],
+      "successor_tests": [
+        "tests/test_rc6_market_publication.py",
+        "tests/test_rc6_preopen_scalar_storage.py",
+        "tests/test_rc6_learning_storage_boundary.py"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_shadow_entry_signals.py",
+      "blob": "dd6d9f36a3443a8bad5c50977105bed82bf606c4",
+      "sha256": "60ece3123f3d4519a344f886fe5077b7b677ab42fad9a249a482c61624613dfe",
+      "test_functions": [
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_same_snapshot_registry_native_baseline_and_causal_candidates",
+          "start": 78,
+          "end": 104,
+          "sha256": "a466d98c3c801354f3d08df3200cfba5f2fdbd9199164d64dfc4fca41b5bd288",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_hold_candidate_feature_does_not_override_native_action_and_nullable_buy_preserved",
+          "start": 107,
+          "end": 119,
+          "sha256": "48419fbcdd711d6635e8e866361d11d9755ba7c4855023440c13fd6fc2a353e3",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_future_outcomes_are_isolated_and_mature_oos_with_truthful_anchor_and_costs",
+          "start": 122,
+          "end": 151,
+          "sha256": "0855f1c135659ff63d78a3620e8dd8b0dace2971d5750db18ca9f75b43f4aec2",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_currency_and_strategy_cohorts_do_not_mix_futures_cost_model",
+          "start": 154,
+          "end": 171,
+          "sha256": "de481f6ba1b1bba312a52992c6935d0537067991754ca196c9134a447ac065a1",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_native_versions_and_configurations_never_share_oos_cohort",
+          "start": 174,
+          "end": 190,
+          "sha256": "20355d73b78e54121cbdc28f744b656749a0b60c27bd868183e06128ecb43bf9",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_native_integrity_and_no_lookahead_guards",
+          "start": 193,
+          "end": 216,
+          "sha256": "cd10ed83b5267d6e444cf91a3c0efd587a705977898b61a45895b97c228ae86b",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_missing_native_features_remain_unverified_without_fake_rvol",
+          "start": 219,
+          "end": 229,
+          "sha256": "358623df8600b34899a7a6da81ac38a90e87b390cfc4aded3fa488568f831f8e",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_explicit_missing_exact_vector_does_not_reconstruct_or_drop_native_baseline",
+          "start": 232,
+          "end": 244,
+          "sha256": "07e972b5bd45388e4c9c3f416b53103b241c10632ac4f395655d0c817a02d920",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_futures_entry_lab_requires_exact_specialized_contract",
+          "start": 247,
+          "end": 255,
+          "sha256": "93b4175d76153f52bd2edba5b23f428a0e485d739074d6cb3eb17635fdb9c344",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_futures_cost_uncertainty_cannot_certify_modeled_net_edge",
+          "start": 258,
+          "end": 274,
+          "sha256": "e7a49009c5bee95fa7981d7d53337901295b1446ec6c43099c37dac388dd15e6",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_missing_native_depth_censors_only_microstructure_hypothesis",
+          "start": 277,
+          "end": 287,
+          "sha256": "fd4700ab2c9c7eb1e741fbc57d3ea926d0d59c6d22c475fee555a4f29b1baa3e",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_hash_source_safety_restart_and_budgets_are_fail_closed",
+          "start": 290,
+          "end": 309,
+          "sha256": "9848029ac465e6aac9e7913d9b792f99a1d0020d5724b5585965dac2a1803dae",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_backlog_bounds_and_trading_writer_do_not_create_false_complete_labels",
+          "start": 312,
+          "end": 327,
+          "sha256": "8db9b623e59934cc5a1e152a6c72b9201d171283cf747201822afda90eb61fb5",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_registry_digest_and_input_outcome_rejection",
+          "start": 330,
+          "end": 341,
+          "sha256": "dba7fc1708922b1db165506dc865a1a7ce57a8772d82609b42c7d5dfcf6a5265",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_oos_auc_uses_two_matured_classes_without_posthoc_score_inversion",
+          "start": 344,
+          "end": 369,
+          "sha256": "c493e9f3dc52c3c26838131d209e158989a1a8ad43df77b6d4b1ce3cfe33878f",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_pure_snapshot_variants_are_isolated_even_with_input_mutation",
+          "start": 372,
+          "end": 386,
+          "sha256": "91595de40c1424b584ef4e3dcf204e324ed80ad94b8d123c8f5b80c6a28b6c51",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_frozen_local_etf_cost_rebate_must_not_be_replaced_by_family_default",
+          "start": 402,
+          "end": 424,
+          "sha256": "0db964324dad971cdf9a6afa15abbd4f655d40ee2ee28dc1faf09edce3716914",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_native_etf_cost_sensitivity_fails_closed_without_exact_frozen_authority",
+          "start": 427,
+          "end": 447,
+          "sha256": "9329afc03368fd742fba9aaf475a3df919438add5dd5c308e602fc8f0d70f793",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_missing_old_etf_receipt_retires_legacy_net_not_gross_and_keeps_valid_labels",
+          "start": 450,
+          "end": 463,
+          "sha256": "a02f12f4ccffaee31df79fc788879c9772520a37d757d08e5f9efd1272cbe563",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_native_etf_explicit_rebate_true_uses_frozen_cash_fee_and_no_double_spread",
+          "start": 466,
+          "end": 474,
+          "sha256": "df8e4a40e64abaecf61de4818abff3920d769f0404d946b520067a57cc47dcde",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_resume_recalculates_legacy_active_etf_label_without_frozen_receipt",
+          "start": 477,
+          "end": 502,
+          "sha256": "e505390cfb8c5b5dcbd347184a5b8ab16e37a9a54480b86dcb7ce959d7edc5bf",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_entry_signals.py::test_neutral_native_snapshot_preserves_exact_legacy_wire_and_has_no_authority",
+          "start": 505,
+          "end": 541,
+          "sha256": "5c803a8849dea47c267ff761abf507de1c1c9933f84985865292e4c3fbf0b488",
+          "state": "MIGRATED"
+        }
+      ],
+      "successor_tests": [
+        "tests/test_rc6_native_entry_snapshot.py",
+        "tests/test_rc6_counterfactual_retirement_boundary.py",
+        "tests/test_rc6_counterfactual_close.py",
+        "tests/test_rc6_etf_cost_cycle.py",
+        "tests/test_rc6_scalping_retrospective.py"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_shadow_family_execution.py",
+      "blob": "6ef090b41c326815e22a81a901abd13c53b76d35",
+      "sha256": "c41b3356100083dbd34e9d4b1dfc0b70880df15166342816aa43118a57c3898b",
+      "test_functions": [
+        {
+          "node": "tests/test_rc6_shadow_family_execution.py::test_journal_restarts_settles_once_and_keeps_original_cash",
+          "start": 23,
+          "end": 50,
+          "sha256": "8b83423ac83d77c082867a5fddb7a5ce47ae9d7447e428881bab5b21f55e3d77",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_family_execution.py::test_unsupported_cash_or_time_never_books",
+          "start": 53,
+          "end": 65,
+          "sha256": "98911d4513f51c81777e24b042f0f21d6a88e26a36222b81d178edf42fa46b66",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_family_execution.py::test_forward_treasury_cash_excludes_replays_other_currencies_and_future_settlements",
+          "start": 68,
+          "end": 82,
+          "sha256": "f146968b4c39b1c5ce08ba72c93d55491d5b93ef629acc8a42d22d474ce53c1c",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_family_execution.py::test_forward_credit_requires_a_journaled_opening",
+          "start": 85,
+          "end": 89,
+          "sha256": "09c10a25836b4dde3ad058808d420ae7e10ff87d2d52068046d2f279e26bbe49",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_family_execution.py::test_regular_collector_still_reads_family_sources_with_empty_spot_universe",
+          "start": 92,
+          "end": 107,
+          "sha256": "1770b3f8ba056ec1e0379c4821732af1758dae95ebefbd587be2713044d4e45c",
+          "state": "MIGRATED"
+        },
+        {
+          "node": "tests/test_rc6_shadow_family_execution.py::test_installed_worker_dispatches_each_family_without_a_broker_fill",
+          "start": 110,
+          "end": 155,
+          "sha256": "89aedcbcc64f7c9e30eebeaa45da80ed2c3774d4317fac2956cc0393913f736f",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_family_execution.py::test_independent_cut_survives_spot_failure_and_rejects_another_release",
+          "start": 158,
+          "end": 178,
+          "sha256": "e6c0b8346679442636fd9fa4ce64e5cdc5e38e929020181ee3a814e8b429b75b",
+          "state": "RETIRED_WITH_EXECUTABLE"
+        }
+      ],
+      "successor_tests": [
+        "tests/test_rc6_iol_family_observation_scope.py",
+        "tests/test_rc6_fund_native_paper.py",
+        "tests/test_rc6_fixed_income_event_ledger.py",
+        "tests/test_rc6_paper_retrospective.py"
+      ]
+    }
+  ],
+  "lesson": "Retire executable-owner-specific cases only; preserve exact original source and case hashes and migrate independent factual native evidence. Native successor tests prove current contracts, not byte-identical retired optimizations."
+}

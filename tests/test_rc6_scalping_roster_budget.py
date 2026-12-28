@@ -257,8 +257,10 @@ class RosterBudgetTests(unittest.TestCase):
 
     def test_exact_310_projection_source_preserved_except_reviewed_publication_read_plan(self):
         # Original #310 projection fingerprint remains independently checked:
-        # only _records has an explicitly reviewed publication optimization.
-        # Pin its old and new source bytes separately and the other 29
+        # _records has an explicitly reviewed publication optimization;
+        # checkpoint writer changes ONLY the schema-neutral open. Reverse
+        # exactly that two-line substitution before comparing the old pin.
+        # Pin the old and new records source separately and the other 29
         # functions together. A future semantic edit still requires review of
         # the exact compatibility allowances, not a blind fingerprint update.
         source = Path(retro.__file__).read_text()
@@ -280,6 +282,11 @@ class RosterBudgetTests(unittest.TestCase):
                          "2d4d7f5a44f2ccdcae08faf12b3a226f3f1646e2e53acb15be50e81cc0b88ee0")
         self.assertEqual(sha256(parts["_records"].encode()).hexdigest(),
                          "e0a8e4a96e20593495d08f72de58cf5febb3ab792e9284cc5a4db2aced2b892d")
+        new_line = "        with closing(writer(target, schema=_SCHEMA)) as out:"
+        old_lines = "        with closing(_writer(target)) as out:\n            out.executescript(_SCHEMA)"
+        self.assertEqual(parts["_checkpoint_writer"].count(new_line), 1)
+        self.assertNotIn("rc6_counterfactual_close", source)
+        parts["_checkpoint_writer"] = parts["_checkpoint_writer"].replace(new_line, old_lines)
         self.assertEqual(sha256(''.join(v for k, v in parts.items() if k != "_records").encode()).hexdigest(),
                          "65017dd378f88d62ed88fdbf27381a4ba9ff9d5554d317365a8f42a9b42a7c5f")
         self.assertEqual(sha256(''.join(LEGACY_RECORDS_SOURCE if k == "_records" else v

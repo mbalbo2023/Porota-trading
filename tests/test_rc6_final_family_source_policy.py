@@ -10,11 +10,9 @@ import pytest
 
 from bs_instrument_contracts import FAMILIES
 from rc6_dynamic_universe.routing import strategy_route
-from rc6_shadow_runtime.families import family_reports
-from rc6_shadow_runtime.source_authority import resolve_field, source_rank
+from rc6_source_authority_contract import resolve_field, source_rank
 from rc6_source_consolidation import consolidate
-from rc6_ppi_iol_reconciliation_rc6 import reconcile
-from tests.test_rc6_shadow_family_runtime import (
+from tests.rc6_native_family_source_fixtures import (
     AT, instrument, clocked, fixture_db, snapshot, source_row, by_ticker,
 )
 
@@ -50,159 +48,22 @@ def test_policy_complete_for_each_family_without_assigned_entry_authority(family
         assert not strategy_route(family, scalping=True)["generic_equity"]
 
 
-def test_empty_catalog_still_emits_all_family_policies_and_unknown_fails_closed(tmp_path):
-    path = fixture_db(tmp_path, [])
-    report = family_reports(path, as_of=AT, catalog=[])
-    assert {row["family"] for row in report["families"]} == FAMILIES
-    assert all(POLICY_FIELDS <= row.keys() and row["catalog_count"] == 0 for row in report["families"])
-    assert report["fixed_income_observation_universe"]["selected"] == []
-    assert strategy_route("FAMILY_NOT_VALIDATED")["entry_authority"] is False
-    assert strategy_route("FAMILY_NOT_VALIDATED")["strategy_status"] == "STRATEGY_NOT_VALIDATED"
 
 
-def test_fixed_income_rank_is_liquidity_then_maturity_inside_family_currency(tmp_path):
-    catalog = [instrument("A_WIDE", "BONOS"), instrument("Z_TIGHT", "BONOS"),
-               instrument("B_NEAR", "BONOS"), instrument("A_USD", "BONOS", currency="USD"),
-               instrument("LETTER", "LETRAS"), instrument("ON", "OBLIGACIONES")]
-    path = fixture_db(tmp_path, catalog)
-    rows = []
-    for record in catalog:
-        snapshot(path, record, bid=99 if record["ticker"] == "A_WIDE" else 99.95,
-                 ask=101 if record["ticker"] == "A_WIDE" else 100.05)
-        days = 10 if record["ticker"] == "B_NEAR" else 30
-        rows.append(fixed_row(record, maturity_at=clocked((AT+timedelta(days=days)).isoformat(), source="PPI"),
-            yield_to_maturity=clocked(.05, source="PPI"), duration=clocked(1.5, source="PPI"),
-            parity=clocked(.95, source="PPI"), curve=clocked("ARS_SOVEREIGN", source="PPI"), carry=clocked(.01, source="PPI")))
-    report = family_reports(path, as_of=AT, catalog=catalog, sources={"family_evidence": rows})
-    selected = report["fixed_income_observation_universe"]["selected"]
-    ars_bonds = [row for row in selected if row["ranking_scope"][:3] == ["BONOS", "BYMA", "ARS"]]
-    assert [row["identity"][0] for row in ars_bonds] == ["B_NEAR", "Z_TIGHT", "A_WIDE"]
-    assert [row["rank"] for row in ars_bonds] == [1, 2, 3]
-    assert next(row for row in selected if row["identity"][0] == "A_USD")["rank"] == 1
-    for row in selected:
-        assert row["entry_authority"] is False and not row["selection_is_directional_signal"]
-        components = row["rank_components"]
-        assert components["yield"]["source"] == "PPI"
-        assert components["duration"]["value"] == 1.5
-        assert components["curve"]["value"] == "ARS_SOVEREIGN"
-        assert components["depth_cash"] is None  # Unknown quantity units are not cash depth.
-    assert not report["fixed_income_observation_universe"]["yield_is_buy_signal"]
 
 
-def test_newer_complement_preserves_ppi_contract_and_conflict_is_review_not_selection(tmp_path):
-    record = instrument("BOND", "BONOS")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record)
-    ppi = fixed_row(record)
-    for value in ppi.values():
-        if isinstance(value, dict) and "value" in value:
-            value["received_at"] = value["source_at"] = (AT-timedelta(seconds=30)).isoformat()
-    iol = source_row(record, quote_basis_nominal=clocked(1000, source="IOL"))
-    original = deepcopy([ppi, iol])
-    report = family_reports(path, as_of=AT, catalog=[record], sources={"family_evidence": [ppi, iol]})
-    terms = by_ticker(report)["BOND"]["handler_result"]["terms"]
-    assert terms["quote_basis_nominal"]["value"] == 100 and terms["quote_basis_nominal"]["source"] == "PPI"
-    assert terms["quote_basis_nominal"]["review_required"] is True
-    assert len(terms["quote_basis_nominal"]["conflicts"]) == 1
-    assert report["fixed_income_observation_universe"]["selected"] == []
-    assert report["fixed_income_observation_universe"]["excluded"][0]["entry_authority"] is False
-    assert [ppi, iol] == original
 
 
-def test_compatible_missing_book_field_complements_with_own_source_clock(tmp_path):
-    record = instrument("GGAL", "ACCIONES")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record, ask=0)
-    iol = quote_claim(record, last=None, ask=100.05)
-    quote = by_ticker(family_reports(path, as_of=AT, catalog=[record], sources={"IOL_MCP": {"symbols": [iol]}}))["GGAL"]["handler_result"]["quote"]
-    assert quote["source"] == "PPI" and quote["price"] == 100
-    assert quote["field_provenance"]["ask"]["source"] == "IOL"
-    assert quote["field_provenance"]["ask"]["source_at"] == AT.isoformat()
-    assert quote["field_provenance"]["ask"]["authority"] == "IOL_COMPLEMENT"
-    assert quote["tradeable"] is True
-    assert not quote["review_required"]
 
 
-def test_conflicting_quote_units_deny_tradeability_and_do_not_replace_primary(tmp_path):
-    record = instrument("GGAL", "ACCIONES")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record, ask=0)
-    iol = quote_claim(record, last=None, ask=100.05, price_unit="PER_CONTRACT")
-    report = family_reports(path, as_of=AT, catalog=[record], sources={"IOL": {"symbols": [iol]}})
-    quote = by_ticker(report)["GGAL"]["handler_result"]["quote"]
-    assert quote["price_unit"] == "PER_SHARE"
-    assert quote["review_required"] and not quote["tradeable"]
 
 
-def test_missing_book_clock_cannot_borrow_trade_or_capture_clock(tmp_path):
-    record = instrument("GGAL", "ACCIONES")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record)
-    with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE market_snapshots SET book_at=NULL")
-    quote = by_ticker(family_reports(path, as_of=AT, catalog=[record]))["GGAL"]["handler_result"]["quote"]
-    assert quote["observable"] and quote["source_at"] == AT.isoformat()
-    assert quote["book_status"] == "NO_VERIFICADO" and quote["book_at"] is None
-    assert not quote["tradeable"]
 
 
-def test_scoped_unavailable_iol_and_ambiguous_identity_never_become_provider_zero(tmp_path):
-    record = instrument("GGAL", "ACCIONES")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record)
-    unavailable = quote_claim(record, state="UNAVAILABLE", reason="SOURCE_UNAVAILABLE", source_path="options:GGAL")
-    ambiguous = quote_claim(record, symbol="OTHER")
-    report = family_reports(path, as_of=AT, catalog=[record], sources={"IOL": {"symbols": [unavailable, ambiguous]}})
-    assert by_ticker(report)["GGAL"]["handler_result"]["quote"]["price"] == 100
-    authority = report["source_authority"]
-    assert authority["catalog_identity_mutated"] is False
-    assert authority["iol_runtime_contract"] == "EXISTING_COLLECTOR_CACHE_ONLY"
-    assert authority["identity_review"][0]["identity_assigned"] is False
-    scoped = authority["source_path_status"][0]
-    assert scoped["source"] == "IOL" and scoped["source_path"] == "options:GGAL"
-    assert scoped["provider_available"] is None
-    assert scoped["scope"] == "AFFECTED_SOURCE_PATH_IDENTITY_ONLY"
 
 
-def test_option_priority_prefers_economic_structure_and_liquidity_over_ticker(tmp_path):
-    catalog = [instrument("GGAL", "ACCIONES"), instrument("A_WIDE", "OPCIONES", settlement="INMEDIATA"),
-               instrument("Z_TIGHT", "OPCIONES", settlement="INMEDIATA"), instrument("B_FAR", "OPCIONES", settlement="INMEDIATA")]
-    path = fixture_db(tmp_path, catalog)
-    snapshot(path, catalog[0])
-    rows = []
-    for record in catalog[1:]:
-        snapshot(path, record, price=2, bid=2, ask=2.015 if record["ticker"] == "A_WIDE" else 2.005)
-        rows.append(source_row(record, underlying=clocked("GGAL", source="PPI"),
-            strike=clocked(105 if record["ticker"] == "B_FAR" else 100, source="PPI"),
-            strike_unit=clocked("PER_SHARE", source="PPI"), expires_at=clocked((AT+timedelta(days=10)).isoformat(), source="PPI")))
-    report = family_reports(path, as_of=AT, catalog=catalog, sources={"family_evidence": rows})
-    selected = report["option_observation_universe"]["selected"]
-    assert [row["identity"][0] for row in selected] == ["Z_TIGHT", "A_WIDE", "B_FAR"]
-    assert [row["structural_priority"] for row in selected] == [1, 2, 3]
-    assert all(not row["entry_authority"] and row["iv"]["status"] == "NO_VERIFICADO" for row in selected)
-    assert by_ticker(report)["Z_TIGHT"]["handler_result"]["selection"]["structural_priority"] == 1
 
 
-def test_caucion_fci_event_signatures_are_causal_and_never_scanner_authority(tmp_path):
-    catalog = [instrument("CAU", "CAUCIONES"), instrument("FUND", "FCI")]
-    path = fixture_db(tmp_path, catalog)
-    rows = [source_row(catalog[0], annual_rate_fraction=clocked(.25), term_days=clocked(3),
-            available_principal=clocked(10000), maturity_at=clocked((AT+timedelta(days=3)).isoformat())),
-            source_row(catalog[1], nav=clocked(10), nav_date=clocked(AT.date().isoformat()),
-            subscription_status=clocked("OPEN"), redemption_term=clocked("T+1"), cutoff_time=clocked("15:00 ART"))]
-    before = by_ticker(family_reports(path, as_of=AT, catalog=catalog, sources={"family_evidence": rows}))
-    again = by_ticker(family_reports(path, as_of=AT+timedelta(seconds=30), catalog=catalog, sources={"family_evidence": rows}))
-    for ticker in ("CAU", "FUND"):
-        result = before[ticker]["handler_result"]
-        assert result["cadence_class"].startswith("EVENT_DRIVEN")
-        assert result["event_signature"] == again[ticker]["handler_result"]["event_signature"]
-        assert not result["intraday_equity_scanner"] and result["entry_authority"] is False
-    future = deepcopy(rows)
-    future[1]["nav"] = clocked(11, received_at=AT+timedelta(seconds=1))
-    cutoff = by_ticker(family_reports(path, as_of=AT, catalog=catalog, sources={"family_evidence": rows+future}))
-    assert cutoff["FUND"]["handler_result"]["terms"]["nav"]["value"] == 10
-    observed = by_ticker(family_reports(path, as_of=AT+timedelta(seconds=1), catalog=catalog, sources={"family_evidence": rows+future}))
-    assert observed["FUND"]["handler_result"]["event_signature"] != before["FUND"]["handler_result"]["event_signature"]
 
 
 def test_resolver_latest_invalid_path_cannot_resurrect_old_values_or_suppress_other_path():
@@ -224,11 +85,13 @@ def test_resolver_latest_invalid_path_cannot_resurrect_old_values_or_suppress_ot
 def test_fresh_capture_does_not_validate_legacy_provider_clock(native):
     ppi = {**quote_claim(instrument("GGAL", "ACCIONES")), "source_at": None,
            "provider_observed_at": native, "observed_at": AT.isoformat()}
-    result = reconcile(ppi, {}, now=AT)
+    result = consolidate([ppi], [], as_of=AT)["rows"][0]
     assert result["freshness"]["PPI"] == "UNKNOWN"
-    assert result["field_provenance"]["last"]["source_at"] is None
-    assert result["field_provenance"]["last"]["freshness"] == "NO_VERIFICADO"
-    assert result["identity_overwritten"] is False
+    assert result["field_provenance"]["last"]["candidates"][0]["source_at"] is None
+    assert result["field_provenance"]["last"]["status"] == "NO_VERIFICADO"
+    assert result["validated_effective_fields"]["last"]["value"] is None
+    assert result["canonical_identity"] == ["GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS"]
+    assert not result["selection_eligible"] and not result["entry_authority"]
 
 
 def test_legacy_consolidation_distinguishes_currencies_and_preserves_duplicate_conflicts(monkeypatch):
@@ -266,50 +129,32 @@ def test_legacy_ambiguous_identity_remains_reference_and_native_timestamp_beats_
 
 
 def test_collector_never_injects_capture_as_provider_timestamp():
-    tree = ast.parse(Path("scripts/rc6_iol_shadow_collect.py").read_text())
+    tree = ast.parse(Path("scripts/rc6_iol_observation_collect.py").read_text())
     injections = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute) and node.func.attr == "setdefault"
         and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "provider_observed_at"]
     assert not injections
-    assert 'row.setdefault("captured_at", observed)' in Path("scripts/rc6_iol_shadow_collect.py").read_text()
+    assert "rc6_consolidated_ppi_iol_latest.json" not in Path("scripts/rc6_iol_observation_collect.py").read_text()
 
 
-def test_canonical_worker_calls_family_policy_and_persists_source_authority(tmp_path):
-    from tests.test_rc6_shadow_runtime_wiring import make_store, PRE
-    from rc6_shadow_runtime.worker import ShadowRuntime
-    store, _ = make_store(tmp_path, count=3)
-    worker = ShadowRuntime(store.path, evidence_root=tmp_path / "shadow", source_roots=[])
-    report = worker.tick(PRE)
-    assert {row["family"] for row in report["family_routing"]["families"]} == FAMILIES
-    assert report["family_routing"]["source_authority"]["identity_primary"] == "PPI_CATALOG"
-    with worker.files as files:
-        durable = files.read("latest.json.gz")
-    assert durable["family_routing"] == json.loads(json.dumps(report["family_routing"]))
-    assert durable["real_orders_sent"] == 0 and durable["provider_requests"] == 0
 
 
-def test_unknown_complement_quote_units_remain_unverified_for_deep_tradeability(tmp_path):
-    record = instrument("GGAL", "ACCIONES")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record, ask=0)
-    iol = quote_claim(record, last=None, ask=100.05, price_unit=None)
-    quote = by_ticker(family_reports(path, as_of=AT, catalog=[record], sources={"IOL": {"symbols": [iol]}}))["GGAL"]["handler_result"]["quote"]
-    assert quote["price"] == 100 and quote["ask"] == 100.05  # Reference evidence remains visible.
-    assert quote["price_basis_status"] == "NO_VERIFICADO" and not quote["tradeable"]
 
 
-def test_reconciliation_rejects_incompatible_complement_identity_and_normalizes_aliases():
+def test_consolidation_preserves_exact_identity_and_normalizes_aliases():
     ppi = quote_claim(instrument("GGAL", "ACCIONES"), bid=99, ask=101, book_at=AT.isoformat())
     compatible = {**ppi, "market": "BCBA", "settlement": "T1", "term": "T1"}
-    result = reconcile(ppi, compatible, now=AT)
-    assert result["identity_conflicts"] == []
-    assert result["identity_primary"]["market"] == "BYMA"
+    result = consolidate([ppi], [compatible], as_of=AT)
+    assert result["identity_reviews"] == [] and len(result["rows"]) == 1
+    assert result["rows"][0]["canonical_identity"] == ["GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS"]
     wrong = {**ppi, "currency": "USD", "bid": 10}
-    result = reconcile({**ppi, "bid": None}, wrong, now=AT)
-    assert result["contract_state"] == "BLOCKED_CONFLICT"
-    assert result["effective_fields"]["bid"]["value"] is None
-    assert result["identity_primary"]["currency"] == "ARS" and result["identity_overwritten"] is False
-    assert not result["selection_eligible"]
+    rows = consolidate([{**ppi, "bid": None}], [wrong], as_of=AT)["rows"]
+    by_currency = {row["currency"]: row for row in rows}
+    assert set(by_currency) == {"ARS", "USD"}
+    assert by_currency["ARS"]["validated_effective_fields"]["bid"]["value"] is None
+    assert by_currency["USD"]["identity_primary_source"] == "COMPLEMENT_REFERENCE_ONLY"
+    assert not by_currency["USD"]["selection_eligible"]
+    assert all(not row["entry_authority"] for row in rows)
 
 
 def test_resolver_duplicate_evidence_is_bounded_and_preserves_review():
@@ -320,59 +165,11 @@ def test_resolver_duplicate_evidence_is_bounded_and_preserves_review():
     assert result["evidence_truncated"] and len(result["candidates"]) <= 16
 
 
-def test_primary_collector_uses_trade_clock_not_receipt_and_keeps_native_book(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-    import scripts.rc6_iol_shadow_collect as collector
-    record = instrument("GGAL", "ACCIONES")
-    path = fixture_db(tmp_path, [record])
-    current = datetime.now(timezone.utc)-timedelta(seconds=1)
-    snapshot(path, record, source_at=current, received_at=current, book_at=current-timedelta(hours=1))
-    monkeypatch.setattr(collector, "DEFAULT_ROOT", tmp_path)
-    monkeypatch.setattr(collector, "DEFAULT_DB", str(path))
-    monkeypatch.delenv("POROTA_PRIMARY_LAST_CACHE_PATH", raising=False)
-    monkeypatch.delenv("POROTA_OBSERVER_DB", raising=False)
-    values, metadata = collector._primary_snapshot()
-    assert values["GGAL"]["provider_observed_at"] == current.isoformat()
-    assert values["GGAL"]["book_at"] == (current-timedelta(hours=1)).isoformat()
-    assert metadata["provider_clock_basis"] == "NATIVE_TRADE_AT"
-    with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE market_snapshots SET trade_at=NULL")
-    values, metadata = collector._primary_snapshot()
-    assert values == {} and metadata["provider_available"] is None
-    assert metadata["identity_reviews"][0]["reason"] == "NATIVE_QUOTE_CLOCK_MISSING_STALE_OR_UNAVAILABLE"
+def test_collector_cannot_read_retired_primary_snapshots():
+    import scripts.rc6_iol_observation_collect as collector
+    assert not hasattr(collector, "_primary_snapshot")
+    assert not hasattr(collector, "_primary_sqlite_rows")
     assert collector._parse_time("2026-10-02T15:04:00") is None
-
-
-def test_primary_collector_does_not_pick_one_currency_for_ambiguous_symbol(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-    import scripts.rc6_iol_shadow_collect as collector
-    catalog = [instrument("SAME", "ACCIONES"), instrument("SAME", "ACCIONES", currency="USD")]
-    path = fixture_db(tmp_path, catalog)
-    current = datetime.now(timezone.utc)-timedelta(seconds=1)
-    for record in catalog:
-        snapshot(path, record, source_at=current, received_at=current)
-    monkeypatch.setattr(collector, "DEFAULT_ROOT", tmp_path)
-    monkeypatch.setattr(collector, "DEFAULT_DB", str(path))
-    monkeypatch.delenv("POROTA_PRIMARY_LAST_CACHE_PATH", raising=False)
-    monkeypatch.delenv("POROTA_OBSERVER_DB", raising=False)
-    values, metadata = collector._primary_snapshot()
-    assert values == {} and metadata["provider_available"] is None
-    review = next(row for row in metadata["identity_reviews"] if row["reason"] == "MULTIPLE_CURRENCY_MARKET_SETTLEMENT_IDENTITIES")
-    assert len(review["identities"]) == 2 and review["identity_assigned"] is False
-
-
-def test_primary_cache_capture_and_legacy_scalar_never_fabricate_native_identity(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-    import scripts.rc6_iol_shadow_collect as collector
-    current = datetime.now(timezone.utc)-timedelta(seconds=1)
-    path = tmp_path / "primary_last.json"
-    path.write_text(json.dumps({"source": "PPI", "market": "BYMA", "captured_at": current.isoformat(),
-                               "quotes_by_symbol": {"GGAL": 100}}))
-    monkeypatch.setenv("POROTA_PRIMARY_LAST_CACHE_PATH", str(path))
-    values, metadata = collector._primary_snapshot()
-    assert values == {} and metadata["capture_clock_basis"] == "AVAILABILITY_ONLY"
-    assert metadata["identity_reviews"][0]["identity_assigned"] is False
-    assert metadata["provider_available"] is None
 
 
 def test_full_evidence_preserves_currency_catalog_and_native_source_identity(tmp_path, monkeypatch):
@@ -394,6 +191,15 @@ def test_full_evidence_preserves_currency_catalog_and_native_source_identity(tmp
     assert prices == {"ARS": 100, "USD": 10}
     assert all(not row["entry_authority"] for row in report["instruments"])
     assert all(row["sources"]["PPI"]["identity"] == row["canonical_identity"] for row in report["instruments"])
+    for row in report["instruments"]:
+        joined = row["source_reconciliation"]
+        assert joined["schema"] == "rc6-consolidated-source-comparison-v2"
+        assert joined["rows"]
+        assert joined["decision_effect"] == "OBSERVE_ONLY" and joined["entry_authority"] is False
+        for comparison in joined["rows"]:
+            assert "shadow_promotion" not in comparison
+            assert comparison["comparison_conflict_free"] is (comparison["review_status"] == "NO_CURRENT_CONFLICT")
+            assert comparison["live_decision_authority"] is comparison["entry_authority"] is comparison["real_money_authorized"] is False
 
 
 def test_full_evidence_public_capture_is_not_freshness_or_paper_authority(tmp_path, monkeypatch):
@@ -414,9 +220,16 @@ def test_full_evidence_public_capture_is_not_freshness_or_paper_authority(tmp_pa
     public["sources"][0]["records"][0]["source_at"] = AT.isoformat()
     public_path.write_text(json.dumps(public))
     report = evidence.build()
+    from scripts.rc6_a420_primary_source_layout_ro import _family_aggregate
+    assert report["schema"] == "rc6-full-universe-instrument-evidence-v2"
+    assert report["paper_only"] is True
+    assert "paper_shadow_ready" not in report["counts"]
+    rollup = _family_aggregate(report, now=AT, digest="a"*64)
+    assert rollup["status"] == "OBSERVED_AGGREGATE"
+    assert not rollup["paper_ready"]
     row = report["instruments"][0]
     assert row["sources"]["BYMA"]["freshness"]["state"] == "FRESH"
-    assert row["status"] == "READY_SHADOW_PARTIAL" and not row["paper_auto_enabled"]
+    assert row["status"] == "OBSERVATION_PARTIAL" and not row["paper_auto_enabled"]
     assert not row["sources"]["BYMA"]["entry_authority"]
 
 
@@ -442,7 +255,7 @@ def test_full_evidence_missing_native_book_stays_pending_without_paper_entry(tmp
     assert row["paper_contract_ready"] is False
     assert row["paper_auto_enabled"] is False and row["signal_authorized"] is False
     assert row["entry_authority"] is False
-    assert result["counts"]["paper_shadow_ready"] == 0
+    assert result["counts"]["paper_contract_ready"] == 0
     assert result["counts"]["paper_auto_enabled"] == 0
 
 
@@ -451,27 +264,13 @@ def test_full_evidence_unavailable_iol_is_path_scoped_with_native_reference_visi
     record = instrument("GGAL", "ACCIONES")
     monkeypatch.setattr(evidence, "ROOT", tmp_path)
     row = quote_claim(record, state="UNAVAILABLE", source_path="IOL:quote:GGAL")
-    (tmp_path / "iol_shadow_latest.json").write_text(json.dumps({"symbols": [row]}))
+    (tmp_path / "iol_observation_latest.json").write_text(json.dumps({"symbols": [row]}))
     view = evidence.source_view(evidence.iol_rows()["GGAL"], "IOL", AT)
     assert view["present"] and view["structured"] and view["freshness"]["state"] == "FRESH"
     assert not view["selection_eligible"] and view["provider_available"] is None
     assert view["source_path"] == "IOL:quote:GGAL"
 
 
-def test_composite_ppi_identity_label_does_not_grant_iol_field_primary_authority(tmp_path):
-    record = instrument("BOND", "BONOS")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record)
-    ppi = fixed_row(record)
-    composite = source_row(record, quote_basis_nominal=clocked(1000, source="PPI_SEARCH_INSTRUMENT_DESCRIPTION+IOL_ASSET_INFO"))
-    report = family_reports(path, as_of=AT, catalog=[record], sources={"family_evidence": [ppi, composite]})
-    field = by_ticker(report)["BOND"]["handler_result"]["terms"]["quote_basis_nominal"]
-    assert field["value"] == 100 and field["authority"] == "PPI_PRIMARY"
-    other = next(row for row in field["candidates"] if "+IOL" in row["source"])
-    assert other["authority"] == "IOL_COMPLEMENT"
-    assert other["field_origin_status"] == "COMPOSITE_COMPLEMENT_ORIGIN"
-    assert field["review_required"]
-    assert source_rank("PPI_SEARCH_INSTRUMENT_DESCRIPTION+BYMA_OPTION_CONTRACT_2026") != 0
 
 
 def test_source_paths_are_namespaced_by_source_and_cannot_displace_primary():
@@ -484,50 +283,18 @@ def test_source_paths_are_namespaced_by_source_and_cannot_displace_primary():
     assert {row["source"] for row in field["candidates"]} == {"PPI", "IOL"}
 
 
-def test_dynamic_field_capture_clock_without_native_basis_stays_unverified(tmp_path):
-    record = instrument("AAPL", "CEDEARS")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record)
-    row = source_row(record, ccl={"value": 1300, "source": "IOL", "observed_at": AT.isoformat(), "received_at": AT.isoformat()})
-    features = by_ticker(family_reports(path, as_of=AT, catalog=[record], sources={"family_evidence": [row]}))["AAPL"]["handler_result"]["cedear_features"]
-    assert features["ccl"]["value"] is None and features["ccl"]["status"] == "NO_VERIFICADO"
 
 
-def test_static_catalog_availability_never_becomes_a_provider_event_clock(tmp_path):
-    record = instrument("BOND", "BONOS")
-    path = fixture_db(tmp_path, [record])
-    snapshot(path, record)
-    metadata = {"financial_contract_v17": {"family": "BONOS", "cash_multiplier": .01,
-        "quantity_step": 1, "minimum_quantity": 1, "metadata_source": "PPI",
-        "fixed_income_evidence": {"quote_basis_nominal": 100},
-        "fixed_income_analytics": {"yield": .05}}}
-    with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE financial_instrument_catalog SET metadata_json=?", (json.dumps(metadata),))
-    fixed = by_ticker(family_reports(path, as_of=AT, catalog=[record]))["BOND"]["handler_result"]
-    basis = fixed["terms"]["quote_basis_nominal"]
-    assert fixed["nominal_contract_status"] == "VERIFIED_NOMINAL_CONTRACT"
-    assert basis["value"] == 100 and basis["received_at"] == AT.isoformat()
-    assert basis["source_at"] is None and basis["native_clock_status"] == "NO_VERIFICADO"
-    assert basis["age_seconds"] is None
-    assert fixed["analytics"]["yield"]["value"] is None  # The nested dynamic field cannot borrow quote clocks.
 
 
 def test_legacy_strict_selection_requires_actual_primary_origin_and_receipt_clock():
     record = quote_claim(instrument("GGAL", "ACCIONES"), source="PPI", bid=99, ask=101, book_at=AT.isoformat())
-    assert reconcile(record, {}, now=AT)["selection_eligible"]
     assert consolidate([record], [], as_of=AT)["rows"][0]["selection_eligible"]
     no_receipt = {key: value for key, value in record.items() if key != "received_at"}
-    reconciled = reconcile(no_receipt, {}, now=AT)
-    assert not reconciled["selection_eligible"]
-    assert reconciled["field_provenance"]["last"]["freshness"] == "NO_VERIFICADO"
     consolidated = consolidate([no_receipt], [], as_of=AT)["rows"][0]
     assert not consolidated["selection_eligible"]
     assert consolidated["validated_effective_fields"]["last"]["value"] is None
     mixed = {**record, "source": "PPI+IOL"}
-    reconciled = reconcile(mixed, {}, now=AT)
-    assert not reconciled["selection_eligible"] and reconciled["identity_primary"] is None
-    assert reconciled["field_provenance"]["last"]["source"] == "PPI+IOL"
-    assert reconciled["field_provenance"]["last"]["authority"] == "IOL_COMPLEMENT"
     consolidated = consolidate([mixed], [], as_of=AT)["rows"][0]
     assert not consolidated["selection_eligible"]
     assert consolidated["identity_primary_source"] == "COMPLEMENT_REFERENCE_ONLY"
@@ -539,9 +306,63 @@ def test_legacy_strict_selection_requires_actual_primary_origin_and_receipt_cloc
 def test_legacy_strict_selection_cannot_promote_non_price_values(invalid_price):
     record = quote_claim(instrument("GGAL", "ACCIONES"), source="PPI", last=invalid_price,
                          bid=99, ask=101, book_at=AT.isoformat())
-    assert not reconcile(record, {}, now=AT)["selection_eligible"]
     consolidated = consolidate([record], [], as_of=AT)["rows"][0]
     assert not consolidated["selection_eligible"]
     json.dumps(consolidated, allow_nan=False)
     if isinstance(invalid_price, float):
         assert consolidated["source_candidates"]["PPI"][0]["last"]["status"] == "NO_VERIFICADO_NON_FINITE_NUMBER"
+
+
+def test_source_authority_neutral_contract_matches_frozen_receipts_and_consumers():
+    """Receipts frozen on exact 81b96f57; no provider transport or new authority."""
+    from datetime import datetime, timezone
+    from rc6_dynamic_universe.common import digest
+    import rc6_source_authority_contract as contract
+    import rc6_family_readiness as readiness
+    import rc6_source_consolidation as consolidation
+    from tests.test_rc6_source_consolidation import _quote, AS_OF
+    from tests.test_rc6_family_readiness import _ypfd_report, _verified_comparison
+
+    assert readiness.source_rank is contract.source_rank
+    assert consolidation.resolve_field is contract.resolve_field
+
+    at = datetime(2026, 10, 29, 15, 0, 2, tzinfo=timezone.utc)
+    def c(value, source, seconds=0, **kw):
+        return dict(value=value, source=source, source_at=(at+timedelta(seconds=seconds)).isoformat(),
+                    received_at=(at+timedelta(seconds=seconds)).isoformat(), **kw)
+
+    cases = (
+        ([c(100, "PPI", -30), c(None, "PPI", valid=False), c(101, "IOL")], {},
+         "79d704444de0b849e6e195467a045218a38e9f908772c7dd71528c72dfc00f19"),
+        ([c(100, "PPI"), c(110, "PPI")], {},
+         "428f1daea729d492a93b115cf00561fe3931b795b432ef1ed1e34f7fa1b76708"),
+        ([c(100, "PPI+IOL"), c(102, "PPI", 1), c(99, "BYMA", -5)], {},
+         "b1c11580a55d781869841748d5d7cd4810e9286c35c117f6895832f67548dcfc"),
+        ([{"value": 100, "source": "PPI", "source_at": None, "received_at": at.isoformat()},
+          c(101, "IOL")], {"static": True},
+         "89cb4cf0879e420296013d20f643fd17324defb9ffa53fab32e83f015a0d1e6a"),
+        ([c(i, "PPI") for i in range(21)] + [c(100, "BYMA", 1)], {},
+         "ce42cb64610353ff4abc16f472f26aa64a7d0dc9f772ccf0eebc823fded98258"),
+    )
+    for rows, kwargs, expected in cases:
+        before = deepcopy(rows)
+        result = contract.resolve_field(rows, as_of=at, **kwargs)
+        assert digest(result) == expected
+        assert result["entry_authority"] is False and result["provider_state"] == "NO_VERIFICADO"
+        assert rows == before
+
+    ranks = ["PPI", "PPI_MARKETDATA_CURRENT", "PPI+IOL", "PPI+BYMA",
+             "UNVERIFIED_PPI_HYPOTHESIS", "IOL_REST", "BYMA_PUBLIC", None]
+    claims = {"ranks": [(x, contract.source_rank(x), contract.authority(x)) for x in ranks],
+              "native": contract.native_time({"captured_at": at.isoformat(), "source_at": None, "trade_at": "native"}),
+              "receipt": contract.receipt_time({"captured_at": "receipt", "trade_at": "native"})}
+    assert digest(claims) == "f9945d9bb26a4df0e160d28f8c6416f5028e75a4ef618abac9be8ac5b1fe5f09"
+    for doc, expected in (
+        (consolidate([_quote()], [_quote(last=101, volume=200)], as_of=AS_OF),
+         "a2d056a3264e22a9ccada6993ea63f3ec1ebc752ab355ae84b4a2e1063dfe83f"),
+        (consolidate([_quote()], [_quote(last=70)], as_of=AS_OF),
+         "3c9751836e93a7688ef8cdc0e874c0b3eb10a94018f60b051fe3538e88712350"),
+        (_ypfd_report(_verified_comparison()),
+         "038eceb07907ca0194847f4d1f0465a8d286ff6dd4e84770e7df8f3825a2a8b3"),
+    ):
+        assert digest(doc) == expected

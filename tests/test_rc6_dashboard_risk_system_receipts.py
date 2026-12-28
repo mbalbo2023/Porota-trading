@@ -12,8 +12,6 @@ import cf_intraday_scalping as scalping
 from be_paper_engine import PaperStore
 from bl_candle_engine import archive_raw, init_schema as init_candles
 from er_dashboard_truth_projection_rc6 import iol_truth
-from rc6_shadow_runtime.persistence import EvidenceFiles, digest
-from rc6_shadow_runtime.worker import durable_report_view
 from rc6_trader_dashboard import routes
 from rc6_trader_dashboard.projection import Page, Projection, Store
 
@@ -258,55 +256,17 @@ def test_daily_risk_detail_explains_an_empty_cut_and_runtime_keeps_factual_zero(
     assert all(key not in supervisor for key in ("Órdenes reales", "Posiciones supervisadas", "Último éxito"))
 
 
-def publish(root, section=None):
-    safety = {"real_orders_sent": 0, "real_routes": "NOT_CALLED"}
-    raw = {"engines": {}, "phase": "OPEN", "input_quality": {"observation_read_truncated": False},
-           "as_of": STAMP, "status": "SHADOW_OBSERVING", **safety}
-    if section is not None:
-        raw["event_risk"] = section
-    report = durable_report_view(raw, catalog_ready_count=0)
-    status = {"phase": "OPEN", "as_of": STAMP, "status": "SHADOW_OBSERVING",
-              "report_digest": digest(report), "configuration_fingerprint": "a"*64,
-              "preopen_digests": {"SCALPING": "b"*64}, **safety}
-    with EvidenceFiles(root) as files:
-        result = files.publish_generation(report, status)
-        files.write("status.json", status)
-    return result
 
 
-@pytest.mark.parametrize("section,expected", [
-    ({"source":"fixture", "rows":[{"symbol":"DEMO","state":"OBSERVED","known_at":STAMP}]}, "DEMO"),
-    ({"source":"fixture", "rows":[]}, "0 eventos observados"),
-    (None, "no publicó un productor autorizado"),
-])
-def test_event_risk_publication_and_absence(dashboard, tmp_path, section, expected):
-    publish(tmp_path / "shadow", section)
-    rendered = page(dashboard, "/riesgo/event-risk")
-    assert expected in rendered
-    assert "Corte histórico" not in rendered
 
 
-def test_historical_current_pointer_keeps_verified_metadata_but_corrupt_hash_fails_closed(dashboard, tmp_path):
-    root = tmp_path / "shadow"
-    receipt = publish(root, {"source":"fixture","rows":[{"symbol":"DEMO","state":"OBSERVED","known_at":STAMP}]})
-    with EvidenceFiles(root) as files:
-        files.write("idle.json", {"last_generation_id": receipt["generation_id"]})
-    html = page(dashboard, "/sistema/evidencia")
-    assert receipt["generation_id"] in html and "HISTORICAL_COHERENT_SHADOW" in html
-    assert "2 generaciones" in html and "b"*64 in html
-    assert "histórico" in page(dashboard, "/riesgo/event-risk")
-    with EvidenceFiles(root) as files:
-        curr = files.read("CURRENT.json")
-        files.write("CURRENT.json", dict(curr, manifest_sha256="0"*64))
-    html = page(dashboard, "/sistema/evidencia")
-    assert "No hay un manifiesto íntegro" in html and receipt["generation_id"] not in html
 
 
 def test_reference_cache_transport_attempt_observation_and_replacement(dashboard, tmp_path, monkeypatch):
     import er_dashboard_truth_projection_rc6 as module
     quote_file, family_file = tmp_path/"quotes.json", tmp_path/"iol_family_reference_latest.json"
-    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(quote_file))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_CACHE_PATH", str(quote_file))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     previous = (AT-timedelta(days=4)).isoformat()
     quote_file.write_text(json.dumps({"refreshed_at":STAMP,"symbols":[{"state":"LIVE"}]}))
     raw = {"source":"IOL_REST","refreshed_at":STAMP,"last_known_good_at":previous, "cache_state":"CACHE_STALE",
@@ -394,18 +354,6 @@ def test_scalping_receipt_retention_and_success_clock(tmp_path):
         assert row["last_success_at"] == scalping._stamp(AT)
 
 
-@pytest.mark.parametrize("url", ["/sistema/validacion", "/validacion", "/sistema/validacion?channel=campaign"])
-def test_shadow_card_distinguishes_market_feed_from_legacy_comparison(dashboard, monkeypatch, url):
-    from ez_iol_shadow_validation_view_rc6 import observation
-    monkeypatch.setattr(observation, "collect", lambda: {"state": "UNAVAILABLE", "symbols": []})
-    path, _, channel = url.partition("?channel=")
-    html = page(dashboard, path, **({"channel": channel} if channel else {}))
-    assert "IOL REST es la fuente operativa de mercado" in html
-    assert "PPI conserva la autoridad primaria" not in html
-    assert "Contraste histórico archivado" in html
-    assert "El contraste archivado no acredita una fuente operativa vigente ni M2." in html
-    assert "no puede cambiar READY/HOLD" in html
-    assert "La ausencia de IOL no bloquea" not in html
 
 
 @pytest.mark.parametrize("url", ["/sistema/integraciones", "/en-vivo/fuentes"])

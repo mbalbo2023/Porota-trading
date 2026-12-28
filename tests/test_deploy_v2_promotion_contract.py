@@ -1,7 +1,7 @@
 from pathlib import Path
 
 
-PROMOTE=Path(".github/workflows/porota-deploy-v2-promote.yml").read_text(encoding="utf-8")
+PROMOTE=Path(".github/workflows/porota-deploy-v2-promote-production.yml").read_text(encoding="utf-8")
 LEGACY_PATH=Path(".github/workflows/rc6-pr69-isolated-transactional-deploy-20260915.yml")
 
 

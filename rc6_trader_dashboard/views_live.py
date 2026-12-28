@@ -190,5 +190,5 @@ def render(p, destination, tab):
                         note=("IOL REST aporta los datos operativos de mercado local. Los DLR habilitados usan el Visor A3. "
                               if getattr(p, "market_provider", None) == "IOL_REST" else
                               "Fuente operativa no acreditada; el registro de origen no autoriza entradas PAPER. ") +
-                            "PAPER_ECONOMIC_GATE_SHADOW muestra la salud del chequeo. La entrada PAPER exige su propio recibo de admisión.",
+                            "El control económico muestra la salud del chequeo. La entrada PAPER exige su propio recibo de admisión.",
                         identity=False, evidence=False)

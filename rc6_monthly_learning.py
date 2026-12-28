@@ -12,9 +12,10 @@ import sqlite3
 import time
 
 from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
-from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
+from cg_paper_workspace import checked_path, database_path, identity_from_connection
 from rc6_postclose_source_contract import ART
-from scripts.rc6_source_cycle_dispatch import COM19031_EFFECTIVE, postclose_window
+from co_market_sessions_hf6 import BYMA_EOD_FLOOR_EFFECTIVE_DATE as COM19031_EFFECTIVE, postclose_window
+from rc6_learning_storage import DB_NAME, reports, writer, source_reader
 
 FIRST_MONTH = date(2026, 11, 1)
 VERSION = "rc6.paper-ars-monthly.v1"
@@ -567,13 +568,11 @@ def _publish_benchmarks(read, out, at, dataset):
 
 def materialize_benchmarks(*, at, db_path=None, root=None):
     """Optional hook for the existing macro refresh; no new worker or HTTP write."""
-    from rc6_counterfactual_close import DB_NAME, _writer, source_reader
-
     source = database_path()
     if db_path is not None and Path(db_path).absolute() != source:
         raise ValueError("MONTHLY_PAPER_SOURCE_UNVERIFIED")
-    target = (Path(root) if root is not None else artifact_root(source) / "reports") / DB_NAME
-    with source_reader(source) as read, closing(_writer(target)) as out:
+    target = reports(source, root) / DB_NAME
+    with source_reader(source) as read, closing(writer(target, schema=None)) as out:
         read.execute("BEGIN")
         deadline = time.monotonic() + 1
         read.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
@@ -585,15 +584,13 @@ def materialize_benchmarks(*, at, db_path=None, root=None):
 
 def read_benchmarks(source, as_of, months, *, connection=None):
     """Read immutable IPC versions known at this dashboard clock."""
-    from rc6_counterfactual_close import DB_NAME
-
     source = checked_path(source)
     if connection is None:
         with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=.15)) as primary:
             dataset = identity_from_connection(primary)["dataset_id"]
     else:
         dataset = identity_from_connection(connection)["dataset_id"]
-    target = checked_path(artifact_root(source) / "reports" / DB_NAME)
+    target = checked_path(reports(source, None) / DB_NAME)
     observations = []
     cutoff = _instant(as_of)
     with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True, timeout=.15)) as read:
@@ -622,8 +619,6 @@ def read_benchmarks(source, as_of, months, *, connection=None):
 
 
 def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False):
-    from rc6_counterfactual_close import DB_NAME, _writer, source_reader
-
     at = _instant(at)
     current = at.astimezone(ART).date()
     day = session or current
@@ -639,9 +634,9 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
             or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
             or os.getenv("EXECUTION_MODE", "SIMULATION") not in {"SIMULATION", "SIMULATED"}):
         raise ValueError("MONTHLY_PAPER_SAFETY_CONTRADICTION")
-    target = (Path(root) if root is not None else artifact_root(source) / "reports") / DB_NAME
+    target = reports(source, root) / DB_NAME
     source_stat = source.stat()
-    with closing(_writer(target)) as out, source_reader(source) as read:
+    with closing(writer(target, schema=None)) as out, source_reader(source) as read:
         read.execute("BEGIN")
         identity = identity_from_connection(read)
         guard = read.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
@@ -685,8 +680,6 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
 
 
 def read_snapshots(source, as_of, months, *, connection=None):
-    from rc6_counterfactual_close import DB_NAME
-
     source = checked_path(source)
     info = source.stat()
     if connection is None:
@@ -694,7 +687,7 @@ def read_snapshots(source, as_of, months, *, connection=None):
             dataset = identity_from_connection(primary)["dataset_id"]
     else:
         dataset = identity_from_connection(connection)["dataset_id"]
-    target = checked_path(artifact_root(source) / "reports" / DB_NAME)
+    target = checked_path(reports(source, None) / DB_NAME)
     lookup = """SELECT known_at,digest,payload,revision FROM monthly_performance
                 WHERE dataset=? AND source_dev=? AND source_inode=? AND version=? AND month=? AND known_at<=?
                 ORDER BY revision DESC LIMIT 1"""

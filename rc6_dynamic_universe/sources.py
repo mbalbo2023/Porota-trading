@@ -73,8 +73,8 @@ SOURCE_MANIFEST = {
         "freshness": "NO_VERIFICADO", "legacy": "cn_ppi_authenticated_family_scraper_hf6.py is manual legacy, not a new login path",
     },
     "IOL": {
-        "paths": ["iol_shadow_collector_rc6.py", "iol_shadow_observation_rc6.py",
-                  "scripts/rc6_iol_shadow_collect.py", "rc6_iol_family_reference.py"],
+        "paths": ["iol_market_collector_rc6.py", "iol_market_observation_rc6.py",
+                  "scripts/rc6_iol_observation_collect.py", "rc6_iol_family_reference.py"],
         "coverage": "AVAILABLE/auditable catalog ticker rotation; family-specific references are separate",
         "fields": ["last", "bid", "ask", "bid_size", "ask_size", "unit_price", "lot_price",
                    "variation_pct", "cash_volume", "provider_observed_at", "asset_type", "currency", "units_per_lot"],
@@ -263,7 +263,7 @@ def _fields(row, quote):
 
 
 def source_observations(snapshot, *, source, as_of, max_age_seconds=120):
-    """Return independent SHADOW rows and explicit partial/unavailable evidence.
+    """Return independent observation rows and explicit partial/unavailable evidence.
 
     Numeric price/volume/depth fields require explicit units. Spread is a
     within-row dimensionless ratio. Missing, stale, future, ambiguous and failed
@@ -306,7 +306,7 @@ def source_observations(snapshot, *, source, as_of, max_age_seconds=120):
                 reason = "NUMERIC_FIELDS_OR_UNITS_UNVERIFIED"
         observations.append({"identity": exact, "source": canonical, "source_at": _iso(source_at),
                              "received_at": _iso(received), "useful": reason is None,
-                             "fields": fields, "units": units, "reason": reason or "USEFUL_SHADOW_OBSERVATION",
+                             "fields": fields, "units": units, "reason": reason or "USEFUL_SOURCE_OBSERVATION",
                              "native_reason": row.get("reason"), "age_seconds": age,
                              "decision_effect": "OBSERVE_ONLY", "live_decision_authority": False})
     errors = _source_errors(snapshot)
@@ -315,7 +315,7 @@ def source_observations(snapshot, *, source, as_of, max_age_seconds=120):
     return {"source": canonical, "as_of": cutoff.isoformat(), "observations": observations, "errors": errors,
             "counts": {"seen": len(observations), "useful": useful, "rejected": len(observations) - useful},
             "provider_state": state or "NO_VERIFICADO", "provider_available": None,
-            "status": "PARTIAL_SOURCE_ERRORS" if errors else "SHADOW_EVIDENCE" if observations else "SOURCE_UNAVAILABLE",
+            "status": "PARTIAL_SOURCE_ERRORS" if errors else "SOURCE_OBSERVATION_EVIDENCE" if observations else "SOURCE_UNAVAILABLE",
             "decision_effect": "OBSERVE_ONLY", "live_decision_authority": False,
             "real_orders_sent": 0, "real_order_routes": "NOT_CALLED"}
 

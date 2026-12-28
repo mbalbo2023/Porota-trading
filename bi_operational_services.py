@@ -441,8 +441,8 @@ def _publish_monthly_benchmarks(store):
     try:
         return materialize_benchmarks(at=now_iso(), db_path=store.path)
     except (OSError, ValueError, sqlite3.Error) as exc:
-        from rc6_counterfactual_close import _error
-        return {"state": "BLOCKED", "reason": _error(exc), "published": 0}
+        from rc6_learning_storage import error_code
+        return {"state": "BLOCKED", "reason": error_code(exc), "published": 0}
 
 
 def refresh_financial(store, timeout=10):

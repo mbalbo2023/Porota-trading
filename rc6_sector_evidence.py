@@ -20,7 +20,7 @@ def _valid_vote(vote, *, native):
         if (type(limit) is not int or type(opened) is not int or limit < 1 or opened < 0
                 or (opened >= limit) != block):
             return False
-    # A SHADOW vote may disagree with execution. A binding vote cannot.
+    # A recorded, nonbinding vote may disagree with execution. A binding vote cannot.
     if "execute_block" in vote:
         executed = vote["execute_block"]
         if type(executed) is not bool or (executed and not block):

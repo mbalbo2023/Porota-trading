@@ -8,7 +8,7 @@ RAIZ = Path(__file__).resolve().parents[1]
 
 
 def _workflow() -> str:
-    return (RAIZ / ".github" / "workflows" / "porota-deploy-v2-promote.yml").read_text(
+    return (RAIZ / ".github" / "workflows" / "porota-deploy-v2-promote-production.yml").read_text(
         encoding="utf-8"
     )
 

@@ -27,7 +27,7 @@ def store(tmp_path, monkeypatch):
     def connect():
         db=sqlite3.connect(path); db.row_factory=sqlite3.Row; return db
     store=SimpleNamespace(path=str(path),connect=connect)
-    monkeypatch.setenv('POROTA_IOL_SHADOW_ROOT',str(tmp_path))
+    monkeypatch.setenv('POROTA_IOL_OBSERVATION_ROOT',str(tmp_path))
     catalog.init_schema(store)
     with connect() as db:
         db.executescript("""CREATE TABLE candidate_universe(ticker TEXT, instrument_type TEXT, settlement TEXT,

@@ -6,10 +6,11 @@ from datetime import timedelta
 import pytest
 
 from rc6_dynamic_universe.common import digest
-from rc6_shadow_runtime import preopen_revision as revision
-from rc6_shadow_runtime.persistence import EvidenceFiles
-from rc6_shadow_runtime.worker import ShadowRuntime, _share_equal_frozen_rows, session_context
-from tests.test_rc6_shadow_runtime_wiring import OPEN, PRE, make_store
+import rc6_paper_preopen_revision as revision
+from rc6_paper_evidence_files import EvidenceFiles
+from rc6_paper_selector_core import PaperSelectionCore, _share_equal_frozen_rows
+from rc6_observation_clock import session_context
+from tests.rc6_paper_selector_fixtures import OPEN, PRE, make_store
 from rc6_paper_selection_contract import READY, root
 
 
@@ -19,9 +20,9 @@ def test_paper_native_open_ticks_decode_once_but_retain_new_observation_cuts(
     monkeypatch.setenv("POROTA_BUILD_SHA", 'a'*40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", 'b'*40)
     store, _ = make_store(tmp_path, count=4)
-    worker = ShadowRuntime(store.path, evidence_root=root(store.path),
-                           source_roots=[], paper_selection_owner=True)
-    worker.tick(PRE, live_selection=True)
+    worker = PaperSelectionCore(store.path, evidence_root=root(store.path),
+                           source_roots=[])
+    worker.tick(PRE)
     decoded = []
     original = worker.files.read
     def observed(name, **kwargs):
@@ -29,9 +30,9 @@ def test_paper_native_open_ticks_decode_once_but_retain_new_observation_cuts(
             decoded.append(name)
         return original(name, **kwargs)
     monkeypatch.setattr(worker.files, "read", observed)
-    first = worker.tick(OPEN+timedelta(seconds=1), live_selection=True)
+    first = worker.tick(OPEN+timedelta(seconds=1))
     assert worker._paper_open_freeze_cache.value is not None
-    second = worker.tick(OPEN+timedelta(seconds=31), live_selection=True)
+    second = worker.tick(OPEN+timedelta(seconds=31))
     assert len(decoded) == 1
     assert first["status"] == second["status"] == READY
     assert first["as_of"] != second["as_of"]
@@ -42,9 +43,6 @@ def test_paper_native_open_ticks_decode_once_but_retain_new_observation_cuts(
         assert first["engines"][engine]["preopen_digest"] == second["engines"][engine]["preopen_digest"]
     assert second["entry_authority"] is False
     assert second["real_orders_sent"] == 0
-    # The general SHADOW runtime does not share or retain this cache.
-    other = ShadowRuntime(store.path, evidence_root=tmp_path/"shadow", source_roots=[])
-    assert other._paper_open_freeze_cache is None
 
 
 def _fixture(tmp_path):
@@ -156,7 +154,7 @@ def test_equal_python_values_are_not_canonical_equal_rows():
 
 def test_planner_hashes_exact_identity_once_and_keeps_previous_unchanged(monkeypatch):
     from rc6_dynamic_universe import orchestrator
-    from tests.test_rc6_dynamic_orchestrator import catalog, capacity, frozen, plan, obs
+    from tests.rc6_observation_planner_fixtures import catalog, capacity, frozen, plan, obs
     assets = catalog(12)
     previous = plan(assets)
     original = digest(previous)

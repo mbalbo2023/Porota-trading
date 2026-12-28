@@ -10,10 +10,10 @@ import yaml
 from scripts import rc6_workflow_authority_guard as guard
 
 ROOT = Path(__file__).resolve().parents[1]
-PROMOTE = "porota-deploy-v2-promote.yml"
+PROMOTE = "porota-deploy-v2-promote-production.yml"
 PREDEPLOY = "porota-predeploy-v2.yml"
-ROOTLESS = "porota-rootless-host.yml"
-REARM = "rc6-paper-rearm.yml"
+ROOTLESS = "porota-rootless-host-production.yml"
+REARM = "rc6-paper-rearm-production.yml"
 
 
 @pytest.fixture
@@ -25,6 +25,9 @@ def repo(tmp_path):
     policy.mkdir(parents=True)
     for name in ("retired-workflows.json", "porota-policy.yaml"):
         shutil.copyfile(ROOT / "ops/policy" / name, policy / name)
+    (tmp_path / "scripts").mkdir()
+    shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
+    shutil.copyfile(ROOT / guard.CONTROL_CANARY_SCRIPT, tmp_path / guard.CONTROL_CANARY_SCRIPT)
     # Exact reviewed compact source HOLD, not simulated active authority.
     return tmp_path
 
@@ -51,7 +54,8 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 7
+    assert evidence["catalog_size"] == 9
+    assert len(guard.COMPACT_CATALOG) == 7
     assert evidence["compacted"] == 29
     assert evidence["physical_monitor"] == "NO_VERIFICADO"
     assert evidence["retired_count"] >= 164
@@ -172,7 +176,7 @@ def test_source_bridge_hold_never_admits_host_or_release(repo):
 
 def test_hold_never_starts_predeploy_on_main_pr(repo):
     assert guard.verify(repo)["configured_ref"] is None
-    edit(repo, PREDEPLOY, lambda d: d["on"]["pull_request"].update(branches=["main"]))
+    edit(repo, PREDEPLOY, lambda d: d["on"].update(pull_request={"branches": ["main"]}))
     check_red(repo, "SOURCE_HOLD_RELEASE_DENIED")
 
 
@@ -310,3 +314,416 @@ def test_source_product_cannot_drop_explicit_locale_policy(repo):
         step["run"] = step["run"].replace("LC_ALL=C.UTF-8 LANG=C.UTF-8", "")
     edit(repo, "ci.yml", mutate)
     check_red(repo, "CI_SOURCE_PRODUCT_REQUIRED")
+
+
+def test_hold_denies_legacy_release_ref_trigger(repo):
+    edit(repo, PREDEPLOY, lambda d: d["on"].update(pull_request={"branches": [guard.PRODUCT]}))
+    check_red(repo, "SOURCE_HOLD_RELEASE_DENIED")
+
+
+def test_reviewed_hold_revision_cannot_authorize_its_own_new_bytes(repo):
+    path = repo / "ops/policy/retired-workflows.json"
+    data = json.loads(path.read_text())
+    data["source_hold_revision_20261227"]["replacement_sha256"][PREDEPLOY] = "0" * 64
+    path.write_text(json.dumps(data))
+    check_red(repo, "REVIEWED_HOLD_REVISION_INVALID")
+
+
+def test_visual_revision_cannot_self_repin_or_enable_release(repo):
+    policy = repo / "ops/policy/retired-workflows.json"
+    obj = json.loads(policy.read_text())
+    obj["source_hold_visual_revision_20261227"]["current_sha256"] = "a" * 64
+    policy.write_text(json.dumps(obj))
+    check_red(repo, "REVIEWED_HOLD_VISUAL_REVISION_INVALID")
+
+
+def _remote_fixture():
+    return {
+        "schema": guard.REMOTE_OBSERVATION_SCHEMA,
+        "repository": "mbalbo2023/Porota-trading",
+        "observed_at_utc": "2026-01-01T00:00:00Z",
+        "main": {
+            "sha": "1" * 40, "protected": True, "required_pull_request": True,
+            "strict_checks": True, "administrator_bypass_allowed": False,
+            "force_push_allowed": False, "deletions_allowed": False,
+            "required_checks": [{"context": c, "app_id": a}
+                                for c, a in sorted(guard._REMOTE_MAIN_CHECKS)],
+        },
+        "production_environment": {"selected_branches_and_tags": True,
+            "branches": ["main"], "tags": [], "administrator_bypass_allowed": False,
+            "environment_secrets_present": False},
+        "legacy_routes": [{"ref": "refs/heads/historical-release", "head_sha": "2" * 40,
+            "workflow_name": "legacy.yml", "workflow_blob_sha": "3" * 40,
+            "workflow_state": "active", "ref_gate_admits_ref": True,
+            "host_credential_references": True, "job_environment_binding": "NONE"}],
+    }
+
+
+def test_remote_main_and_environment_matching_do_not_cover_legacy_unscoped_route():
+    result = guard.assess_remote_observation(_remote_fixture())
+    assert set(result["main_protection"].values()) == {"OBSERVED_MATCH"}
+    assert set(result["production_environment"].values()) == {"OBSERVED_MATCH"}
+    assert result["legacy_routes"] == [{"head_sha": "2" * 40,
+        "workflow_blob_sha": "3" * 40, "finding": "LEGACY_ACTIVE_UNSCOPED_HOST_ROUTE_OBSERVED"}]
+    assert "LEGACY_ACTIVE_UNSCOPED_HOST_ROUTE_OBSERVED" in result["reasons"]
+    assert "NO_ENVIRONMENT_SECRETS_OBSERVED" in result["reasons"]
+    assert result["remote_exclusivity"] == result["runtime"] == "NO_VERIFICADO"
+    assert result["release_admission"] is result["automatic_go"] is False
+
+
+def test_remote_unknown_metadata_not_treated_as_false():
+    observation = _remote_fixture()
+    observation["main"]["administrator_bypass_allowed"] = None
+    observation["production_environment"]["tags"] = None
+    observation["production_environment"]["environment_secrets_present"] = None
+    result = guard.assess_remote_observation(observation)
+    assert result["main_protection"]["administrator_bypass_allowed"] == "NO_VERIFICADO"
+    assert result["production_environment"]["tags"] == "NO_VERIFICADO"
+    assert {"MAIN_PROTECTION_NO_VERIFICADO", "PRODUCTION_ENVIRONMENT_NO_VERIFICADO",
+            "ENVIRONMENT_SECRET_BINDING_NO_VERIFICADO"} <= set(result["reasons"])
+
+
+def test_remote_wrong_check_app_or_tag_scope_is_not_matching():
+    observation = _remote_fixture()
+    observation["main"]["required_checks"][0]["app_id"] = 42
+    observation["production_environment"]["tags"] = ["release-*"]
+    result = guard.assess_remote_observation(observation)
+    assert result["main_protection"]["required_checks"] == "OBSERVED_MISMATCH"
+    assert result["production_environment"]["tags"] == "OBSERVED_MISMATCH"
+    assert result["release_admission"] is False
+
+
+@pytest.mark.parametrize("state,binding", [
+    ("disabled_manually", "NONE"), ("active", "PRODUCTION"), ("active", "NO_VERIFICADO"),
+])
+def test_remote_disabled_workflow_or_environment_never_proves_prior_credential_revocation(state, binding):
+    observation = _remote_fixture()
+    observation["legacy_routes"][0].update(workflow_state=state, job_environment_binding=binding)
+    result = guard.assess_remote_observation(observation)
+    assert result["legacy_routes"][0]["finding"] == "LEGACY_AUTHORITY_NO_VERIFICADO"
+    assert result["remote_exclusivity"] == "NO_VERIFICADO"
+    assert result["release_admission"] is False
+
+
+def test_remote_empty_legacy_listing_and_environment_secret_presence_cannot_self_admit():
+    observation = _remote_fixture()
+    observation["legacy_routes"] = []
+    observation["production_environment"]["environment_secrets_present"] = True
+    result = guard.assess_remote_observation(observation)
+    assert result["release_admission"] is False
+    assert {"REMOTE_EXCLUSIVITY_NO_VERIFICADO", "CREDENTIAL_CUSTODY_NO_VERIFICADO",
+            "TRUSTED_RECEIPT_ISSUER_NO_VERIFICADO"} <= set(result["reasons"])
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda o: o.update(release_admission=True),
+    lambda o: o["main"].update(strict_checks="true"),
+    lambda o: o["main"].update(protected=1),
+    lambda o: o.update(observed_at_utc="2026-02-30T00:00:00Z"),
+    lambda o: o["legacy_routes"].append(dict(o["legacy_routes"][0])),
+    lambda o: o["legacy_routes"][0].update(ref="refs/heads/main"),
+    lambda o: o["legacy_routes"][0].update(workflow_blob_sha="not-a-sha"),
+    lambda o: o["production_environment"].update(variables={"token": "sensitive-value"}),
+])
+def test_remote_malformed_observation_fails_closed_without_dumping_input(mutate):
+    observation = _remote_fixture()
+    mutate(observation)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="^WORKFLOW_AUTHORITY_REMOTE_OBSERVATION_INVALID$"):
+        guard.assess_remote_observation(observation)
+
+
+def test_remote_observation_cli_never_returns_green_or_zero(tmp_path, capsys):
+    path = tmp_path / "observation.json"
+    path.write_text(json.dumps(_remote_fixture()))
+    assert guard.main(["--remote-observation", str(path)]) != 0
+    output = capsys.readouterr().out
+    assert output.startswith("RC6_REMOTE_RELEASE_AUTHORITY=HOLD|")
+    assert "=GREEN|" not in output
+
+
+def test_remote_observation_duplicate_json_key_rejected(tmp_path):
+    path = tmp_path / "observation.json"
+    path.write_text('{"schema": "first", "schema": "second"}')
+    with pytest.raises(guard.WorkflowAuthorityRed, match="DUPLICATE_OR_INVALID_KEY"):
+        guard.read_remote_observation(path)
+
+@pytest.mark.parametrize('name,job_id', [(PROMOTE,'promote'),(ROOTLESS,'host'),(REARM,'intent')])
+def test_compact_host_credentials_are_parked_in_exclusive_production_environment(name,job_id):
+    doc=guard._yaml(ROOT/guard.WORKFLOWS/name)
+    job=doc['jobs'][job_id]
+    assert job['if'] is False
+    assert job['environment']=='production'
+    host_steps=[step for step in job['steps'] if guard.HOST_KEYS <= set(step.get('env',{}))]
+    assert host_steps
+    for step in host_steps:
+        assert {k:step['env'][k] for k in guard.HOST_KEYS} == {
+            k:'${{ secrets.RC6_PRODUCTION_'+k.removeprefix('DO_')+' }}' for k in guard.HOST_KEYS}
+
+@pytest.mark.parametrize('mutation', ['missing-environment','wrong-environment','legacy-key','repository-fallback-variable'])
+def test_credential_scope_credentials_cannot_escape_production_even_within_held_writer(repo,mutation):
+    def mutate(doc):
+        job=doc['jobs']['promote']
+        if mutation=='missing-environment': job.pop('environment',None)
+        elif mutation=='wrong-environment': job['environment']='development'
+        else:
+            step=next(step for step in job['steps'] if guard.HOST_KEYS <= set(step.get('env',{})))
+            step['env']['DO_SSH_KEY'] = '${{ secrets.DO_SSH_KEY }}' if mutation=='legacy-key' else '${{ vars.RC6_PRODUCTION_SSH_KEY }}'
+    edit(repo,PROMOTE,mutate)
+    check_red(repo,'SOURCE_HOLD_ENVIRONMENT_OR_RUNNER_DENIED' if 'environment' in mutation else 'HOST_STEP_SCOPE_INVALID')
+
+
+def test_browser_secret_inventory_reports_actual_global_key_and_no_environment_names():
+    obs=_remote_fixture()
+    obs['schema']='rc6.github-release-authority.observation.v2'
+    obs['secret_scope']={'repository_names':['DO_HOST','DO_USER','DO_SSH_KEY','DO_KNOWN_HOSTS','RC6_EXPECTED_DO_ID','RC6_EXPECTED_DO_REGION'],'production_environment_names':[]}
+    result=guard.assess_remote_observation(obs)
+    assert 'REPOSITORY_LEGACY_HOST_CREDENTIAL_OBSERVED' in result['reasons']
+    assert 'PRODUCTION_SECRET_SET_INCOMPLETE' in result['reasons']
+    assert not result['release_admission'] and not result['automatic_go']
+
+
+def test_even_matching_credential_names_do_not_prove_rotation_and_remote_exclusivity():
+    obs=_remote_fixture(); obs['schema']='rc6.github-release-authority.observation.v2'
+    names=['RC6_PRODUCTION_HOST','RC6_PRODUCTION_USER','RC6_PRODUCTION_SSH_KEY','RC6_PRODUCTION_KNOWN_HOSTS','RC6_PRODUCTION_EXPECTED_DO_ID','RC6_PRODUCTION_EXPECTED_DO_REGION']
+    obs['production_environment']['environment_secrets_present']=True
+    obs['secret_scope']={'repository_names':[names[2]],'production_environment_names':names}
+    result=guard.assess_remote_observation(obs)
+    assert 'REPOSITORY_PRODUCTION_ALIAS_FALLBACK_OBSERVED' in result['reasons']
+    assert 'PRODUCTION_SECRET_SET_INCOMPLETE' not in result['reasons']
+    obs['secret_scope']['repository_names']=[]
+    result=guard.assess_remote_observation(obs)
+    assert result['secret_scope']['production_required_set']=='OBSERVED_MATCH'
+    assert 'CREDENTIAL_CUSTODY_NO_VERIFICADO' in result['reasons']
+    assert result['remote_exclusivity']=='NO_VERIFICADO' and not result['release_admission']
+
+@pytest.mark.parametrize('invalid',[{'repository_names':['bad\\nvalue'],'production_environment_names':[]},{'repository_names':['DO_SSH_KEY','DO_SSH_KEY'],'production_environment_names':[]},{'repository_names':[], 'production_environment_names':[], 'token':'do-not-print'}])
+def test_secret_scope_only_accepts_unique_sanitized_names(invalid):
+    obs=_remote_fixture(); obs['schema']='rc6.github-release-authority.observation.v2'; obs['secret_scope']=invalid
+    with pytest.raises(guard.WorkflowAuthorityRed,match='REMOTE_OBSERVATION_INVALID'):
+        guard.assess_remote_observation(obs)
+
+
+# Additive metadata-only observation: this is not the future guest precheck.
+@pytest.mark.parametrize("mutate", [
+    lambda d: d["on"].update(push={"branches": ["main"]}),
+    lambda d: d["on"].update(workflow_dispatch={"inputs": {"approval": {"type": "string"}}}),
+    lambda d: d["permissions"].update(actions="write"),
+    lambda d: d["jobs"]["observe-metadata"].update(environment="production"),
+    lambda d: d["jobs"]["observe-metadata"].update({"if": "true"}),
+    lambda d: d["jobs"]["observe-metadata"]["steps"][1]["env"].update(
+        DO_SSH_KEY="${{ secrets.DO_SSH_KEY }}"),
+    lambda d: d["jobs"]["observe-metadata"]["steps"][1].update(run="ssh guest"),
+    lambda d: d["jobs"]["observe-metadata"]["steps"][0]["with"].update(
+        {"persist-credentials": True}),
+    lambda d: d["jobs"]["observe-metadata"]["steps"][1].update({"continue-on-error": True}),
+])
+def test_security_metadata_role_cannot_become_guest_or_active_authority(repo, mutate):
+    edit(repo, guard.SECURITY_METADATA_NAME, mutate)
+    check_red(repo, "SECURITY_METADATA_")
+
+
+def test_security_metadata_mandatory_separate_exact_pin(repo):
+    manifest_path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert guard.SECURITY_METADATA_NAME not in manifest["workflow_catalog"]
+    assert guard.SECURITY_METADATA_NAME not in manifest["operating_workflows"]
+    assert manifest["post_bridge_compaction"]["retained_workflow_count"] == 7
+    assert not (repo / guard.WORKFLOWS / "rc6-security-credential-rotation-precheck.yml").exists()
+    guard.verify(repo)
+    script = repo / guard.SECURITY_METADATA_SCRIPT
+    script.write_text(script.read_text() + "\n# drift\n")
+    check_red(repo, "SECURITY_METADATA_BYTES_DRIFT")
+    manifest[guard.SECURITY_METADATA_EXTENSION]["observer_sha256"] = hashlib.sha256(
+        script.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+    check_red(repo, "SECURITY_METADATA_EXTENSION_INVALID")
+    manifest.pop(guard.SECURITY_METADATA_EXTENSION)
+    (repo / guard.WORKFLOWS / guard.SECURITY_METADATA_NAME).unlink()
+    script.unlink()
+    manifest_path.write_text(json.dumps(manifest))
+    check_red(repo, "SECURITY_METADATA_EXTENSION_INVALID")
+
+
+def _metadata_fixture():
+    from scripts import rc6_rotation_metadata_observer as m
+    sha, tree, workflow_digest = "a" * 40, "b" * 40, "c" * 64
+    run_id = 12345
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": m.REPO,
+           "GITHUB_REPOSITORY_ID": str(m.REPO_ID), "GITHUB_ACTOR": m.OWNER,
+           "GITHUB_ACTOR_ID": str(m.OWNER_ID), "GITHUB_TRIGGERING_ACTOR": m.OWNER,
+           "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+           "GITHUB_REF_PROTECTED": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+           "GITHUB_WORKFLOW_REF": m.WORKFLOW_REF, "GITHUB_RUN_ATTEMPT": "1",
+           "GITHUB_SHA": sha, "GITHUB_WORKFLOW_SHA": sha, "GITHUB_RUN_ID": str(run_id)}
+    owner = {"id": m.OWNER_ID, "login": m.OWNER}
+    identity = {"id": m.REPO_ID, "full_name": m.REPO}
+    run_path = f"/actions/runs/{run_id}/attempts/1"
+    data = {
+        "": dict(identity, owner=owner, default_branch="main"),
+        run_path: {"id": run_id, "run_attempt": 1, "head_sha": sha, "head_branch": "main",
+                   "event": "workflow_dispatch", "status": "in_progress", "conclusion": None,
+                   "name": m.WORKFLOW_NAME, "workflow_id": 987,
+                   "path": m.WORKFLOW_PATH + "@main", "repository": identity,
+                   "head_repository": identity, "actor": owner.copy(), "triggering_actor": owner.copy()},
+        "/branches/main": {"name": "main", "commit": {"sha": sha}, "protected": True},
+        m.HISTORICAL_BRANCH_PATH: {"name": m.HISTORICAL_REF, "commit": {"sha": m.HISTORICAL_SHA},
+                                   "protected": True},
+    }
+    for workflow_id, path in m.KNOWN_ROUTES.items():
+        endpoint = f"/actions/workflows/{workflow_id}"
+        data[endpoint] = {"id": workflow_id, "path": path, "state": "disabled_manually"}
+        for status in m.RUN_STATES:
+            data[endpoint + f"/runs?status={status}&per_page=1"] = {
+                "total_count": 0, "workflow_runs": []}
+    class Client:
+        def get(self, path):
+            return data[path]
+    return m, env, data, Client(), lambda got: (tree, workflow_digest), run_path
+
+
+def test_metadata_actual_api_coordinates_and_disabled_known_routes_do_not_establish_freeze():
+    m, env, data, client, checkout, run = _metadata_fixture()
+    receipt = m.observe(env, client, checkout=checkout)
+    assert receipt["state"] == "METADATA_OBSERVED_HOLD"
+    assert receipt["known_route_samples"] == [
+        {"workflow_id": workflow_id, "state": "disabled_manually",
+         "nonterminal_run_counts": {status: 0 for status in m.RUN_STATES}} for workflow_id in m.KNOWN_ROUTES]
+    assert receipt["main_protected_flag"] is True and receipt["main_sha"] == env["GITHUB_SHA"]
+    assert receipt["legacy_route_inventory_complete"] == receipt["legacy_routes_frozen_and_quiescent"] ==         receipt["independent_approval"] == receipt["guest_inventory"] == "NO_VERIFICADO"
+    assert not receipt["release_admission"] and not receipt["automatic_go"]
+    assert "SECURITY_PRECHECK" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("context", [
+    {"GITHUB_REF": "refs/heads/untrusted"},
+    {"GITHUB_REF_PROTECTED": "false"},
+    {"GITHUB_ACTOR_ID": "99"},
+    {"GITHUB_TRIGGERING_ACTOR": "other"},
+    {"GITHUB_RUN_ATTEMPT": "2"},
+    {"GITHUB_WORKFLOW_SHA": "f" * 40},
+    {"GITHUB_EVENT_NAME": "pull_request_target"},
+    {"RUNNER_ENVIRONMENT": "self-hosted"},
+])
+def test_rotation_metadata_context_rejected_before_api_access(context):
+    m, env, data, client, checkout, run = _metadata_fixture()
+    env.update(context)
+    class Never:
+        def get(self, path):
+            pytest.fail("untrusted context reached remote API")
+    with pytest.raises(m.MetadataHold):
+        m.observe(env, Never(), checkout=checkout)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d, run: d[""].update(id=1),
+    lambda d, run: d["/branches/main"].update(protected=False),
+    lambda d, run: d["/branches/main"]["commit"].update(sha="d"*40),
+    lambda d, run: d[run].update(head_sha="f"*40),
+    lambda d, run: d[run].update(run_attempt=2),
+    lambda d, run: d[run].update(path=".github/workflows/other.yml"),
+    lambda d, run: d[run].update(actor={"id": 7, "login": "mbalbo2023"}),
+    lambda d, run: d[run].update(triggering_actor={"id": 7, "login": "mbalbo2023"}),
+    lambda d, run: d[run].update(status="completed"),
+    lambda d, run: d["/actions/workflows/367852515"].update(state="UNKNOWN"),
+    lambda d, run: d["/actions/workflows/367852515"].update(path=".github/workflows/other.yml"),
+    lambda d, run: d["/actions/workflows/367852515/runs?status=queued&per_page=1"].update(
+        total_count=1, workflow_runs=[]),
+])
+def test_metadata_actual_api_mismatch_fails_closed(mutate):
+    m, env, data, client, checkout, run = _metadata_fixture()
+    mutate(data, run)
+    with pytest.raises(m.MetadataHold):
+        m.observe(env, client, checkout=checkout)
+
+
+def test_metadata_rechecks_main_and_not_just_runner_context():
+    m, env, data, _, checkout, run = _metadata_fixture()
+    class MovingMain:
+        seen = 0
+        def get(self, path):
+            if path == "/branches/main":
+                self.seen += 1
+                if self.seen == 2:
+                    return {"name": "main", "commit": {"sha": "e" * 40}, "protected": True}
+            return data[path]
+    with pytest.raises(m.MetadataHold, match="REMOTE_REF_SHA_DRIFT"):
+        m.observe(env, MovingMain(), checkout=checkout)
+
+
+def test_metadata_rest_rejects_unknown_endpoint_duplicates_and_no_token_leak():
+    from scripts import rc6_rotation_metadata_observer as m
+    client = m.ReadOnlyREST("fixture-not-real", 12345)
+    with pytest.raises(m.MetadataHold, match="API_PATH_DENIED"):
+        client.get("/actions/secrets")
+    with pytest.raises(m.MetadataHold, match="API_PATH_DENIED"):
+        client.get("https://other.invalid")
+    with pytest.raises(m.MetadataHold, match="API_DUPLICATE_KEY"):
+        json.loads('{"id":1,"id":2}', object_pairs_hook=m.object_pairs)
+    assert m.NoRedirect().redirect_request(None, None, None, None, None, None) is None
+
+
+def test_metadata_cli_always_hold_and_no_response_text_on_error(monkeypatch, capsys):
+    m, env, _, client, checkout, _ = _metadata_fixture()
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GH_TOKEN", "fixture-not-real")
+    monkeypatch.setattr(m, "ReadOnlyREST", lambda *args: client)
+    observe = m.observe
+    monkeypatch.setattr(m, "observe", lambda e,c: observe(e,c,checkout=checkout))
+    assert m.main() == m.HOLD
+    output = capsys.readouterr().out
+    assert output.startswith("RC6_SECURITY_ROTATION_METADATA=HOLD|")
+    assert '"automatic_go":false' in output and "fixture-not-real" not in output
+    def error(*args):
+        raise m.MetadataHold("fixture-not-real")
+    monkeypatch.setattr(m, "observe", error)
+    assert m.main() == m.HOLD
+    assert capsys.readouterr().out == "RC6_SECURITY_ROTATION_METADATA=HOLD|reason=METADATA_UNVERIFIED\n"
+
+
+def test_source_only_production_role_migration_preserves_historical_pins():
+    manifest = json.loads((ROOT / "ops/policy/retired-workflows.json").read_text())
+    extension = manifest["source_hold_production_paths_revision_20261227"]
+    expected = {
+        "porota-deploy-v2-promote.yml": "porota-deploy-v2-promote-production.yml",
+        "porota-rootless-host.yml": "porota-rootless-host-production.yml",
+        "rc6-paper-rearm.yml": "rc6-paper-rearm-production.yml",
+    }
+    assert {old: row["path"] for old, row in extension["paths"].items()} == expected
+    assert guard._digest_rows(manifest["post_bridge_compaction"]["retained_sha256"]) == guard.COMPACT_RETAINED_PINS_SHA256
+    actual = {p.name for p in (ROOT / guard.WORKFLOWS).glob("*.yml")}
+    retired = {Path(r["path"]).name for r in manifest["retired"]}
+    assert len(actual) == 9 and not actual & (retired | set(expected))
+    for old, new in expected.items():
+        assert manifest["workflow_catalog"][old] in guard.PRODUCTION_HOST_ROLES
+        assert hashlib.sha256((ROOT / guard.WORKFLOWS / new).read_bytes()).hexdigest() == (
+            manifest["source_hold_credential_scope_revision_20261227"]["replacement_sha256"][old])
+    assert guard.verify(ROOT)["automatic_go"] is False
+
+
+@pytest.mark.parametrize("mutation", ["missing", "erase-compaction", "old-copy", "swap", "pin", "redirect"])
+def test_production_role_migration_rejects_missing_extension_and_alias_reentry(repo, mutation):
+    manifest_path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(manifest_path.read_text())
+    key = "source_hold_production_paths_revision_20261227"
+    extension = manifest[key]
+    old = "porota-deploy-v2-promote.yml"
+    new = extension["paths"][old]["path"]
+    if mutation == "missing":
+        del manifest[key]
+    elif mutation == "erase-compaction":
+        del manifest[key]
+        del manifest["post_bridge_compaction"]
+    elif mutation == "old-copy":
+        shutil.copyfile(repo / guard.WORKFLOWS / new, repo / guard.WORKFLOWS / old)
+    elif mutation == "swap":
+        extension["paths"][old]["path"] = "porota-rootless-host-production.yml"
+    elif mutation == "pin":
+        extension["paths"][old]["sha256"] = "f" * 64
+    else:
+        doc = guard._yaml(repo / "ops/policy/porota-policy.yaml")
+        doc["deployment"]["canonical_deploy_workflow"] = f"{guard.WORKFLOWS}/{old}"
+        (repo / "ops/policy/porota-policy.yaml").write_text(yaml.safe_dump(doc))
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed):
+        guard.verify(repo)

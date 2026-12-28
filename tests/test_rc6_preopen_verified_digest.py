@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from rc6_dynamic_universe.common import digest
-from rc6_shadow_runtime import persistence, preopen_revision as revision
+import rc6_paper_evidence_files as persistence
+import rc6_paper_preopen_revision as revision
 
 
 class TestPreopenVerifiedDigest(unittest.TestCase):

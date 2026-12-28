@@ -14,7 +14,7 @@ import rc6_scalping_retrospective as scalp
 from rc6_postclose_source_contract import PENDING
 
 
-AT = datetime(2026, 12, 4, 21, 30, tzinfo=timezone.utc)
+AT = datetime(2026, 12, 4, 21, 24, tzinfo=timezone.utc)
 
 
 @pytest.fixture
@@ -64,8 +64,8 @@ def test_normal_postclose_publishes_causal_reports_and_repeats_without_double_co
     root = tmp_path/"explicit-reports" if custom_root else None
     directory = root or artifact_root(source)/"reports"
     before = native_rows(store)
-    first = publisher.publish(db_path=source, postclose=True, source_at=AT, snapshot_path=snapshot, root=root)
-    second = publisher.publish(db_path=source, postclose=True, source_at=AT, snapshot_path=snapshot, root=root)
+    first = publisher.publish(db_path=source, postclose=True, scheduled=True, source_at=AT, snapshot_path=snapshot, root=root)
+    second = publisher.publish(db_path=source, postclose=True, scheduled=True, source_at=AT, snapshot_path=snapshot, root=root)
     assert first["learning_production_state"] == second["learning_production_state"] == "COMPLETE"
     for result in (first, second):
         p7, p8 = result["paper_retrospective"], result["scalping"]
@@ -80,6 +80,8 @@ def test_normal_postclose_publishes_causal_reports_and_repeats_without_double_co
         assert p7["counts"]["positions"] == 1 and p7["counts"]["fills"] == 2
         assert p8["counts"]["candidate_rows"] == p8["counts"]["exactly_linked_candidates"] == 2
         assert p8["coverage"]["maximum_rows_per_chunk"] == 1 and p8["coverage"]["continuation"]["resumable"] is False
+    assert first["counterfactual_closure"]["daily_admission"] == "PUBLISHED"
+    assert second["counterfactual_closure"]["daily_admission"] == "ALREADY_PUBLISHED"
     assert first["counterfactual_closure"]["revision"] == second["counterfactual_closure"]["revision"]
     assert first["monthly_performance"]["revisions"] == second["monthly_performance"]["revisions"]
     assert first["paper_retrospective"]["sha256"] == second["paper_retrospective"]["sha256"]
@@ -120,7 +122,7 @@ def test_real_incomplete_producers_remain_partial_instead_of_complete(native_clo
     with store.connect() as db:
         db.execute("DROP TABLE intraday_scalping_iol_cycles")
     monkeypatch.setattr(paper, "MAX_POSITIONS", 0)
-    result = publisher.publish(db_path=source, root=tmp_path/"partial", postclose=True, source_at=AT, snapshot_path=snapshot)
+    result = publisher.publish(db_path=source, root=tmp_path/"partial", postclose=True, scheduled=True, source_at=AT, snapshot_path=snapshot)
     assert result["paper_retrospective"]["state"] == "NO_VERIFICADO"
     assert result["paper_retrospective"]["coverage"]["all_retained_rows_read"] is False
     assert result["scalping"]["state"] == "PARTIAL" and result["scalping"]["counts"]["candidate_linkage_not_assessed"] == 2
@@ -149,7 +151,7 @@ def test_oversized_summary_cannot_bloat_postclose_receipt(native_close, tmp_path
 @pytest.fixture
 def scheduled_cli(monkeypatch):
     # Keep real scheduler admission: 18:23 ART on audited Friday Dec 4.
-    # The retrospective fixture AT is 18:30, outside the admission slot.
+    # The normal fixture AT is 18:24 within the audited closing slot.
     due = AT.replace(minute=23)
 
     class Clock(datetime):

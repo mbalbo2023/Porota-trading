@@ -114,6 +114,50 @@ def test_consolidate_records_cascade_provenance():
     assert result["rows"][0]["decision_effect"] == "OBSERVE_ONLY"
     assert result["rows"][0]["shadow_promotion"] is True
 
+@pytest.mark.parametrize("ppi,iol", [
+    ([_quote()], [_quote(last=101)]),
+    ([_quote()], [_quote(last=70)]),
+    ([_quote(), _quote(last=120)], []),
+    ([_quote(currency=None)], []),
+    ([], [_quote()]),
+    ([_quote()], [_quote(last=70, source_at="2026-10-28T15:00:00+00:00")]),
+    ([], []),
+], ids=["match", "conflict", "duplicate", "unbound", "complement-only", "stale", "empty"])
+def test_active_source_comparison_has_only_versioned_neutral_projection(ppi, iol):
+    historical = m.consolidate(ppi, iol, as_of=AS_OF)
+    active = m.consolidate_observation(ppi, iol, as_of=AS_OF)
+    assert historical["schema"] == m.SCHEMA == "rc6-consolidated-source-evidence-v1"
+    assert active["schema"] == m.COMPARISON_SCHEMA == "rc6-consolidated-source-comparison-v2"
+    expected = dict(historical, schema=m.COMPARISON_SCHEMA)
+    expected["rows"] = [
+        {("comparison_conflict_free" if k == "shadow_promotion" else k): v
+         for k, v in row.items()}
+        for row in historical["rows"]
+    ]
+    assert active == expected
+    assert active["decision_effect"] == "OBSERVE_ONLY"
+    assert active["entry_authority"] is active["real_money_authorized"] is False
+    for row in active["rows"]:
+        assert "shadow_promotion" not in row
+        assert type(row["comparison_conflict_free"]) is bool
+        assert row["comparison_conflict_free"] is (row["review_status"] == "NO_CURRENT_CONFLICT")
+        assert row["decision_effect"] == "OBSERVE_ONLY"
+        assert row["live_decision_authority"] is row["entry_authority"] is row["real_money_authorized"] is False
+        if not row["comparison_conflict_free"] or row["canonical_identity"] is None or not ppi:
+            assert row["selection_eligible"] is False
+
+
+def test_public_capture_envelope_is_distinct_from_active_comparison(monkeypatch):
+    # No transport: the public source capture keeps its established v1 shape.
+    monkeypatch.setattr(m, "SOURCE_URLS", {})
+    capture = m.collect_public_sources()
+    assert capture["schema"] == "rc6-consolidated-source-evidence-v1"
+    assert capture["sources"] == [] and "rows" not in capture
+    assert capture["decision_effect"] == "OBSERVE_ONLY" and capture["real_money_authorized"] is False
+    active = m.consolidate_observation([], [], as_of=AS_OF)
+    assert active["schema"] != capture["schema"] and "sources" not in active
+
+
 def test_html_public_page_is_reference_only():
     result = m.parse_public_payload("BYMA", "https://example.test", b"<title>BYMA</title>")
     assert result["status"] == "REFERENCE_ONLY"

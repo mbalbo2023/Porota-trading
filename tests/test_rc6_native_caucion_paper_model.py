@@ -28,7 +28,7 @@ def runtime(tmp_path, monkeypatch):
     for name, value in {"POROTA_RC6_MARKET_PROVIDER": "IOL_REST", "PAPER_V17_DB_PATH": str(path),
                         "PAPER_INITIAL_CAPITAL_ARS": "2000000", "PAPER_CAUCION_SWEEP_MODE": "ACTIVE_PAPER",
                         "POROTA_BUILD_SHA": "a" * 40, "POROTA_CANDIDATE_TREE_SHA": "b" * 40,
-                        "POROTA_IOL_SHADOW_ROOT": str(source)}.items():
+                        "POROTA_IOL_OBSERVATION_ROOT": str(source)}.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(gate, "admission_status", lambda **_: (True, ""))
     def no_extra_publisher(*args, **kwargs):
@@ -172,8 +172,8 @@ def test_native_costs_are_frozen_and_modified_ledger_fees_cannot_settle(
     with store.connect() as connection:
         position = dict(connection.execute("SELECT * FROM paper_cauciones").fetchone())
     offer = CaucionOffer(**json.loads(position["terms_json"]))
-    from rc6_shadow_runtime import repo_execution
-    monkeypatch.setitem(repo_execution.IOL_COMMISSION_PCT, "ARS", Decimal("99"))
+    import rc6_iol_repo_costs as repo_costs
+    monkeypatch.setitem(repo_costs.IOL_COMMISSION_PCT, "ARS", Decimal("99"))
     assert offer.economics(Decimal(position["principal"]))[1] == Decimal(position["total_fees"])
     changed = dict(position, total_fees="0")
     with pytest.raises(ValueError, match="Costo no concuerda con el modelo PAPER conservado"):
@@ -183,7 +183,7 @@ def test_native_costs_are_frozen_and_modified_ledger_fees_cannot_settle(
 def test_installed_layout_reads_dataset_market_without_env_or_operator_ownership(
         runtime, tmp_path, tmp_path_factory, monkeypatch):
     store, _ = runtime
-    monkeypatch.delenv("POROTA_IOL_SHADOW_ROOT")
+    monkeypatch.delenv("POROTA_IOL_OBSERVATION_ROOT")
     source = tmp_path / "data" / "market"
     source.mkdir()
     publish(source, native_rows(tmp_path, tmp_path_factory))
@@ -234,13 +234,9 @@ def test_direct_runtime_admission_cannot_reuse_legacy_bid_offer(runtime, tmp_pat
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
-def test_legacy_dashboard_bid_label_does_not_claim_tomador_or_fill():
-    from rc6_trader_dashboard.family_execution import _row
-    original = {"family": "CAUCIONES", "state": "OPEN", "source_at": AT.isoformat(),
-                "instrument": "PESOS1", "reason": "REPO_SHADOW_PLACED",
-                "basis": "OBSERVED_INPUT_MODEL", "provenance": {
-                    "fill_assumption": "TEN_PERCENT_OF_OBSERVED_BID", "entry_authority": False}}
-    projected = _row(original, AT)
-    label = projected["price_assumption"]
-    assert "monto bid del colocador" in label and "no acredita liquidez de contraparte ni ejecución" in label
-    assert original["provenance"]["fill_assumption"] == "TEN_PERCENT_OF_OBSERVED_BID"
+def test_native_dashboard_reference_label_does_not_claim_tomador_or_fill():
+    from rc6_trader_dashboard.datasets import PAPER_FAMILY_REASONS
+    label = PAPER_FAMILY_REASONS[repo.COUNTERPARTY_FILL_UNVERIFIED]
+    assert "referencia de tasa del colocador" in label
+    assert "falta verificar liquidez de la contraparte" in label
+    assert "modelo de ejecución PAPER" in label

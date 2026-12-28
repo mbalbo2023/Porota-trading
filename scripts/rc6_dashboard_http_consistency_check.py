@@ -18,11 +18,11 @@ BASE = os.getenv("POROTA_DASHBOARD_BASE_URL", "http://127.0.0.1:8000").rstrip("/
 TOKEN = os.getenv("DASHBOARD_ACCESS_TOKEN", "")
 EXPECTED_ROUTES = (
     "/", "/en-vivo", "/trading", "/universo-operativo", "/scalping",
-    "/validacion", "/instrumentos", "/historicos", "/aprendizaje",
+    "/instrumentos", "/historicos", "/aprendizaje",
     "/reportes", "/sistema", "/motor-trading",
 )
 CANONICAL_NAV = (
-    "/", "/en-vivo", "/trading", "/scalping", "/validacion", "/instrumentos",
+    "/", "/en-vivo", "/trading", "/scalping", "/instrumentos",
     "/historicos", "/aprendizaje", "/reportes", "/sistema",
 )
 

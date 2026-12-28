@@ -180,8 +180,8 @@ def verify_dependencies(repo):
 
 
 def verify_native(repo):
-    native = repo / "rc6_shadow_runtime/_rc6_json_bound.so"
-    require(parallel._allow_image_generated_native_status(repo, "?? rc6_shadow_runtime/_rc6_json_bound.so"),
+    native = repo / "_rc6_json_bound.so"
+    require(parallel._allow_image_generated_native_status(repo, "?? _rc6_json_bound.so"),
             "SOURCE_PRODUCT_NATIVE_CODEC_REQUIRED")
     outputs = []
     for args in (["-d"], ["--version-info"], ["--dyn-syms", "--wide"]):
@@ -193,11 +193,13 @@ def verify_native(repo):
     require("NEEDED" not in outputs[0] and "GLIBC_" not in outputs[1]
             and bool(und) and all(name.startswith(("Py", "_Py")) for name in und),
             "SOURCE_PRODUCT_NATIVE_ABI_DENIED")
-    from rc6_shadow_runtime import persistence
-    codec = persistence._native_json_bound
+    import rc6_json_codec as canonical
+    codec = canonical._native_json_bound
     require(codec is not None and Path(codec.__file__).resolve() == native
-            and codec.snapshot_decode(codec.snapshot_encode({"actual": 1}, codec.snapshot_context()),
-                                      codec.snapshot_context()) == {"actual": 1},
+            and codec.is_small({"actual": 1}, canonical.FrozenJSONDict) is True
+            and codec.is_small(list(range(300)), canonical.FrozenJSONDict) is False
+            and canonical.streamed_digest({"actual": 1}) == hashlib.sha256(b'{"actual":1}').hexdigest()
+            and not hasattr(codec, "snapshot_encode") and not hasattr(codec, "snapshot_decode"),
             "SOURCE_PRODUCT_NATIVE_CODEC_REQUIRED")
 
 

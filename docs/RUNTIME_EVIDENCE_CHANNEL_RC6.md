@@ -39,9 +39,13 @@ in force.
 - `COMPLETE`: required schema and safety contract are evidenced.
 - `INCOMPLETE`: the bundle is valid, but a schema/ledger/provenance fact is
   missing or inconsistent.
-- `BLOCKED`: mode is not PAPER/SIMULATED, `real_orders_sent != 0`, the real
-  route is not blocked, or the route-call state is not evidenced as
-  `NOT_CALLED`/`BLOCKED`.
+- `BLOCKED`: mode is not PAPER/SIMULATED, `real_orders_sent` is nonzero or
+  cannot be proved from exactly one observer row, the real route is not
+  blocked, or the route-call state is not evidenced as `NOT_CALLED`/`BLOCKED`.
+  A missing or invalid counter is reported as `NO_VERIFICADO`. Only an exact
+  nonnegative integer is admissible counter evidence; an integer zero alone
+  does not establish the other safety conditions. Both producer and consumer
+  enforce these predicates, including consumption of historical bundles.
 
 PPI and PPI Watch are retired from the operational scope by the owner's current
 decision. Do not install, activate or require them for IOL PAPER readiness or a

@@ -58,7 +58,7 @@ def test_conflicting_preliminary_nav_retries_on_the_original_day(
         tmp_path, monkeypatch, iol_gateway, closes, settles):
     path = tmp_path / "paper.db"
     monkeypatch.setenv("PAPER_V17_DB_PATH", str(path))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     monkeypatch.setenv("PAPER_FCI_TREASURY_POLICY", "ARS_CLASSIC_T0_REVIEW_V1")
     monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "1000000")
     monkeypatch.setenv("PAPER_FCI_MAX_BUDGET_SHARE", "0.50")

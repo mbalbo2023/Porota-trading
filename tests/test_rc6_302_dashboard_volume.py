@@ -98,12 +98,14 @@ def test_detail_failure_stays_red_even_after_modal_opened(monkeypatch, stage):
     monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
     page, buttons, button, dialog = Mock(), Mock(), Mock(), Mock()
     page.locator.side_effect = [buttons, dialog]
-    buttons.evaluate_all.return_value = ["row-1-dialog"]
+    snapshot = {"targets": ["row-1-dialog"], "tables": [{"rows": 1, "triggers": 1, "invalid_rows": 0}],
+                "unscoped_rows": 0, "other_tables": 0}
+    buttons.evaluate_all.return_value = snapshot.copy()
     buttons.nth.return_value = button
     button.evaluate.return_value = True
     if stage == "CLICK":
         button.click.side_effect = TimeoutError("private selector")
-        buttons.evaluate_all.side_effect = [["row-1-dialog"], {"trigger": True, "enabled": False, "modal": False}]
+        buttons.evaluate_all.side_effect = [snapshot.copy(), {"trigger": True, "enabled": False, "modal": False}]
     elif stage == "DIALOG":
         button.evaluate.side_effect = [{"error": "MISSING_TARGET"}, True]
     else:
@@ -122,7 +124,8 @@ def test_detail_failure_stays_red_even_after_modal_opened(monkeypatch, stage):
                                  "active_primary", "active_subview"), True)
         totals = {key: result[key] for key in ("available", *visual.DETAIL_CHECKS)}
         clean = {**totals, "daily_risk_contract": True}
-        receipt = dict(menu_navigation_count=len(visual.CANONICAL_PATHS), first_page_details=totals,
+        receipt = dict(paper_only_navigation=dict(visual.RETIRED_PRESENTATION),
+                       menu_navigation_count=len(visual.CANONICAL_PATHS), first_page_details=totals,
                        tablet_first_page_details=totals, selected_identity=dict(state="CHECKED", routes=[{"details": totals}] * 4),
                        routes=[dict(path=path, menus=checks, first_page_details=clean, tablet_first_page_details=clean)
                                for path in visual.CANONICAL_PATHS])
@@ -141,8 +144,9 @@ def test_chromium_impact_includes_upstream_producers():
     paths = set(args[3:])
     assert {"rc6_trader_dashboard", "scripts/rc6_dashboard_playwright_postdeploy.py",
             "tests/ci_trader_terminal_browser.py", "be_paper_engine.py", "bf_production_paper_observer.py",
-            "rc6_iol_market_gateway.py", "cf_intraday_scalping.py", "rc6_dynamic_universe", "rc6_shadow_runtime",
-            "rc6_performance", "rc6_validation_projection.py", "rc6_paper_retrospective.py",
+            "rc6_iol_market_gateway.py", "cf_intraday_scalping.py", "rc6_dynamic_universe",
+            "rc6_performance", "rc6_paper_retrospective.py", "rc6_counterfactual*.py",
+            "iol_market_collector_rc6.py", "iol_market_observation_rc6.py", "rc6_iol_observation_paths.py",
             "rc6_scalping_retrospective.py", "rc6_paper_family_lifecycle.py", "rc6_iol_daily_eod.py",
             "rc6_iol_eod_catalog.py", "rc6_iol_family_reference.py", "bm_exit_supervisor.py",
             "rc6_spot_carry.py", "rc6_fund_paper_runtime.py", "rc6_fund_paper_strategy.py",

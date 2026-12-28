@@ -134,42 +134,16 @@ def test_self_hash_approval_cannot_promote_native_scanner_or_scalping(wire, tmp_
     focus, _, _, _, _, _ = observer._runtime_readiness(store)
     assert focus["source"] == "POINT_IN_TIME_EXACT_SPOT_FALLBACK"
 
-    # Component-only coverage of the native exact-key/cadence consumer branch:
-    # this injected state is deliberately NOT produced by the security resolver,
-    # is never passed to RuntimePPIBudget, and makes zero provider GETs. The
-    # genuine controller above/below always denies the same fake approval.
-    real_state = ctl.state
-    recommendation = values[1]
-    injected_test_only_non_authorizing_state = {
-        "status": "APPROVED_DYNAMIC", "mode": "APPROVED",
-        "baseline_limits": promotion.DEFAULT_POLICY["baseline_limits"],
-        "configuration_fingerprint": recommendation["runtime_policy_fingerprint"],
-        "fingerprint": "INJECTED_TEST_ONLY_NON_AUTHORIZING_STATE",
-        "engine_profiles": recommendation["engines"],
-        "global_budget": recommendation["global_budget"], "reason_codes": [],
-    }
-    monkeypatch.setattr(ctl, "state", lambda _as_of: injected_test_only_non_authorizing_state)
-    selected, cursor, universe, selection = scalping.select_runtime_batch(store, limit=40, cursor=7, at=at)
-    assert selection["dynamic"] and selection["limit"] == 15 and selection["cadence_seconds"] == 30
-    assert 0 < len(selected) <= 15 and len(selected) == len(selection["selected"])
-    assert cursor == 7 and universe == len(assets)
-    assert [identity(a) for a in selected] == selection["selected"]
-    symbols, total, _, _, plan = observer._cycle_plan(store)
-    assert 0 < len(symbols) <= 15 and total == len(assets)
-    assert len(symbols) == len(ctl.selection("EQUITY_SPOT", [], as_of=at)["selected"])
-    assert plan["dynamic_selection"] and plan["cadence_seconds"] == 120 and plan["approved_limit"] == 15
-    assert plan["configuration_fingerprint"] == injected_test_only_non_authorizing_state["fingerprint"]
-    focus, _, _, _, _, _ = observer._runtime_readiness(store)
-    assert focus["allow_new_openings"] and focus["matched"] == list(plan["opening_identities"])
-    assert focus["source"] == "POINT_IN_TIME_TRADEABILITY_APPROVED_CAPACITY" and not plan["family_quota"]
-    ctl.shadow = cold_shadow(values, shadow, assets, at)
-    focus, _, _, _, _, _ = observer._runtime_readiness(store)
-    assert not focus["allow_new_openings"] and focus["state"] == "AMARILLO"
-    assert focus["matched"] == [] and all(r["reason"] == "NATIVE_SIGNAL_WINDOW_NOT_READY" for r in focus["missing"])
-    monkeypatch.setattr(ctl, "state", real_state)
-    values[3]["approved"] = False
+    base_symbols = symbols
+    # Even an injected formerly approved state cannot reach native selection.
+    monkeypatch.setattr(ctl, "state", lambda *_a, **_kw: {"status": "APPROVED_DYNAMIC"})
+    monkeypatch.setattr(ctl, "selection", lambda *_a, **_kw: pytest.fail("retired selector called"))
     assert scalping.select_runtime_batch(store, limit=40, cursor=7, at=at)[:3] == baseline
-    assert not observer._cycle_plan(store)[-1].get("dynamic_selection")
+    symbols, total, _, _, plan = observer._cycle_plan(store)
+    assert symbols == base_symbols and total == len(assets)
+    assert not plan.get("dynamic_selection")
+    focus, _, _, _, _, _ = observer._runtime_readiness(store)
+    assert focus["source"] == "POINT_IN_TIME_EXACT_SPOT_FALLBACK"
 
 
 def test_actual_scalping_worker_denies_fake_budget_and_cold_hypothesis_cannot_open(wire, tmp_path, monkeypatch):
@@ -242,7 +216,7 @@ def test_actual_scalping_worker_denies_fake_budget_and_cold_hypothesis_cannot_op
     # claim of verified PPI/Watch ownership.
     from rc6_ppi_global_budget import GlobalPPIBudget
     from tests.test_rc6_ppi_global_budget import policy as component_budget_policy
-    shadow_plan = ctl.shadow["engines"]["SCALPING"]
+    shadow_plan = cold_shadow(values, warm, assets, at)["engines"]["SCALPING"]
     keys = {tuple(key) for key in shadow_plan["selected"]}
     selected_rows = [row for row in shadow_plan["telemetry"] if tuple(row["identity"]) in keys]
     assert 0 < len(selected_rows) <= values[1]["engines"]["SCALPING"]["capacity"]["safe_limit"]

@@ -228,13 +228,13 @@ def local_renewal_transition(before, after):
         # longer gap cannot be explained by the rolling minute of wire results.
         cover = after["trade_coverage"]
         held = after["exit_wire_plan"]["position_count"]
-        old, new = prior["depth_shadow"], cover["depth_shadow"]
+        old, new = prior, cover
         return (before["rate_limited_attempts"] == after["rate_limited_attempts"]
                 and 0 < after["wire_attempts"] - before["wire_attempts"] <= after["wire_usage"]["attempts_last_minute"]
-                and type(old["generation"]) is type(new["generation"]) is int
-                and old["generation"] == new["generation"] > 0
-                and type(old["generation_ms"]) is type(new["generation_ms"]) is int
-                and 0 <= old["generation_ms"] < new["generation_ms"] < old["generation_ms"] + 60000
+                and type(old["bearer_generation"]) is type(new["bearer_generation"]) is int
+                and old["bearer_generation"] == new["bearer_generation"] > 0
+                and type(old["bearer_generation_ms"]) is type(new["bearer_generation_ms"]) is int
+                and 0 <= old["bearer_generation_ms"] < new["bearer_generation_ms"] < old["bearer_generation_ms"] + 60000
                 and cover["pool_state"] == "WAITING_FOR_BEARER"
                 and type(held) is type(cover["protected_desired"]) is int and held == cover["protected_desired"] >= 0
                 and cover["degradation_reason"] in ("", "IOL_WS_ROTATION_CAPACITY")
@@ -268,9 +268,9 @@ def market_sample_cause(outcomes, before, after, *, counted, limited, measured_a
         # a socket reconnect or normal rotation of instruments.
         from rc6_iol_trade_stream import MAX_CONNECTIONS, MAX_TRADES, POOL_POLL_SECONDS, SUBSCRIPTION_SYNC_SECONDS
         cover = after["trade_coverage"]
-        old = before["trade_coverage"]["depth_shadow"]["generation"]
-        new = cover["depth_shadow"]["generation"]
-        age = cover["depth_shadow"]["generation_ms"]
+        old = before["trade_coverage"]["bearer_generation"]
+        new = cover["bearer_generation"]
+        age = cover["bearer_generation_ms"]
         connections = cover["open_connections"]
         continuous, rotating = cover["continuous_subscribed"], cover["rotating_subscribed"]
         catalog = cover["catalog_transport_keys"]

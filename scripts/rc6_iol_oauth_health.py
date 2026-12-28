@@ -13,6 +13,8 @@ never sends Telegram directly.
 """
 from __future__ import annotations
 
+from rc6_iol_observation_paths import observation_root
+
 import json
 import math
 import os
@@ -29,7 +31,7 @@ from iol_mcp_readonly_adapter_rc6 import DEFAULT_STORE, IOLMCPError, OAuthStoreR
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 MARKET_OPEN = clock_time(10, 30)
 MARKET_CLOSE = clock_time(17, 0)
-ROOT = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", "/opt/porota-trading/data/market"))
+ROOT = observation_root()
 FAMILY_CACHE = ROOT / "iol_family_reference_latest.json"
 STATE_FILE = ROOT / "iol_oauth_guardian_state.json"
 DB = os.getenv("PAPER_V17_DB_PATH", "/opt/porota-trading/data/paper_v17/observer_v17.db")
@@ -258,7 +260,7 @@ def _enqueue_alert(incident: int, at: str, reason: str, state: str) -> str:
         icon = "🟢" if state == "RECOVERED" else "🔴"
         body = (f"{icon} POROTA — IOL MCP {state}\n{message}\n{continuity}\n"
                 f"Motivo: {reason}\n"
-                "PAPER/SHADOW ONLY · no se enviaron órdenes reales.")
+                "PAPER ONLY · no se enviaron órdenes reales.")
         c.execute(
             """INSERT OR IGNORE INTO paper_notification_outbox
                (event_key,kind,body,priority,created_at,next_attempt_at)

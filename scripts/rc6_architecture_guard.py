@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import Counter
+from collections import Counter, defaultdict
 from fnmatch import fnmatchcase
 import json
 import hashlib
@@ -16,12 +16,12 @@ import re
 import tokenize
 
 POLICY = Path("ops/policy/rc6-architecture-import-debt-v1.json")
-SCHEMA = "rc6.architecture-import-debt.v1"
+SCHEMA = "rc6.architecture-import-debt.v2"
 # Same scope in checkout and immutable /app: no dependency on .git.
 EXCLUDED = frozenset({"tests", "docs", "data", "build", "dist", "venv",
                       "model_cache", "sre_vector_db", "__pycache__", "htmlcov"})
 PAPER_OWNERS = frozenset({"PAPER_ENGINE", "PAPER_COMPOSITION"})
-SHADOW_OWNER = "SHADOW_ENGINE"
+PROTECTED_OWNERS = PAPER_OWNERS | {"POSTCLOSE_AUTHORITY", "POSTCLOSE_COMPOSITION"}
 MAIN_CONTROL_SOURCE = "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
 MAIN_CONTROL_TREE = "303f21ea304929bf3fdae3e903a46b1ecbe157f9"
 
@@ -62,8 +62,13 @@ def ownership(path, policy):
     return "REVIEW_REQUIRED"
 
 
-def inventory(root, policy):
-    """Deterministic possible-import edges and unresolved dynamic sites."""
+def inventory(root, policy, *, package_initializers=None):
+    """Deterministic explicit possible-import edges and dynamic sites.
+
+    Optionally collect parent package initializers in a separate graph;
+    Python may execute them even for an aliased or failed leaf import.
+    Keep the historical explicit graph unchanged for SCC/direct receipts.
+    """
     root = Path(root)
     paths = source_files(root)
     by_module = {}
@@ -81,6 +86,20 @@ def inventory(root, policy):
         with tokenize.open(root / path) as stream:
             tree = ast.parse(stream.read(), filename=path)
 
+        def add_initializers(target):
+            if package_initializers is not None:
+                parts = target.split(".")
+                for length in range(1, len(parts)):
+                    parent = by_module.get(".".join(parts[:length]))
+                    if parent is not None and parent != path and parent.endswith("/__init__.py"):
+                        package_initializers.add((path, parent))
+
+        # A PAPER module can be imported or launched with -m by a caller
+        # outside the scanned graph. Its own package can run first even
+        # when the module contains no literal imports.
+        if owners[path] in PAPER_OWNERS:
+            add_initializers(module)
+
         def add(name, *, absolute=True):
             # A directly invoked script may resolve sibling modules as well.
             # Record both possible targets, rather than inventing sys.path.
@@ -91,6 +110,7 @@ def inventory(root, policy):
                 found = by_module.get(target)
                 if found is not None and found != path:
                     edges.add((path, found))
+                add_initializers(target)
 
         def relative(name, level):
             if level == 0:
@@ -179,13 +199,37 @@ def cyclic_groups(owners, edges):
     return tuple(sorted(groups))
 
 
-def paper_shadow_edges(owners, edges):
-    return {edge for edge in edges
-            if owners[edge[0]] in PAPER_OWNERS and owners[edge[1]] == SHADOW_OWNER}
+def paper_reachable_unresolved_neutral(owners, edges, unresolved):
+    """Recognized unresolved imports reachable through any PAPER bridge.
+
+    The strict zero baseline does not claim to recognize all Python
+    reflection. The separate postclose authority guard consumes this same
+    inventory, including package-initializer edges, with no path exceptions.
+    """
+    adjacency = defaultdict(set)
+    for source, target in edges:
+        adjacency[source].add(target)
+    reached = {path for path, owner in owners.items() if owner in PAPER_OWNERS}
+    pending = list(reached)
+    while pending:
+        for target in adjacency[pending.pop()]:
+            if target not in reached:
+                reached.add(target)
+                pending.append(target)
+    return sorted((path, kind, count) for (path, kind), count in unresolved.items()
+                  if path in reached and owners[path] not in PAPER_OWNERS
+                  and kind in {"__import__", "importlib.import_module"})
+
+
+def _exact_path(path):
+    return (isinstance(path, str) and path.endswith(".py")
+            and not any(char in path for char in "*?[]\\")
+            and all(part not in {"", ".", ".."} for part in path.split("/")))
 
 
 def compare(root, policy, *, detail=False):
-    owners, edges, unresolved = inventory(root, policy)
+    initializers = set()
+    owners, edges, unresolved = inventory(root, policy, package_initializers=initializers)
     actual_groups = cyclic_groups(owners, edges)
     actual_cycles = {edge for _, group in actual_groups for edge in group}
     allowed_cycles = {tuple(edge) for item in policy["cycle_debt"] for edge in item["edges"]}
@@ -200,29 +244,31 @@ def compare(root, policy, *, detail=False):
             if (owners.get(path) != "HOST_CONTROL" or not file.is_file()
                     or file.is_symlink() or hashlib.sha256(file.read_bytes()).hexdigest() != expected):
                 control_drift.append(path)
-    actual_paper_shadow = paper_shadow_edges(owners, edges)
-    allowed_paper_shadow = {tuple(item["edge"]) for item in policy["paper_shadow_debt"]}
+    unresolved_neutral = paper_reachable_unresolved_neutral(owners, edges | initializers, unresolved)
     actual_dynamic = {key: count for key, count in unresolved.items()
-                      if owners[key[0]] in PAPER_OWNERS | {SHADOW_OWNER}}
+                      if owners[key[0]] in PROTECTED_OWNERS}
+    protected = {path: owner for path, owner in owners.items() if owner in PROTECTED_OWNERS}
     allowed_dynamic = {(item["path"], item["kind"]): item["count"]
                        for item in policy["engine_dynamic_debt"]}
+    pinned = policy.get("protected_owner_pins", protected)
     issues = {
         "new_cyclic_edges": sorted(actual_cycles - allowed_cycles),
         "inherited_control_blob_drift": sorted(control_drift),
-        "new_paper_shadow_edges": sorted(actual_paper_shadow - allowed_paper_shadow),
+        "paper_reachable_unresolved_neutral_sites": unresolved_neutral,
+        "protected_owner_drift": sorted((path, pinned.get(path), protected.get(path))
+                     for path in set(pinned) | set(protected) if pinned.get(path) != protected.get(path)),
         "new_engine_dynamic_sites": sorted((path, kind, count) for (path, kind), count
                                            in actual_dynamic.items()
                                            if count > allowed_dynamic.get((path, kind), 0)),
         # Retire debt entries in the same reviewed change as their removal;
         # otherwise a reintroduced edge could pass without review.
         "retired_cyclic_edges": sorted(allowed_cycles - actual_cycles),
-        "retired_paper_shadow_edges": sorted(allowed_paper_shadow - actual_paper_shadow),
         "retired_engine_dynamic_sites": sorted((path, kind, count) for (path, kind), count
                                                 in allowed_dynamic.items()
                                                 if count > actual_dynamic.get((path, kind), 0)),
     }
     receipt = {
-        "schema": "rc6.architecture-import-inventory.v1",
+        "schema": "rc6.architecture-import-inventory.v2",
         "scope": "STATIC_FIRST_PARTY_POSSIBLE_IMPORTS_NOT_RUNTIME_CLOSURE",
         "status": "REVIEW_REQUIRED" if any(issues.values()) else "PASS",
         "modules": len(owners),
@@ -237,7 +283,9 @@ def compare(root, policy, *, detail=False):
         "inherited_control_cycle_edges": sum(len(item["edges"]) for item in control_groups),
         "cycle_members": sum(len(group) for group, _ in actual_groups),
         "cyclic_edges": len(actual_cycles),
-        "paper_shadow_edges": len(actual_paper_shadow),
+        "implicit_package_edge_count": len(initializers - edges),
+        "protected_owned_modules": len(protected),
+        "paper_reachable_unresolved_neutral_sites": sum(count for _, _, count in unresolved_neutral),
         "unresolved_dynamic_sites": [
             {"path": path, "kind": kind, "count": count}
             for (path, kind), count in sorted(unresolved.items())
@@ -247,24 +295,36 @@ def compare(root, policy, *, detail=False):
     if detail:
         receipt["module_inventory"] = [{"path": path, "owner": owner} for path, owner in sorted(owners.items())]
         receipt["import_edges"] = sorted(edges)
+        receipt["possible_implicit_package_edges"] = sorted(initializers - edges)
     return receipt
 
 
+def _unique_keys(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError("ARCHITECTURE_DEBT_JSON_KEY_DUPLICATED")
+        values[key] = value
+    return values
+
+
 def load_policy(root):
-    policy = json.loads((Path(root) / POLICY).read_text(encoding="utf-8"))
-    if policy.get("schema") != SCHEMA or any(
-        not isinstance(policy.get(field), str) or not re.fullmatch(r"[0-9a-f]{40}", policy[field])
-        for field in ("baseline_source_sha", "baseline_tree")
-    ):
+    policy = json.loads((Path(root) / POLICY).read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+    required = {"schema", "baseline_source_sha", "baseline_tree", "scope", "ownership_rules",
+                "cycle_debt", "engine_dynamic_debt", "inherited_control_cycle_debt", "protected_owner_pins"}
+    if (not isinstance(policy, dict) or set(policy) != required or policy.get("schema") != SCHEMA
+            or any(not isinstance(policy.get(field), str) or not re.fullmatch(r"[0-9a-f]{40}", policy[field])
+                   for field in ("baseline_source_sha", "baseline_tree"))
+            or not isinstance(policy.get("scope"), str) or not policy["scope"]):
         raise ValueError("ARCHITECTURE_DEBT_SCHEMA")
     ids = []
-    for key in ("ownership_rules", "cycle_debt", "paper_shadow_debt", "engine_dynamic_debt",
-                "inherited_control_cycle_debt"):
-        values = policy.get(key, []) if key == "inherited_control_cycle_debt" else policy[key]
+    for key in ("ownership_rules", "cycle_debt", "engine_dynamic_debt", "inherited_control_cycle_debt"):
+        values = policy[key]
         if not isinstance(values, list):
             raise ValueError("ARCHITECTURE_DEBT_POLICY")
         for item in values:
-            if not item.get("id") or not item.get("reason"):
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]
+                    or not isinstance(item.get("reason"), str) or not item["reason"]):
                 raise ValueError("ARCHITECTURE_DEBT_ID_OR_RATIONALE")
             ids.append(item["id"])
     if len(ids) != len(set(ids)):
@@ -272,38 +332,50 @@ def load_policy(root):
     for rule in policy["ownership_rules"]:
         if (not isinstance(rule.get("owner"), str) or not rule["owner"]
                 or not isinstance(rule.get("patterns"), list) or not rule["patterns"]
+                or type(rule.get("root_only", False)) is not bool
                 or any(not isinstance(pattern, str) or not pattern for pattern in rule["patterns"])):
             raise ValueError("ARCHITECTURE_OWNERSHIP_RULE_INVALID")
+    pinned = policy["protected_owner_pins"]
+    if (not isinstance(pinned, dict)
+            or any(not _exact_path(path) or not isinstance(owner, str) or owner not in PROTECTED_OWNERS or ownership(path, policy) != owner
+                   for path, owner in pinned.items())):
+        raise ValueError("ARCHITECTURE_PROTECTED_OWNER_INVALID")
+
+    def validated_edges(group):
+        members, edges = group.get("members"), group.get("edges")
+        if (not isinstance(members, list) or len(members) < 2
+                or any(not _exact_path(member) for member in members) or len(set(members)) != len(members)
+                or not isinstance(edges, list) or not edges
+                or any(not isinstance(edge, list) or len(edge) != 2
+                       or any(not _exact_path(path) for path in edge) or edge[0] == edge[1] for edge in edges)):
+            raise ValueError("ARCHITECTURE_DEBT_EDGE_INVALID")
+        if {path for edge in edges for path in edge} != set(members):
+            raise ValueError("ARCHITECTURE_CYCLE_DEBT_INVALID")
+        return [tuple(edge) for edge in edges]
+
     all_cycles = []
     for group in policy["cycle_debt"]:
+        all_cycles.extend(validated_edges(group))
+    for group in policy["inherited_control_cycle_debt"]:
+        group_edges = validated_edges(group)
         members = set(group["members"])
-        if len(members) < 2 or any(len(edge) != 2 or not set(edge) <= members for edge in group["edges"]):
-            raise ValueError("ARCHITECTURE_CYCLE_DEBT_INVALID")
-        all_cycles.extend(tuple(edge) for edge in group["edges"])
-    for group in policy.get("inherited_control_cycle_debt", []):
-        members = set(group["members"])
-        fingerprints = group["sha256"]
-        if (group.get("source_sha") != MAIN_CONTROL_SOURCE
-                or group.get("source_tree") != MAIN_CONTROL_TREE
-                or len(members) < 2
+        fingerprints = group.get("sha256")
+        if (group.get("source_sha") != MAIN_CONTROL_SOURCE or group.get("source_tree") != MAIN_CONTROL_TREE
                 or not isinstance(fingerprints, dict) or set(fingerprints) != members
                 or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
                        for value in fingerprints.values())
-                or any(ownership(path, policy) != "HOST_CONTROL" for path in members)
-                or any(len(edge) != 2 or not set(edge) <= members for edge in group["edges"])):
+                or any(ownership(path, policy) != "HOST_CONTROL" for path in members)):
             raise ValueError("ARCHITECTURE_INHERITED_CONTROL_DEBT_INVALID")
-        all_cycles.extend(tuple(edge) for edge in group["edges"])
-    boundaries = [tuple(item["edge"]) for item in policy["paper_shadow_debt"]]
-    dynamics = [(item["path"], item["kind"]) for item in policy["engine_dynamic_debt"]]
-    for edge in all_cycles + boundaries:
-        if len(edge) != 2 or any(not isinstance(path, str) or not path.endswith(".py")
-                                  or any(char in path for char in "*?[]") for path in edge):
-            raise ValueError("ARCHITECTURE_DEBT_EDGE_INVALID")
-    if any(len(items) != len(set(items)) for items in (all_cycles, boundaries, dynamics)):
+        all_cycles.extend(group_edges)
+    dynamics = []
+    for item in policy["engine_dynamic_debt"]:
+        if (not _exact_path(item.get("path")) or ownership(item["path"], policy) not in PROTECTED_OWNERS
+                or item.get("kind") not in {"__import__", "importlib.import_module", "RELATIVE_IMPORT_OUTSIDE_PACKAGE"}
+                or type(item.get("count")) is not int or item["count"] <= 0):
+            raise ValueError("ARCHITECTURE_DYNAMIC_DEBT_INVALID")
+        dynamics.append((item["path"], item["kind"]))
+    if any(len(items) != len(set(items)) for items in (all_cycles, dynamics)):
         raise ValueError("ARCHITECTURE_DEBT_DUPLICATED")
-    if any(type(item.get("count")) is not int or item["count"] <= 0
-           for item in policy["engine_dynamic_debt"]):
-        raise ValueError("ARCHITECTURE_DYNAMIC_DEBT_INVALID")
     return policy
 
 

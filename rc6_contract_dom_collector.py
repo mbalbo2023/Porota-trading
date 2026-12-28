@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """RC6 authenticated PPI DOM Contract Evidence collector.
+Retired CLI under current IOL REST policy. This historical contract describes
+archived receipts only; parser helpers do not authorize browser acquisition.
 
 Read-only/fail-closed contract:
 - uses an existing trusted Chrome profile only;
@@ -116,126 +118,11 @@ def table_snapshot(table) -> dict:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--profile", required=True)
-    ap.add_argument("--output", required=True)
-    ap.add_argument("--routes", default="")
-    ap.add_argument("--chrome", default=os.getenv("POROTA_CHROME_EXECUTABLE", "/usr/bin/google-chrome-stable"))
-    args = ap.parse_args()
-    routes = safe_routes(args.routes)
-    out = {
-        "schema": "POROTA_RC6_PPI_AUTH_DOM_V1",
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "auth_status": "UNKNOWN",
-        "routes": [],
-        "blocked_nonread": [],
-        "real_orders_sent": 0,
-    }
-    target = Path(args.output)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if not Path(args.profile).is_dir():
-        out["auth_status"] = "BLOCKED_AUTH_PROFILE_MISSING"
-        target.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(target, 0o600)
-        return 4
-    try:
-        from playwright.sync_api import sync_playwright
-    except Exception as exc:
-        out["auth_status"] = "BLOCKED_PLAYWRIGHT_UNAVAILABLE"
-        out["error"] = type(exc).__name__
-        target.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(target, 0o600)
-        return 4
-
-    try:
-        with sync_playwright() as pw:
-            ctx = pw.chromium.launch_persistent_context(
-                user_data_dir=args.profile,
-                executable_path=args.chrome,
-                headless=True,
-                locale="es-AR",
-                timezone_id="America/Argentina/Buenos_Aires",
-                viewport={"width": 1440, "height": 1000},
-                args=["--no-sandbox", "--disable-dev-shm-usage"],
-            )
-
-            def guard(route, request):
-                method = request.method.upper()
-                if method in SAFE_METHODS:
-                    return route.continue_()
-                u = urlsplit(request.url)
-                host = u.netloc.lower()
-                path = u.path.rstrip("/") or "/"
-                if host not in PPI_HOSTS:
-                    return route.abort()
-                if method == "POST" and host == "trading.portfoliopersonal.com" and path == "/api/logger":
-                    return route.abort()
-                if method == "POST" and host == "api.portfoliopersonal.com" and path == "/api/v1/zendesk/zendesk-session":
-                    return route.abort()
-                out["blocked_nonread"].append({"method": method, "url": clean_url(request.url)})
-                return route.abort()
-
-            ctx.route("**/*", guard)
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto(TRADING + "/", wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(900)
-            u = urlsplit(page.url)
-            authenticated = (u.netloc == "trading.portfoliopersonal.com"
-                             and "login" not in u.path.lower()
-                             and "logout" not in u.path.lower())
-            if not authenticated:
-                out["auth_status"] = "BLOCKED_AUTH_SESSION_EXPIRED"
-            else:
-                out["auth_status"] = "AUTHENTICATED_TRUSTED_DEVICE"
-                for requested in routes:
-                    item = {
-                        "requested": requested,
-                        "family": ROUTE_FAMILY[requested],
-                        "reached": False,
-                        "url": "",
-                        "tables": [],
-                    }
-                    try:
-                        page.goto(TRADING + requested, wait_until="domcontentloaded", timeout=45000)
-                        page.wait_for_timeout(1500)
-                        pu = urlsplit(page.url)
-                        item["url"] = clean_url(page.url)
-                        item["reached"] = (pu.netloc == "trading.portfoliopersonal.com"
-                                           and "login" not in pu.path.lower())
-                        if item["reached"]:
-                            tables = page.locator("table")
-                            for ti in range(min(tables.count(), 8)):
-                                snap = table_snapshot(tables.nth(ti))
-                                snap["table_index"] = ti
-                                item["tables"].append(snap)
-                    except Exception as exc:
-                        item["error"] = type(exc).__name__
-                    out["routes"].append(item)
-            ctx.close()
-    except Exception as exc:
-        if out["auth_status"] == "UNKNOWN":
-            out["auth_status"] = "BLOCKED_BROWSER_ERROR"
-        out["error"] = type(exc).__name__ + ":" + str(exc)[:240]
-
-    target.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.chmod(target, 0o600)
-    materializable = sum(
-        1 for r in out["routes"] for t in r.get("tables", []) if t.get("materializable")
-    )
-    summary = {
-        "state": out["auth_status"],
-        "routes": len(out["routes"]),
-        "materializable_tables": materializable,
-        "blocked_nonread": len(out["blocked_nonread"]),
-        "real_orders_sent": 0,
-        "capture": str(target),
-    }
-    print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
-    if out["auth_status"] != "AUTHENTICATED_TRUSTED_DEVICE":
-        return 4
-    if out["blocked_nonread"]:
-        return 5
-    return 0
+    # Retired source CLI; original browser implementation is preserved at
+    # Git SHA 9c763a93659d5dd8e11d33af1f7f40ca71ae5251. Parsing helpers are retained for archived evidence.
+    # Deny before inspecting a profile, output path or invoking Playwright.
+    print("POROTA_PPI_HISTORICAL_ENTRYPOINT=RETIRED|automatic_go=NO")
+    return 2
 
 
 if __name__ == "__main__":

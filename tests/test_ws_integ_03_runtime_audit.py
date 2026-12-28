@@ -201,7 +201,8 @@ def test_runtime_route_contract_tracks_frozen_terminal_manifest(monkeypatch):
     by_path={row['path']:row for row in actual['routes']}
     assert by_path['/analisis']['canonical_view']=='analitica/anual'
     assert by_path['/aprendizaje']['canonical_view']=='analitica/contrafactuales'
-    assert 'counterfactual_learning_rc6.json' in by_path['/analitica/contrafactuales']['datasets']
+    assert 'reports/counterfactual_learning.sqlite' in by_path['/analitica/contrafactuales']['datasets']
+    assert 'counterfactual_learning_rc6.json' not in by_path['/analitica/contrafactuales']['datasets']
     assert by_path['/analitica/anual']['canonical_concepts']==['history']
     snapshot = _snapshot()
     snapshot["route_inventory"] = actual
@@ -318,7 +319,7 @@ def test_iol_snapshot_accepts_explicit_source_unavailable_fail_safe(tmp_path, mo
         "fallback_order": audit.IOL_FALLBACK_ORDER,
         "section_states": {"caucion:ARS": "SOURCE_UNAVAILABLE_NO_LKG"},
     }), encoding="utf-8")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     snapshot = audit._iol_snapshot()
     assert snapshot["cache_state"] == "SOURCE_UNAVAILABLE"
     assert snapshot["last_known_good_at"] is None
@@ -334,7 +335,7 @@ def test_iol_snapshot_quarantines_fake_cache_fresh_without_lkg(tmp_path, monkeyp
         "fallback_order": audit.IOL_FALLBACK_ORDER,
         "section_states": {"caucion:ARS": "SOURCE_UNAVAILABLE"},
     }), encoding="utf-8")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     assert audit._iol_snapshot()["effective_cache_state"] == "SOURCE_UNAVAILABLE"
     assert audit._iol_snapshot()["state"] == "AMBER"
 
@@ -353,7 +354,7 @@ def test_iol_live_fresh_requires_guardian_240_second_lkg_contract(
         "fallback_order": audit.IOL_FALLBACK_ORDER,
         "section_states": {"caucion:ARS": "LIVE_FRESH"},
     }), encoding="utf-8")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     monkeypatch.setattr(audit, "_age_seconds", lambda _stamp: age)
     if accepted:
         assert audit._iol_snapshot()["effective_cache_state"] == "LIVE_FRESH"
@@ -373,14 +374,14 @@ def test_iol_live_fresh_rejects_unparseable_or_naive_lkg(tmp_path, monkeypatch, 
         "fallback_order": audit.IOL_FALLBACK_ORDER,
         "section_states": {"caucion:ARS": "LIVE_FRESH"},
     }), encoding="utf-8")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     assert audit._iol_snapshot()["state"] == "AMBER"
     assert audit._iol_snapshot()["effective_cache_state"] == "SOURCE_UNAVAILABLE"
 
 
 def test_deploy_only_missing_iol_cache_is_amber_not_a_fabricated_live_sample(
         tmp_path, monkeypatch):
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     with pytest.raises(RuntimeError, match="IOL_REFERENCE_UNAVAILABLE"):
         audit._iol_snapshot()
     result = audit._iol_snapshot(deploy_only=True)
@@ -481,7 +482,7 @@ def test_iol_live_fresh_rejects_rewritten_cache_with_old_sample(tmp_path, monkey
         "fallback_order": audit.IOL_FALLBACK_ORDER,
         "section_states": {"caucion:ARS": "LIVE_FRESH"},
     }), encoding="utf-8")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     assert audit._iol_snapshot()["state"] == "AMBER"
     assert audit._iol_snapshot()["effective_cache_state"] == "SOURCE_UNAVAILABLE"
 
@@ -495,7 +496,7 @@ def test_iol_historical_cache_stays_explicitly_historical(tmp_path, monkeypatch)
         "fallback_order": audit.IOL_FALLBACK_ORDER,
         "section_states": {"caucion:ARS": "CACHE_STALE"},
     }), encoding="utf-8")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     assert audit._iol_snapshot()["cache_state"] == "CACHE_STALE"
     assert audit._iol_snapshot()["state"] == "AMBER"
 
@@ -516,7 +517,7 @@ def test_iol_optional_availability_does_not_relax_safety_contract(
         "fallback_order": audit.IOL_FALLBACK_ORDER,
     }
     path.write_text(json.dumps({**payload, **change}))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     with pytest.raises(RuntimeError, match="IOL_CONTINUATION_NOT_FAILSAFE|IOL_FALLBACK_ORDER_INVALID"):
         audit._iol_snapshot()
 

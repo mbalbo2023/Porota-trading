@@ -1,4 +1,4 @@
-"""Small strict contracts shared by the SHADOW planners."""
+"""Small strict contracts shared by the observation planners."""
 from datetime import datetime, timezone
 import hashlib
 import json

@@ -19,17 +19,15 @@ from typing import Any
 from cg_paper_workspace import artifact_root, database_path, identity_from_connection
 from rc6_counterfactual_close import materialize, scheduled_due, source_reader, _error as learning_error
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
-from rc6_shadow_profiles import ENTRY_STRATEGIES, evaluate_profiles, frozen_profiles, profile_scope_error, deferred_status
 from rc6_postclose_source_contract import (ART, PENDING as EOD_PENDING,
                                           observe_close_source, postclose_eod_receipt, same_close_source,
                                           verified_current_source)
 from rc6_postclose_review import paper_safety_findings, verified_snapshot_paper_safety
+from rc6_performance.common import number, stamp
 
 DEFAULT_ROOT = Path(os.getenv("RC6_DECISION_EVIDENCE_ROOT", "data/paper_v17/reports"))
 OUTPUT_NAME = "decision_evidence_latest.json"
-COUNTERFACTUAL_NAME = "decision_evidence_counterfactual_latest.json"
 MAX_ROWS = 500
-COUNTERFACTUAL_MAX_BYTES = 1024 * 1024
 LEARNING_RECEIPT_MAX_BYTES = 16 * 1024
 LEARNING_PRODUCERS = ("counterfactual_closure", "monthly_performance", "paper_retrospective", "scalping")
 POSTCLOSE_SNAPSHOT = Path(os.getenv(
@@ -62,49 +60,10 @@ def _sources(payload: dict[str, Any]) -> dict[str, Any]:
     return sources
 
 
-def _profile_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
-    detail = payload.get("inputs_used") if isinstance(payload.get("inputs_used"), dict) else {}
-    decision = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
-    candidate = detail.get("candidate") if isinstance(detail.get("candidate"), dict) else {}
-    hard_safety = detail.get("hard_safety") if isinstance(detail.get("hard_safety"), dict) else {}
-    return {
-        "decision_key": payload.get("decision_key"),
-        "factual": {
-            "decision_key": payload.get("decision_key"),
-            "action": decision.get("final_result"),
-            "score": detail.get("score"),
-            "reason": decision.get("reason"),
-        },
-        "candidate": candidate,
-        "hard_safety": hard_safety,
-    }
-
-
-def _profile_rows(payload: dict[str, Any], *, include_conservative: bool = False) -> list[dict[str, Any]]:
-    if profile_scope_error(payload):
-        return []
-    receipt = frozen_profiles(payload)
-    if receipt is not None:
-        if not receipt:
-            return []
-        return [dict(row, outcome="PENDING") for row in receipt["profiles"].values()]
-    if deferred_status(payload) is not None:
-        return []  # current report must never execute deferred learning
-    result = evaluate_profiles(_profile_snapshot(payload), include_conservative=include_conservative)
-    rows = []
-    for name, profile in result.get("profiles", {}).items():
-        state = "VERIFIED" if name == "BASELINE_CONSERVATIVE_V1" and profile.get("state") == "FACTUAL_REFERENCE" else (
-            "VERIFIED" if profile.get("state") in {"EVALUATED", "HARD_SAFETY_BLOCKED"} else "INSUFFICIENT_EVIDENCE")
-        rows.append({
-            "name": name, "action": profile.get("action"),
-            "state": state, "reason": ", ".join(profile.get("reason_codes") or []),
-            "outcome": "PENDING",
-            **({"effective_thresholds": profile.get("effective_thresholds")} if include_conservative else {}),
-        })
-    return rows
-
-
-def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS) -> dict[str, Any]:
+def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS, as_of: datetime | None = None) -> dict[str, Any]:
+    cutoff = as_of or datetime.now(timezone.utc)
+    if cutoff.tzinfo is None or cutoff.utcoffset() is None:
+        raise SnapshotError("DECISION_TIMEZONE_MISSING")
     limit = max(1, min(int(limit), MAX_ROWS))
     rows = []
     database = database_path()
@@ -122,51 +81,52 @@ def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS) -> dict[s
                   ORDER BY e.captured_at DESC LIMIT ?"""
         for row in conn.execute(sql, (limit,)):
             payload = _safe_json(row["payload_json"])
-            valid = bool(payload) and _canonical_hash(payload) == str(row["payload_sha256"] or "")
+            from rc6_counterfactual_close import _classify, _validate_decision
+            kind, issue = _classify(payload, row)
+            if kind == "DECISION" and not issue:
+                if stamp(row["captured_at"]) > cutoff:
+                    issue = "DECISION_CLOCK_AFTER_REPORT_CUT"
+                else:
+                    _, issue = _validate_decision(payload, row, cutoff)
+            valid = kind == "DECISION" and not issue
             decision = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
             quote = payload.get("quote_used") if isinstance(payload.get("quote_used"), dict) else {}
-            live = None
-            runtime = payload.get("runtime")
-            if valid and (frozen_profiles(payload) is not None or
-                          isinstance(runtime, dict) and runtime.get("clock_mode") == "NATIVE"
-                          and str(runtime.get("strategy_id")) in ENTRY_STRATEGIES):
-                from rc6_counterfactual_close import inspect_live_decision, factual_followup
-                cutoff = datetime.now(timezone.utc)
-                live, error = inspect_live_decision(row, cutoff)
-                # Historical snapshots may support a retrospective comparison,
-                # but cannot skip the same hash, identity and clock checks.
-                valid = bool(live) or error in ("NATIVE_PROFILE_NOT_RECORDED", "DEFERRED_UNTIL_POSTCLOSE")
             identity = {key: quote.get(key) for key in ("asset_class", "market", "currency", "settlement")
                         if valid and quote.get("symbol") and quote.get("symbol") == decision.get("symbol")}
-            outcome = ("PENDING" if not row["paper_status"] else
-                       ("CLOSED:" + str(row["net_pnl"]) if row["paper_status"] == "CLOSED" else str(row["paper_status"])))
-            context = {}
-            if live:
-                followup = factual_followup(conn, payload, cutoff)
-                context = {"native_profile": live["native_profile"], "source_hash": live["source_hash"],
-                           "paper_followup": followup}
-                outcome = ("CLOSED:" + str(followup["net_pnl"]) if followup["state"] == "PAPER_CLOSED"
-                           else followup["state"])
-            elif not valid or profile_scope_error(payload):
-                outcome = "NO_VERIFICADO" if not valid else "NOT_APPLICABLE"
+            outcome = "NO_VERIFICADO"
+            if valid:
+                outcome = row["paper_status"] or "PENDING"
+                if outcome == "CLOSED":
+                    # The current ledger may already include a later closure.
+                    # Never claim its result was known at this report cutoff.
+                    try:
+                        closed_at = stamp(row["closed_at"])
+                        if closed_at < stamp(row["captured_at"]):
+                            outcome = "NO_VERIFICADO"
+                        elif closed_at > cutoff:
+                            outcome = "PENDING"
+                        else:
+                            number(row["net_pnl"])
+                            outcome = "CLOSED:" + str(row["net_pnl"])
+                    except (TypeError, ValueError, OverflowError):
+                        outcome = "NO_VERIFICADO"
             rows.append({
-                "decision_key": row["decision_key"], "symbol": decision.get("symbol"), **identity, **context,
+                "decision_key": row["decision_key"], "symbol": decision.get("symbol"), **identity,
                 "evidence_at": row["captured_at"],
                 "state": "VERIFIED" if valid else "INSUFFICIENT_EVIDENCE",
-                "factual_decision": decision.get("final_result"),
-                "reason": decision.get("reason"),
-                "sources": _sources(payload),
-                "profiles": _profile_rows(payload) if valid else [],
+                "factual_decision": decision.get("final_result") if valid else None,
+                "reason": decision.get("reason") if valid else issue,
+                "sources": _sources(payload) if valid else {},
                 "outcome": outcome,
             })
     counts = {key: sum(item["state"] == key for item in rows)
               for key in ("VERIFIED", "PENDING", "NOT_APPLICABLE", "INSUFFICIENT_EVIDENCE")}
     return {
-        "schema_version": 1, "generated_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 1, "generated_at": cutoff.isoformat(),
         "source": "decision_evidence_snapshots/read-only",
         "decisions": rows, "counts": counts,
         "aggregate": {"decisions_total": len(rows), "source_sample_limit": limit,
-                      "profiles_mode": "SHADOW_DUAL_EVALUATION"},
+                      "profiles_mode": "POSTCLOSE_COUNTERFACTUAL_ONLY"},
         "projection_status": "VERIFIED_PRIVATE_SOURCE", "source_read_method": "INDEXED_READ_ONLY",
         "read_only": True, "real_orders_authorized": False,
     }
@@ -178,56 +138,6 @@ def write(payload: dict[str, Any], *, root: Path | str | None = None) -> Path:
     with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, prefix=".decision-evidence-", suffix=".tmp", delete=False) as handle:
         json.dump(payload, handle, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         handle.write("\n"); handle.flush(); os.fsync(handle.fileno())
-        temporary = Path(handle.name)
-    os.replace(temporary, target)
-    return target
-
-
-def write_counterfactual(payload: dict[str, Any], *, root: Path | str | None = None) -> Path:
-    """Publish a bounded, observational subset of already verified decisions."""
-    decisions = []
-    for row in payload.get("decisions", [])[:100]:
-        if not isinstance(row, dict) or row.get("state") != "VERIFIED":
-            continue
-        decisions.append({
-            "decision_key": row.get("decision_key"), "symbol": row.get("symbol"),
-            **{key: row.get(key) for key in ("asset_class", "market", "currency", "settlement",
-                                             "native_profile", "source_hash", "paper_followup") if key in row},
-            "state": "VERIFIED", "factual_decision": row.get("factual_decision"),
-            "evidence_at": row.get("evidence_at"),
-            "profiles": [{key: profile.get(key) for key in ("name", "state", "action", "reason")}
-                         for profile in row.get("profiles", [])[:3] if isinstance(profile, dict)],
-        })
-    measured = payload.get("projection_status") == "VERIFIED_PRIVATE_SOURCE"
-    source_rows = payload.get("decisions", [])
-    compact = {"schema_version": 2, "compact_projection": True,
-               "generated_at": payload.get("generated_at"),
-               "source": "decision_evidence_snapshots/read-only",
-               "projection_status": payload.get("projection_status"),
-               "projection_reason": payload.get("projection_reason"),
-               "source_error_code": payload.get("source_error_code"),
-               "inspected_decisions": len(source_rows) if measured else None,
-               "sample_truncated": len(source_rows) > 100,
-               "source_sample_limit": (payload.get("aggregate") or {}).get("source_sample_limit"),
-               "verified_in_sample": sum(isinstance(row, dict) and row.get("state") == "VERIFIED"
-                                         for row in source_rows) if measured else None,
-               "postclose_report_status": payload.get("postclose_report_status", "NOT_APPLICABLE"),
-               "postclose_report_reason": payload.get("postclose_report_reason", "NOT_APPLICABLE"),
-               "postclose_paper_safety_findings": payload.get("postclose_paper_safety_findings", []),
-               "postclose_eod_source": payload.get("postclose_eod_source", {"state": "NOT_APPLICABLE"}),
-               "decisions": decisions, "read_only": True, "real_orders_authorized": False}
-    raw = json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
-    while len(raw) > COUNTERFACTUAL_MAX_BYTES and decisions:
-        decisions.pop()
-        compact["sample_truncated"] = True
-        raw = json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
-    if len(raw) > COUNTERFACTUAL_MAX_BYTES:
-        raise ValueError("COUNTERFACTUAL_PUBLICATION_BYTE_BUDGET")
-    reports = Path(root) if root is not None else artifact_root(database_path()) / "reports"
-    target = reports / COUNTERFACTUAL_NAME
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile("wb", dir=target.parent, prefix=".decision-counterfactual-", suffix=".tmp", delete=False) as handle:
-        handle.write(raw); handle.flush(); os.fsync(handle.fileno())
         temporary = Path(handle.name)
     os.replace(temporary, target)
     return target
@@ -253,6 +163,21 @@ def publish(**kwargs) -> dict[str, Any]:
     source_at = kwargs.pop("source_at", None)
     scheduled = bool(kwargs.pop("scheduled", False))
     snapshot_path = Path(kwargs.pop("snapshot_path", POSTCLOSE_SNAPSHOT))
+    if postclose:
+        # Resolve the actual native observation cut first. Every factual
+        # report and retrospective below must use that same knowledge clock;
+        # an explicit historical cut must never be upgraded to wall time.
+        requested_cut = kwargs.get("as_of")
+        if source_at is not None and requested_cut is not None and source_at != requested_cut:
+            raise SnapshotError("POSTCLOSE_REPORT_CUTOFF_MISMATCH")
+        explicit_cut = source_at if source_at is not None else requested_cut
+        at = explicit_cut if explicit_cut is not None else datetime.now(timezone.utc)
+        if at.tzinfo is None or at.utcoffset() is None:
+            raise SnapshotError("DECISION_TIMEZONE_MISSING")
+        at, source = observe_close_source(
+            at, lambda cut: postclose_eod_receipt(cut, db_path=kwargs.get("db_path")),
+            None if explicit_cut is not None else lambda: datetime.now(timezone.utc))
+        kwargs["as_of"] = at
     try:
         payload = build(**kwargs)
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -262,11 +187,11 @@ def publish(**kwargs) -> dict[str, Any]:
         # to call the report VERIFIED or stop healthy PAPER runtime.
         payload = {
             "schema_version": 1,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": at.isoformat(),
             "source": "decision_evidence_snapshots/read-only",
             "decisions": [], "counts": {},
             "aggregate": {"decisions_total": 0,
-                          "profiles_mode": "SHADOW_DUAL_EVALUATION"},
+                          "profiles_mode": "POSTCLOSE_COUNTERFACTUAL_ONLY"},
             "projection_status": "NO_VERIFICADO",
             "projection_reason": "PAPER_PRIVATE_SOURCE_UNAVAILABLE",
             "source_error_code": (str(exc) if isinstance(exc, SnapshotError)
@@ -275,10 +200,6 @@ def publish(**kwargs) -> dict[str, Any]:
             "read_only": True, "real_orders_authorized": False,
         }
     if postclose:
-        at = source_at or datetime.now(timezone.utc)
-        at, source = observe_close_source(
-            at, lambda cut: postclose_eod_receipt(cut, db_path=kwargs.get("db_path")),
-            None if source_at is not None else lambda: datetime.now(timezone.utc))
         # A newly arrived receipt cannot retroactively certify an earlier
         # provisional snapshot: all three reports must agree on the session.
         snapshot_ready = False
@@ -317,8 +238,8 @@ def publish(**kwargs) -> dict[str, Any]:
             payload["postclose_report_status"] = EOD_PENDING
             payload["postclose_report_reason"] = "POSTCLOSE_EOD_OR_SNAPSHOT_PENDING"
         try:
-            options = {"scheduled": True} if scheduled else {}
-            closure = materialize(at=at, db_path=kwargs.get("db_path"), root=root, snapshot_red=snapshot_paper_red, **options)
+            closure = materialize(at=at, db_path=kwargs.get("db_path"), root=root,
+                                  snapshot_red=snapshot_paper_red, scheduled=scheduled)
             payload["counterfactual_closure"] = {
                 key: closure[key] for key in ("session", "revision", "inspected", "decisions", "auxiliary",
                                                "completed_at", "manifest", "rules", "release_sha")}
@@ -364,7 +285,6 @@ def publish(**kwargs) -> dict[str, Any]:
         payload["learning_production_state"] = ("BLOCKED" if "BLOCKED" in states else
             "COMPLETE" if all(state in {"COMPLETE", "OBSERVED", "NOT_APPLICABLE"} for state in states) else "PARTIAL")
     write(payload, root=root)
-    write_counterfactual(payload, root=root)
     return payload
 
 

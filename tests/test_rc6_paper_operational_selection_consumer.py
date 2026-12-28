@@ -65,7 +65,7 @@ def root(tmp_path, monkeypatch):
 
 
 def test_selection_accepts_exact_operational_proof_and_no_shadow_fallback(root):
-    from rc6_shadow_runtime.persistence import EvidenceFiles
+    from rc6_paper_evidence_files import EvidenceFiles
     # Same neutral serialized file format as the producer, but distinct root.
     shadow = root.parent/"dynamic-shadow"
     with EvidenceFiles(shadow) as files:
@@ -171,7 +171,7 @@ def test_scalping_priority_is_exact_measured_observation_only(fault):
 def test_reader_integration_recomputes_local_capacity_and_never_reads_shadow(root, monkeypatch):
     from cg_paper_workspace import artifact_root, mark_new_database
     from rc6_paper_selection_reader import paper_selection_source_identity
-    from rc6_shadow_runtime import persistence
+    import builtins
 
     database = root.parent/"observer.sqlite"
     with sqlite3.connect(database) as connection:
@@ -181,14 +181,18 @@ def test_reader_integration_recomputes_local_capacity_and_never_reads_shadow(roo
         source = paper_selection_source_identity(database, connection)
     actual_root = artifact_root(database)/DIRECTORY
     current = capacity()
-    base = {**current, "status": "SHADOW_RECOMMENDATION", "mode": "SHADOW", "shared_global_slots": 1,
+    base = {**current, "status": CAPACITY_STATUS, "mode": "PRODUCTION_PAPER", "shared_global_slots": 1,
             "slots_by_endpoint": {"current": 1}}
     cycles = [{"finished_at": (AT-timedelta(seconds=20)).isoformat()}]
     monkeypatch.setattr(cap, "read_cycles", lambda connection, through, release: cycles if release == [SHA,TREE] else [])
     monkeypatch.setattr(cap, "paper_capacity", lambda *args, **kwargs: current)
     monkeypatch.setattr(cap, "safe_iol_capacity", lambda *args, **kwargs: base)
-    monkeypatch.setattr(persistence, "read_live_selection",
-                        lambda *args, **kwargs: pytest.fail("PAPER attempted SHADOW dependency"))
+    import_original = builtins.__import__
+    def guard(name, *args, **kwargs):
+        if name.startswith("rc6_shadow_runtime"):
+            pytest.fail("PAPER attempted retired dependency")
+        return import_original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", guard)
     metrics = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED"}
     store = SimpleNamespace(path=database)
     held, empty = cap.read_paper_selection(store, metrics, as_of=AT, budget={})
@@ -255,3 +259,22 @@ def test_cycle_scope_uses_exact_current_release_even_without_legacy_bound_dispat
         assert cap.safe_iol_capacity(current, as_of=AT)["safe_limit"] == 0
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("rows", [
+    [(1, "PRODUCTION_PAPER", 0.0)],
+    [(1.0, "PRODUCTION_PAPER", 0)],
+    [(1, "PRODUCTION_PAPER", 0), (1, "PRODUCTION_PAPER", 5)],
+    [(1, "PRODUCTION_PAPER", 0), (2, "PRODUCTION_PAPER", 5)],
+    [(2, "PRODUCTION_PAPER", 0)],
+])
+def test_selection_consumer_requires_exact_ledger_zero(tmp_path, rows):
+    from cg_paper_workspace import mark_new_database
+    from rc6_paper_selection_reader import paper_selection_source_identity
+    path = tmp_path / "paper.db"
+    with sqlite3.connect(path) as db:
+        mark_new_database(db)
+        db.execute("CREATE TABLE observer_state(id, mode, real_orders_sent)")
+        db.executemany("INSERT INTO observer_state VALUES(?,?,?)", rows)
+        with pytest.raises(ValueError, match="^PAPER_SELECTION_RUNTIME_UNVERIFIED$"):
+            paper_selection_source_identity(path, db)

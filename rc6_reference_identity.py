@@ -14,7 +14,9 @@ from iol_rest_readonly_rc6 import CURRENCIES, SYMBOL
 from rc6_iol_market_data import MARKETS, TERMS
 from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
 
-REFERENCE_STATUSES = {"AVAILABLE", "STALE", "OBSERVED_SHADOW"}
+from rc6_reference_observation_status import REFERENCE_READ_STATES, CURRENT_REFERENCE_READ_STATES
+
+REFERENCE_STATUSES = frozenset(REFERENCE_READ_STATES)
 COMPLEMENTS = {"IOL_COMPLEMENTARY", "BYMA_PUBLIC_COMPLEMENTARY"}
 MISSING = {"", "UNKNOWN", "NO_VERIFICADO", None}
 DOLLAR_VENUES = {"USD_MEP", "USD_CCL"}
@@ -121,7 +123,7 @@ def _corroborated(connection, now, inventory, references, groups):
     other_markets = {r[0] for r in inventory if r[1] == "OPCIONES" and r[2] != "BYMA"
                      and r[2] not in MISSING and r[5] in REFERENCE_STATUSES}
     for row in inventory:
-        if row[5] not in {"AVAILABLE", "OBSERVED_SHADOW"} or row[6] not in COMPLEMENTS or row[3] not in MISSING:
+        if row[5] not in CURRENT_REFERENCE_READ_STATES or row[6] not in COMPLEMENTS or row[3] not in MISSING:
             continue
         symbol, family, market, _, term = row[:5]
         option = family == "OPCIONES" and row[6] == "IOL_COMPLEMENTARY" and market in MISSING

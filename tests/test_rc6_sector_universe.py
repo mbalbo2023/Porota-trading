@@ -269,7 +269,7 @@ def test_new_batch_uses_own_clock_for_exact_and_native_variants(catalog):
         exact = policy._candidate_mapping(current, key)["source_identity"]
         reason, _ = _contract_block(exact, {}, None, {}, None, None)
         assert reason == ("FI_MODEL_REFERENCE_UNAVAILABLE" if key["currency"] == "ARS"
-                          else "FI_SHADOW_NATIVE_QUOTE_ONLY")
+                          else "FI_MODEL_NATIVE_QUOTE_ONLY")
 
 
 def test_new_sector_requires_identity_and_cannot_relabel_a_closed_fund(catalog):

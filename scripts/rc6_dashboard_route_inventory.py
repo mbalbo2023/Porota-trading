@@ -42,10 +42,6 @@ ROUTE_CONCEPTS: dict[str, tuple[list[str], list[str], str]] = {
     "/salud": (["runtime", "iol_current", "timers"], ["observer_state", "api_health", "source_sync", "IOL section cache"], "salud de fuentes"),
     "/health": (["runtime"], ["observer_state"], "health probe"),
     "/sistema": (["runtime", "timers", "readiness", "caucion"], ["observer_state", "systemd snapshot", "candidate_identity_v2", "paper_cauciones"], "sistema e introspección"),
-    "/validacion": (["validation_campaign", "safety", "history", "iol_current"],
-                    ["validation_milestones_rc6.json", "validation_campaign_rc6.jsonl",
-                     "operational daily PAPER evidence", "Action 4 published audit", "IOL SHADOW view"],
-                    "Validación > Camino a Producción M0–M11"),
     "/riesgo": (["runtime", "safety"], ["observer_state", "trade_gate_evaluations", "risk ledgers"], "riesgo"),
     "/observacion": (["runtime", "catalog"], ["observer_state", "financial_instrument_catalog", "market_snapshots"], "observación"),
     "/informacion-financiera": (["history"], ["official_source_evidence", "financial snapshots"], "información financiera"),
@@ -107,25 +103,20 @@ def classify(path: str) -> tuple[list[str], list[str], str, str]:
 
 
 TERMINAL_DATASETS = {
-    "inicio": (["runtime", "safety"], ["observer_state", "paper_equity_by_currency", "paper_daily_risk", "paper_positions", "committed SHADOW generation adapter"]),
-    "en-vivo": (["runtime", "strategy_eligibility", "readiness"], ["observer_state", "candidate_identity_v2", "paper_positions", "paper_decisions", "decision_evidence_snapshots", "trade_gate_evaluations", "committed SHADOW generation adapter"]),
-    "trading": (["readiness", "strategy_eligibility", "contract"], ["candidate_identity_v2", "financial_instrument_catalog", "contract_evidence_v2_current", "committed SHADOW generation adapter"]),
-    "universo": (["readiness", "strategy_eligibility", "catalog"], ["candidate_identity_v2", "financial_instrument_catalog", "committed SHADOW generation adapter"]),
+    "inicio": (["runtime", "safety"], ["observer_state", "paper_equity_by_currency", "paper_daily_risk", "paper_positions", "PAPER selection receipts"]),
+    "en-vivo": (["runtime", "strategy_eligibility", "readiness"], ["observer_state", "candidate_identity_v2", "paper_positions", "paper_decisions", "decision_evidence_snapshots", "trade_gate_evaluations", "PAPER selection receipts"]),
+    "trading": (["readiness", "strategy_eligibility", "contract"], ["candidate_identity_v2", "financial_instrument_catalog", "contract_evidence_v2_current", "PAPER selection receipts"]),
+    "universo": (["readiness", "strategy_eligibility", "catalog"], ["candidate_identity_v2", "financial_instrument_catalog", "PAPER selection receipts"]),
     "instrumentos": (["catalog", "readiness", "contract"], ["financial_instrument_catalog", "candidate_identity_v2", "contract_evidence_v2_current", "contract_evidence_v2_snapshots", "market_snapshots"]),
-    "riesgo": (["runtime", "safety"], ["paper_daily_risk", "paper_equity_by_currency", "paper_positions", "paper_exit_intents", "committed SHADOW generation adapter"]),
-    "analitica": (["history", "learning_history"], ["paper_positions", "history_canonical_v2", "production_history", "report_registry", "committed SHADOW generation adapter"]),
-    "sistema": (["runtime", "timers"], ["observer_state", "api_health", "canonical worker states", "systemd snapshot", "bounded sanitized log snapshot", "non-secret configuration allowlist", "committed SHADOW generation adapter"]),
+    "riesgo": (["runtime", "safety"], ["paper_daily_risk", "paper_equity_by_currency", "paper_positions", "paper_exit_intents", "PAPER selection receipts"]),
+    "analitica": (["history", "learning_history"], ["paper_positions", "history_canonical_v2", "production_history", "report_registry", "PAPER selection receipts"]),
+    "sistema": (["runtime", "timers"], ["observer_state", "api_health", "canonical worker states", "systemd snapshot", "bounded sanitized log snapshot", "non-secret configuration allowlist", "PAPER selection receipts"]),
 }
 
 TERMINAL_VIEW_DATASETS = {
-    ('sistema','validacion'): (['validation_campaign','safety','learning_history'],
-                             ['validation_milestones_rc6.json','validation_campaign_rc6.jsonl (proyección)',
-                              'rc6_action4_auditoria_latest.json','iol_shadow_latest.json']),
     ('analitica','anual'): (['history'],['history_canonical_v2','production_history (selector only)']),
-    ('analitica','contrafactuales'): (['learning_history','validation_campaign','safety'],['counterfactual_learning_rc6.json',
-        'decision_evidence_latest.json','trade_gate_evaluations','paper_positions',
-        'committed historical economic_exit_lab','validation_milestones_rc6.json',
-        'validation_campaign_rc6.jsonl (proyección)']),
+    ('analitica','contrafactuales'): (['learning_history','safety'],[
+        'reports/counterfactual_learning.sqlite','trade_gate_evaluations','paper_positions']),
 }
 
 
@@ -152,8 +143,7 @@ def inventory() -> dict[str, Any]:
             "stale_unknown_semantics": ("VISIBLE_EXPLICIT; no se promueve a LIVE/READY"
                                         if kind != "FRAMEWORK" else "NOT_APPLICABLE"),
             "navigation": "Enlaces sin token; menú canónico y Arriba" if kind == "VISIBLE_SURFACE" else "NOT_APPLICABLE",
-            "pagination": ("12 hitos M0–M11 visibles; actividad diaria acotada a 10 jornadas" if route.path in {"/validacion", "/sistema/validacion"}
-                           else "Contrafácticos paginados; 12 hitos M0–M11 y hasta 10 jornadas" if route.path in {"/aprendizaje", "/analitica/contrafactuales"}
+            "pagination": ("Contrafácticos de cierre paginados" if route.path in {"/aprendizaje", "/analitica/contrafactuales"}
                            else "Máximo 10 filas visibles + Mostrar más" if kind == "VISIBLE_SURFACE"
                            else "Paginación/limit del contrato API"),
             "accessibility": "ARIA + foco + texto además de color + Voice Access" if kind == "VISIBLE_SURFACE" else "JSON/HTTP",

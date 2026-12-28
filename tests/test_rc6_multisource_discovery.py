@@ -34,7 +34,7 @@ def test_catalog_rotation_does_not_spend_a_turn_on_weekends_or_byma_holidays():
 
 
 def test_complementary_discovery_includes_family_reference_and_fci(tmp_path: Path):
-    (tmp_path/"iol_shadow_latest.json").write_text(json.dumps({"symbols":[]}),encoding="utf-8")
+    (tmp_path/"iol_observation_latest.json").write_text(json.dumps({"symbols":[]}),encoding="utf-8")
     (tmp_path/"rc6_public_sources_latest.json").write_text(json.dumps({"sources":[]}),encoding="utf-8")
     (tmp_path/"iol_family_reference_latest.json").write_text(json.dumps({
       "records":[{"ticker":"GD30","instrument_type":"BONOS","market":"BCBA","currency":"ARS","settlement":"T1",
@@ -90,7 +90,7 @@ def test_exact_iol_option_identity_still_does_not_supply_adjustment_contract(tmp
 
 
 def test_iol_shadow_propagates_provider_timestamp_for_freshness(tmp_path: Path):
-    (tmp_path/"iol_shadow_latest.json").write_text(json.dumps({
+    (tmp_path/"iol_observation_latest.json").write_text(json.dumps({
       "refreshed_at":"2026-09-25T21:00:00+00:00",
       "symbols":[{
         "symbol":"AAPL","state":"READY","asset_type":"CEDEARS","market":"BCBA","currency":"ARS","term":"t1",
@@ -107,7 +107,7 @@ def test_iol_shadow_propagates_provider_timestamp_for_freshness(tmp_path: Path):
 
 
 def test_discovery_keeps_iol_then_byma_instead_of_collapsing_one_winner(tmp_path: Path):
-    (tmp_path/"iol_shadow_latest.json").write_text(json.dumps({
+    (tmp_path/"iol_observation_latest.json").write_text(json.dumps({
       "refreshed_at":"2026-09-25T21:00:00+00:00",
       "symbols":[{
         "symbol":"AAPL","state":"READY","asset_type":"CEDEARS","market":"BCBA","currency":"ARS","term":"t1",
@@ -131,7 +131,7 @@ def test_discovery_keeps_iol_then_byma_instead_of_collapsing_one_winner(tmp_path
 
 
 def test_byma_provider_timestamp_has_precedence_over_capture_timestamp(tmp_path: Path):
-    (tmp_path/"iol_shadow_latest.json").write_text('{"symbols":[]}',encoding="utf-8")
+    (tmp_path/"iol_observation_latest.json").write_text('{"symbols":[]}',encoding="utf-8")
     (tmp_path/"iol_family_reference_latest.json").write_text("{}",encoding="utf-8")
     (tmp_path/"rc6_public_sources_latest.json").write_text(json.dumps({
       "collected_at":"2026-09-25T21:00:15+00:00",

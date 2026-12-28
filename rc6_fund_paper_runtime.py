@@ -5,6 +5,7 @@ simulation assumptions. An explicitly supplied external class mandate retains
 its signed settlement path. Local simulation never claims a broker payment.
 """
 from __future__ import annotations
+from rc6_iol_observation_paths import observation_root
 
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -71,7 +72,7 @@ def _authority():
 
 
 def _reference(store):
-    root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(store.path).parent.parent / "market"))
+    root = observation_root(Path(store.path).parent.parent / "market")
     path = root / "iol_family_reference_latest.json"
     try:
         data, info = _read(path, MAX_REFERENCE)

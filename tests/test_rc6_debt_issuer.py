@@ -10,7 +10,8 @@ import pytest
 
 from rc6_fixed_income_paper_model import decide, nominal_terms, strategy_inputs
 import rc6_fixed_income_paper_issuer as native_issuer
-from rc6_shadow_runtime import debt_execution as debt, debt_issuer as issuer
+import rc6_fixed_income_paper_contract as debt
+import rc6_fixed_income_paper_issuer as issuer
 from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway
 from tests.test_rc6_native_fixed_income_paper_model import AT, contract, current_quote, model_env
 
@@ -27,10 +28,6 @@ def _native(symbol, at=CHECK):
     return nominal_terms(key, contract(*key[:2]), at, snapshot={})
 
 
-def _cases(at):
-    keys = debt._coverage(debt.SUPPLEMENT_FILE, debt.SUPPLEMENT_SHA256)
-    return {case["instrument"]: case for case in debt.evaluate({}, at) if
-            case["basis"] == debt.OBSERVED and tuple(case["detail"]["identity"]) in keys}
 
 
 def test_releases_are_separate_immutable_and_time_bounded():
@@ -45,25 +42,8 @@ def test_releases_are_separate_immutable_and_time_bounded():
         assert debt._coverage_at(observed)[key] == row
         assert key in issuer._registry()
     # The 11 December session must not receive the weekend's contract results.
-    assert not _cases(datetime(2026, 12, 11, 17, tzinfo=timezone.utc))
 
 
-def test_each_reviewed_identity_and_the_aggregate_reconcile_without_cash():
-    rows = _cases(CHECK)
-    assert len(rows) == 57
-    assert Counter(row["detail"]["investment_review"]["status"] for row in rows.values()) == {
-        "PROVIDER_ONLY": 19, "PARTIAL_CHECK": 7, "CONTRADICTION": 11,
-        "TREASURY_PAYMENT_ONLY": 1, "MISSING": 19}
-    for row in rows.values():
-        assert row["state"] == "HOLD" and not row["events"]
-        review = row["detail"]["investment_review"]
-        assert not review["entry_authority"] and not review["coupon_cash_booked"]
-        assert review["quote_currency"] == row["currency"] == "ARS"
-        assert debt._source_date(review["known_at"]) <= CHECK
-        assert review["hold_reason"] == row["reason"] and review["risk"]
-        if review["status"] == "CONTRADICTION":
-            assert not row["detail"]["projected_payment"] and not row["detail"]["model_tir_at_reference"]
-            assert review["sources"] and review["comparison"]["expected"] != review["comparison"]["observed"]
 
 
 @pytest.mark.parametrize("symbol,reason", [
@@ -76,11 +56,9 @@ def test_each_reviewed_identity_and_the_aggregate_reconcile_without_cash():
 def test_two_matching_provider_receipts_cannot_override_a_contradiction(symbol, reason):
     key = _identity(symbol)
     known = debt._source_date(issuer._registry()[key]["known_at"])
-    assert native_issuer.IssuerConflict is not issuer.IssuerConflict
     assert _native(symbol, known - timedelta(microseconds=1))["flows"]
-    with pytest.raises(native_issuer.IssuerConflict, match="FI_SHADOW_ISSUER_" + reason):
+    with pytest.raises(native_issuer.IssuerConflict, match="FI_MODEL_ISSUER_" + reason):
         _native(symbol, known)
-    assert _cases(CHECK)[symbol]["reason"] == "FI_SHADOW_ISSUER_" + reason
 
 
 def test_day_counts_bullet_stub_and_declining_balance_use_decimal():
@@ -95,7 +73,6 @@ def test_day_counts_bullet_stub_and_declining_balance_use_decimal():
     assert payments("YM42O")["2029-03-02"] == 1 + Decimal(".07") * 90 / 365
     # The unconfirmed monthly scenario must not be exposed as an issuer amount.
     assert payments("PLC2O")["2030-01-27"] == Decimal("1.01875")
-    assert _cases(CHECK)["PLC2O"]["detail"]["investment_review"]["next_payment_per_vn"] is None
 
 
 def test_payment_isolated_from_quote_and_execution():
@@ -105,11 +82,8 @@ def test_payment_isolated_from_quote_and_execution():
     result = issuer.single_payment(key, CHECK)
     assert result["days_30_360"] == 116 and not result["entry_authority"]
     assert abs(result["final_per_vn"] - Decimal("1.08367620173136")) < Decimal("1e-14")
-    with pytest.raises(ValueError, match="FI_SHADOW_PROVIDER_QUOTE_UNIT_UNAVAILABLE"):
+    with pytest.raises(ValueError, match="FI_MODEL_PROVIDER_QUOTE_UNIT_UNAVAILABLE"):
         _native("S26F7")
-    review = _cases(CHECK)["S26F7"]["detail"]["investment_review"]
-    assert review["status"] == "TREASURY_PAYMENT_ONLY" and review["next_payment_date"] == "2027-02-26"
-    assert review["payment_currency"] == "ARS" and not review["coupon_cash_booked"]
 
 
 @pytest.mark.parametrize("symbol", ["T15E7", "T30J7", "T30A7", "BACGO", "BACHO", "BDC36", "PLC4O"])
@@ -151,7 +125,7 @@ def test_dollar_spread_requires_authenticated_series_and_never_imports_ars(
         quote = current_quote(server, client, http, spec, AT)
     inputs = strategy_inputs(None, quote, AT)
     side, score, reason, facts = decide(quote, None, AT, inputs)
-    assert side == "HOLD" and score == 0 and reason == "FI_SHADOW_NATIVE_QUOTE_ONLY"
+    assert side == "HOLD" and score == 0 and reason == "FI_MODEL_NATIVE_QUOTE_ONLY"
     review = facts["investment_review"]
     assert review["quote_currency"] == currency and review["payment_currency"] is None
     assert Decimal(review["spread_bps"]) >= 0 and not review["entry_authority"]

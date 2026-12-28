@@ -23,13 +23,13 @@ def test_scheduler_siempre_activo_contiene_todas_las_tareas():
         "maintenance_weekly_report",
         "maintenance_news_scan",
         "maintenance_action4_audit",
-        "maintenance_validation_projection",
         "maintenance_preopen_freshness_audit",
     }
     assert ids.isdisjoint({
         "maintenance_historical_refresh",
         "maintenance_historical_catchup",
         "maintenance_historical_startup_catchup",
+        "maintenance_validation_projection",
     })
 
 
@@ -66,3 +66,10 @@ def test_motor_no_duplica_mantenimientos():
 
 def test_ejecutor_rechaza_tareas_desconocidas():
     assert az_maintenance_job.main(["no_existe"]) == 2
+
+
+def test_retired_validation_projection_is_never_admitted_by_maintenance_executor(monkeypatch):
+    import pytest
+    monkeypatch.setattr(az_maintenance_job, "run", lambda _: pytest.fail("retired job reached executor"))
+    assert "validation_projection" not in az_maintenance_job.VALID_JOBS
+    assert az_maintenance_job.main(["validation_projection"]) == 2

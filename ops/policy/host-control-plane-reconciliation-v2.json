@@ -4,7 +4,7 @@
   "decision_basis": [
     "Deploy V2 host lifecycle policy is authoritative for every Git-tracked RC6 service/timer",
     "No systemd unit may rely on residual host state or the legacy deploy workflow for lifecycle decisions",
-    "Current RC6 PAPER/SHADOW universe is expanded across financial families; source/evidence gaps remain fail-closed per instrument",
+    "Current RC6 PAPER universe is expanded across financial families; source/evidence gaps remain fail-closed per instrument",
     "scripts/rc6_full_universe_evidence.py covers every AVAILABLE catalog identity and marks missing/stale evidence explicitly",
     "A3 historical background is a read-only source for FUTUROS/OPCIONES and never participates in real-order routing",
     "tests/test_rc6_postclose_history_quarantine.py applies to the legacy postclose history timer, not to A3 background history",
@@ -239,21 +239,21 @@
       "remove_on_deploy": false,
       "reason": "Active scheduled RC6 introspection collection"
     },
-    "systemd/porota-iol-shadow-collector-rc6.service": {
+    "systemd/porota-iol-observation-rc6.service": {
       "role": "ACTIVE_SERVICE",
       "install": true,
       "enabled": null,
       "active": null,
       "remove_on_deploy": false,
-      "reason": "Read-only IOL shadow collector; no real-order route"
+      "reason": "Factual read-only IOL observations; no real-order route"
     },
-    "systemd/porota-iol-shadow-collector-rc6.timer": {
+    "systemd/porota-iol-observation-rc6.timer": {
       "role": "ACTIVE_TIMER",
       "install": true,
       "enabled": true,
       "active": true,
       "remove_on_deploy": false,
-      "reason": "Active market-hours read-only IOL shadow schedule"
+      "reason": "Single active factual IOL observation schedule"
     },
     "ops/systemd/porota-rc6-candle-inmarket-verify.service": {
       "role": "ACTIVE_SERVICE",
@@ -422,6 +422,10 @@
       "reason": "Private snapshot service explicitly reported active/enabled by PR #107 isolated deployment."
     }
   },
+  "retired_observation_unit_masks": [
+    "porota-iol-shadow-collector-rc6.service",
+    "porota-iol-shadow-collector-rc6.timer"
+  ],
   "legacy_retire_units": [
     "porota-contract-evidence-weekend-backfill-rc6.service",
     "porota-scheduler-export-hf6.service"

@@ -1,6 +1,7 @@
 """One-time baseline #322 bridge; source-only, no host/remote requests."""
 from copy import deepcopy
 import base64
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -388,16 +389,24 @@ class SourceBridgeControlTests(unittest.TestCase):
         with patch.object(hold.subprocess, "check_output", return_value="f" * 40 + "\n"):
             self.assertEqual(hold.authorize(root, "inspect", "refs/heads/main",
                                             g.OWNER, g.OWNER, base), "HOLD_LEGACY_CONTROL_SOURCE")
-        workflow = yaml.load((root / ".github/workflows/porota-rootless-host.yml").read_text(),
+        workflow = yaml.load((root / ".github/workflows/porota-rootless-host-production.yml").read_text(),
                              Loader=yaml.BaseLoader)
         steps = workflow["jobs"]["host"]["steps"]
         admission = next(i for i, s in enumerate(steps) if s.get("id") == "legacy_admission")
         privileged = [i for i, s in enumerate(steps) if any(
             "secrets." in str(v) for v in s.get("env", {}).values())]
         self.assertTrue(privileged and admission < min(privileged))
-        rescue = next(s for s in steps if s["name"].startswith("Resolve uncertain"))
-        self.assertIn("steps.legacy_admission.outputs.allowed == 'true'", rescue["if"])
-        self.assertIn("steps.host_operation.outcome == 'failure'", rescue["if"])
+        # Source-bridge HOLD now has no historical rescue producer. The
+        # admission ordering remains mandatory, and any future attempt to add
+        # the withdrawn mutation or enable the host job must fail this check.
+        self.assertEqual(workflow["jobs"]["host"]["if"], "false")
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["operation"]["options"],
+                         ["inspect", "prepare", "config_parent_repair"])
+        host_step = next(s for s in steps if s.get("id") == "host_operation")
+        self.assertIn('[[ "$OPERATION" == inspect || "$OPERATION" == prepare || "$OPERATION" == config_parent_repair ]]',
+                      host_step["run"])
+        self.assertFalse(any("Resolve uncertain" in s.get("name", "") for s in steps))
+        self.assertFalse(any("cold_recover" in str(s.get("run", "")) for s in steps))
 
     def test_exact_inventory_covers_94_and_rejects_missing_or_duplicate(self):
         import json
@@ -574,6 +583,7 @@ class SourceBridgeControlTests(unittest.TestCase):
 
     def test_dual_suite_repin_uses_durable_origins_and_preserves_partition(self):
         from scripts import rc6_dual_suite_plan as dual
+        from scripts import rc6_main_ci_scope as scope
         root = Path(__file__).resolve().parents[1]
         plan = dual.strict_json((root / dual.POLICY).read_bytes())
         historical = {row["path"]: row["source_blob"] for row in plan["source_inventory"]}
@@ -593,9 +603,19 @@ class SourceBridgeControlTests(unittest.TestCase):
         self.assertEqual(dual.PRODUCT, "f7cdd37b0c8d73d7ad56a4572742714acb1141d3")
         self.assertEqual(dual.COMPACT, "825e0de344424d472569d41fbe764f8a823b77af")
         self.assertEqual(dual.SOURCE, "9c763a93659d5dd8e11d33af1f7f40ca71ae5251")
+        # This test mocks the Git tree origins. Mock the exact immutable blob
+        # reads too, not JSON bytes from the previous-plan Git stub. Real
+        # two-sided mixed-source pins are independently tested against history.
+        fixture_blobs = {row["source_blob"]: (root / row["path"]).read_bytes()
+                         for row in plan["source_inventory"] if row["historical_exact_nodes"]}
+        fixture_pins = {row["path"]: (digest, digest)
+                        for row in plan["source_inventory"] if row["historical_exact_nodes"]
+                        for digest in [hashlib.sha256(fixture_blobs[row["source_blob"]]).hexdigest()]}
         def regenerate(prior):
             with patch.object(dual, "_tree", side_effect=lambda _, sha, tree: origins[(sha, tree)]) as trees, \
                     patch.object(dual, "_git", return_value=json.dumps(prior).encode()) as git, \
+                    patch.object(dual, "_blob", side_effect=lambda _, sha: fixture_blobs[sha]), \
+                    patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", fixture_pins), \
                     patch.object(dual, "PREVIOUS_PLAN_SHA256", dual.canonical_digest(prior)), \
                     patch.object(dual, "_source_bound_plan", return_value=plan):
                 result = dual.build_plan(root)
@@ -654,9 +674,25 @@ class SourceBridgeControlTests(unittest.TestCase):
         if "post_bridge_compaction" in manifest:
             receipt = authority.verify(root)
             self.assertEqual(receipt["stage"], "SOURCE_BRIDGE_HOLD")
-            self.assertEqual(receipt["catalog_size"], 7)
+            self.assertEqual(receipt["catalog_size"], 9)
             self.assertEqual(receipt["compacted"], 29)
-            self.assertEqual(paths, {".github/workflows/" + name for name in authority.COMPACT_CATALOG})
+            self.assertEqual(len(authority.COMPACT_CATALOG), 7)
+            # Historical names remain pinned in COMPACT_CATALOG. Assert the
+            # independently reviewed effective coordinates, not that the
+            # historical catalogue has been rewritten to match the worktree.
+            migration = {
+                "porota-deploy-v2-promote.yml": ("porota-deploy-v2-promote-production.yml", 367852515),
+                "porota-rootless-host.yml": ("porota-rootless-host-production.yml", 418814242),
+                "rc6-paper-rearm.yml": ("rc6-paper-rearm-production.yml", 401188487),
+            }
+            self.assertEqual(authority.PRODUCTION_PATH_MIGRATION, migration)
+            self.assertTrue(set(migration) <= set(authority.COMPACT_CATALOG))
+            effective = (set(authority.COMPACT_CATALOG) - set(migration)) | {
+                target for target, _ in migration.values()} | {
+                    authority.SECURITY_METADATA_NAME, authority.CONTROL_CANARY_NAME}
+            self.assertEqual(len(effective), 9)
+            self.assertEqual(paths, {".github/workflows/" + name for name in effective})
+            self.assertFalse(paths & {".github/workflows/" + name for name in migration})
             self.assertEqual(receipt["remote_exclusivity"], "NO_VERIFICADO")
             self.assertFalse(receipt["automatic_go"])
             return
@@ -755,11 +791,15 @@ class SourceBridgeControlTests(unittest.TestCase):
             policy = root / "ops/policy/porota-policy.yaml"
             policy.parent.mkdir(parents=True)
             policy.write_text("deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: null\n")
-            self.assertEqual(scope.historical_workflow_cases(root, old, list(files)), nodes)
+            pins = {name: (digest, digest) for name in scope._MIXED_CONTROL_SOURCE_PINS if name in files
+                    for digest in [hashlib.sha256((old / name).read_bytes()).hexdigest()]}
+            with patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", pins):
+                self.assertEqual(scope.historical_workflow_cases(root, old, list(files)), nodes)
             altered = root / nodes[0].split("::")[0]
             altered.write_text(altered.read_text() + "# drift")
-            with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
-                scope.historical_workflow_cases(root, old, list(files))
+            with patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", pins):
+                with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
+                    scope.historical_workflow_cases(root, old, list(files))
             policy.write_text("deployment:\n  release_authority_state: CONFIGURED_MAIN\n  canonical_release_ref: main\n")
             with self.assertRaisesRegex(ValueError, "CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED"):
                 scope.historical_workflow_cases(root, old, list(files))
@@ -778,3 +818,237 @@ class SourceBridgeControlTests(unittest.TestCase):
             self.assertEqual(scope.run_control_tests(root, old), 541)
             self.assertEqual(run.call_args_list[0].args, (old, ["historical"] + list(nodes)))
             self.assertEqual(run.call_args_list[1].kwargs["moved"], nodes)
+
+
+class SameRunControlProvenanceTests(unittest.TestCase):
+    """Offline REST/ZIP contract fixtures, never a release or a live issuer."""
+
+    def fixture(self):
+        import io
+        import zipfile
+        from scripts import rc6_dual_suite_plan as dual
+        plan = {"historical_commit": dual.HISTORY, "historical_tree": dual.HISTORY_TREE,
+                "future_control": {"current_modules": ["tests/test_current.py"],
+                                   "historical_modules": ["tests/test_history.py"],
+                                   "historical_exact_nodes": []}}
+        expected = {"repository": dual.REPO, "workflow_path": ".github/workflows/porota-predeploy-v2.yml",
+                    "candidate_sha": "c" * 40, "candidate_tree_sha": "d" * 40,
+                    "run_id": 712, "run_attempt": 3}
+        def content(path, raw):
+            sha = g.git_blob_sha(raw)
+            return {"path": path, "name": path.rsplit("/", 1)[-1], "type": "file",
+                    "encoding": "base64", "size": len(raw), "sha": sha,
+                    "content": base64.b64encode(raw).decode()}
+        # A reviewed workflow fixture only, no real GitHub workflow activated.
+        workflow = b"name: Porota Predeploy V2\n# offline reviewed identity fixture\n"
+        src = content(expected["workflow_path"], workflow)
+        trust = {"main_sha": "a" * 40, "main_tree_sha": "b" * 40, "workflow_id": 18,
+                 "workflow_blob_sha": src["sha"], "workflow_sha256": hashlib.sha256(workflow).hexdigest(),
+                 "plan_sha256": dual.canonical_digest(plan), "consumer_job_id": 44}
+        receipt = {**expected, "schema": "rc6.control-ci-partition.v1",
+                   "plan_sha256": trust["plan_sha256"], "automatic_go": False,
+                   "artifact_admission": False, "partitions": []}
+        for phase in ("HISTORICAL", "CURRENT"):
+            history = phase == "HISTORICAL"
+            receipt["partitions"].append({
+                "phase": phase, "source_sha": dual.HISTORY if history else expected["candidate_sha"],
+                "source_tree_sha": dual.HISTORY_TREE if history else expected["candidate_tree_sha"],
+                "scope_sha256": dual._scope_digest(plan, phase), "collected": 7, "executed": 7,
+                "failed": 0, "errors": 0, "skipped": 0, "collected_nodeids_sha256": "1" * 64,
+                "executed_nodeids_sha256": "1" * 64, "status": "PASS"})
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("rc6-control-ci-partition.json", json.dumps(receipt))
+        zipped = archive.getvalue()
+        repo = {"full_name": dual.REPO}
+        def timestamp(minute):
+            return f"2026-12-27T20:{minute:02d}:00Z"
+        run = {"id": expected["run_id"], "run_attempt": expected["run_attempt"],
+               "workflow_id": trust["workflow_id"], "name": "Porota Predeploy V2",
+               "path": expected["workflow_path"] + "@refs/heads/main", "head_branch": "main",
+               "head_sha": trust["main_sha"], "repository": repo, "head_repository": repo,
+               "event": "workflow_dispatch", "status": "in_progress", "conclusion": None,
+               "created_at": timestamp(0), "run_started_at": timestamp(1), "updated_at": timestamp(11)}
+        jobs = []
+        for identity, name, start, end in (
+            (41, "Historical control evidence", 2, 3),
+            (42, "Current control evidence", 4, 5),
+            (43, "Independent control receipt issuer", 6, 9),
+            (44, "Exact artifact predeploy gate", 10, None),
+        ):
+            jobs.append({"id": identity, "name": name, "run_id": run["id"],
+                         "run_attempt": run["run_attempt"], "head_sha": run["head_sha"],
+                         "status": "completed" if end else "in_progress",
+                         "conclusion": "success" if end else None,
+                         "started_at": timestamp(start), "completed_at": timestamp(end) if end else None})
+        for job, phase in zip(jobs, ("HISTORICAL", "CURRENT", "ISSUER")):
+            job["steps"] = [{"name": name, "number": number, "status": "completed", "conclusion": "success"}
+                            for number, name in enumerate(dual.CONTROL_REQUIRED_STEPS[phase], 1)]
+        art = {"id": 991, "name": f"rc6-control-ci-partition-712-3-{expected['candidate_sha']}",
+               "expired": False, "size_in_bytes": len(zipped), "digest": "sha256:" + hashlib.sha256(zipped).hexdigest(),
+               "workflow_run": {"id": run["id"], "head_sha": run["head_sha"]},
+               "created_at": timestamp(7), "updated_at": timestamp(8)}
+        prefix = f"/repos/{dual.REPO}"
+        rp = f"{prefix}/actions/runs/{run['id']}"
+        ap = f"{rp}/attempts/{run['run_attempt']}"
+        data = {
+            rp: run, ap: deepcopy(run), ap + "/jobs?per_page=100": {"total_count": 4, "jobs": jobs},
+            prefix + "/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": trust["main_sha"]}},
+            f"{prefix}/actions/workflows/{trust['workflow_id']}": {"id": trust["workflow_id"],
+                         "path": expected["workflow_path"], "name": run["name"], "state": "active"},
+            f"{prefix}/git/commits/{trust['main_sha']}": {"sha": trust["main_sha"], "tree": {"sha": trust["main_tree_sha"]}},
+            f"{prefix}/git/commits/{expected['candidate_sha']}": {"sha": expected["candidate_sha"],
+                                                                   "tree": {"sha": expected["candidate_tree_sha"]}},
+            f"{prefix}/contents/{expected['workflow_path']}?ref={trust['main_sha']}": src,
+            f"{prefix}/contents/{dual.POLICY}?ref={expected['candidate_sha']}": content(dual.POLICY, json.dumps(plan).encode()),
+            rp + "/artifacts?per_page=100": {"total_count": 1, "artifacts": [deepcopy(art)]},
+            f"{prefix}/actions/artifacts/{art['id']}": art}
+        class Client:
+            def __init__(self):
+                self.data, self.raw, self.calls, self.zip_calls = data, zipped, [], []
+                self.race = None
+            def get_json(self, path):
+                if path in self.calls and self.race == path:
+                    changed = deepcopy(self.data[path])
+                    changed["drift"] = True
+                    return changed
+                self.calls.append(path)
+                return deepcopy(self.data[path])
+            def get_zip(self, identity):
+                self.zip_calls.append(identity)
+                if identity != art["id"]:
+                    raise AssertionError("unexpected artifact")
+                return self.raw
+        return plan, expected, trust, Client(), rp, ap, prefix
+
+    def verify(self, fixture):
+        from scripts import rc6_dual_suite_plan as dual
+        plan, expected, trust, client, *_ = fixture
+        return dual.verify_same_run_control_provenance(client, plan=plan, expected=expected, trust=trust)
+
+    def test_same_run_metadata_and_bytes_match_never_release_authority(self):
+        fixture = self.fixture()
+        result = self.verify(fixture)
+        self.assertEqual(result["status"], "SAME_RUN_REST_AND_BYTES_MATCH_ONLY")
+        self.assertEqual(result["control_job_ids"], {"HISTORICAL": 41, "CURRENT": 42, "ISSUER": 43})
+        self.assertEqual(result["artifact_id"], 991)
+        self.assertEqual(fixture[3].zip_calls, [991])
+        for key in ("application_exclusions_activated", "artifact_admission", "runtime_authority",
+                    "automatic_go", "release_authority", "physical_custody_certified"):
+            self.assertIs(result[key], False)
+        self.assertEqual(result["trusted_provenance"], "NO_VERIFICADO")
+        from scripts import rc6_dual_suite_plan as dual
+        self.assertTrue(dual.release_receipt_blocked(Path(__file__).resolve().parents[1]))
+
+    def test_same_run_rejects_remote_identity_and_temporal_substitutions(self):
+        from scripts import rc6_dual_suite_plan as dual
+        cases = (
+            ("run", "run_attempt", 2), ("run", "head_branch", "legacy"),
+            ("run", "path", ".github/workflows/fake.yml"), ("run", "event", "pull_request"),
+            ("run", "head_sha", "e"*40), ("run", "workflow_id", True),
+            ("run", "status", "completed"), ("attempt", "run_attempt", 1),
+            ("attempt", "head_sha", "e"*40), ("attempt", "run_started_at", "2026-12-27T20:08:00Z"),
+            ("job", "run_attempt", 1), ("job", "conclusion", "skipped"),
+            ("job", "id", 42), ("job", "head_sha", "e"*40), ("job", "steps", []),
+            ("issuer", "steps", [{"name": "Verify independent control evidence", "number": 1,
+                                   "status": "completed", "conclusion": "skipped"}]),
+            ("issuer", "started_at", "2026-12-27T20:04:00Z"),
+            ("consumer", "started_at", "2026-12-27T20:08:00Z"),
+            ("consumer", "id", 48),
+            ("artifact", "created_at", "2026-12-27T20:05:00Z"),
+            ("artifact", "expired", True), ("artifact", "digest", "sha256:" + "a"*64),
+            ("main", "object", {"type": "commit", "sha": "e"*40}),
+            ("workflow", "state", "disabled_manually"),
+            ("source", "content", "YQ=="),
+            ("candidate", "tree", {"sha": "f"*40}),
+            ("plan", "content", "e30="),
+        )
+        for role, key, value in cases:
+            with self.subTest(role=role, key=key, value=value):
+                f = self.fixture()
+                plan, expected, trust, client, rp, ap, prefix = f
+                jobs = client.data[ap + "/jobs?per_page=100"]["jobs"]
+                paths = {
+                    "run": rp, "attempt": ap, "artifact": prefix + "/actions/artifacts/991",
+                    "main": prefix + "/git/ref/heads/main",
+                    "workflow": prefix + "/actions/workflows/18",
+                    "source": f"{prefix}/contents/{expected['workflow_path']}?ref={trust['main_sha']}",
+                    "candidate": f"{prefix}/git/commits/{expected['candidate_sha']}",
+                    "plan": f"{prefix}/contents/{dual.POLICY}?ref={expected['candidate_sha']}",
+                }
+                row = ({"job": jobs[0], "issuer": jobs[2], "consumer": jobs[3]}[role]
+                       if role in ("job", "issuer", "consumer") else client.data[paths[role]])
+                row[key] = value
+                with self.assertRaises(dual.PartitionHold):
+                    self.verify(f)
+                self.assertEqual(client.zip_calls, [])
+
+    def test_same_run_rejects_artifact_ambiguity_tampering_and_rest_race(self):
+        from scripts import rc6_dual_suite_plan as dual
+        f = self.fixture()
+        client, rp = f[3], f[4]
+        listing = client.data[rp + "/artifacts?per_page=100"]
+        listing["total_count"] += 1
+        listing["artifacts"].append(dict(listing["artifacts"][0], id=992))
+        with self.assertRaises(dual.PartitionHold):
+            self.verify(f)
+        self.assertEqual(client.zip_calls, [])
+        f = self.fixture()
+        f[3].raw += b"tampered"
+        with self.assertRaisesRegex(dual.PartitionHold, "ZIP"):
+            self.verify(f)
+        f = self.fixture()
+        f[3].race = f[4]
+        with self.assertRaisesRegex(dual.PartitionHold, "REST_RACE"):
+            self.verify(f)
+
+    def test_same_run_rejects_plan_or_trusted_pin_supplied_by_candidate(self):
+        from scripts import rc6_dual_suite_plan as dual
+        for key, value in (("plan_sha256", "f"*64), ("workflow_blob_sha", "f"*40),
+                           ("workflow_sha256", "f"*64), ("main_tree_sha", "f"*40)):
+            f = self.fixture()
+            f[2][key] = value
+            with self.subTest(key=key), self.assertRaises(dual.PartitionHold):
+                self.verify(f)
+            self.assertEqual(f[3].zip_calls, [])
+
+    def test_same_run_rejects_resealed_receipt_substitutions_and_zip_framing(self):
+        import io
+        import zipfile
+        from scripts import rc6_dual_suite_plan as dual
+        transforms = (
+            lambda r: dict(r, run_attempt=2),
+            lambda r: dict(r, candidate_tree_sha="e"*40),
+            lambda r: dict(r, automatic_go=True),
+            lambda r: dict(r, artifact_admission=True),
+            lambda r: dict(r, partitions=[dict(r["partitions"][0], skipped=1), r["partitions"][1]]),
+            lambda r: dict(r, partitions=[dict(r["partitions"][0], collected=8), r["partitions"][1]]),
+            lambda r: dict(r, partitions=[dict(r["partitions"][0], scope_sha256="e"*64), r["partitions"][1]]),
+            lambda r: dict(r, partitions=r["partitions"][::-1]),
+        )
+        for mode in range(len(transforms) + 4):
+            with self.subTest(mode=mode):
+                f = self.fixture()
+                client, rp, prefix = f[3], f[4], f[6]
+                with zipfile.ZipFile(io.BytesIO(client.raw)) as z:
+                    receipt = json.loads(z.read(dual.CONTROL_RECEIPT_FILENAME))
+                data = json.dumps(transforms[mode](receipt) if mode < len(transforms) else receipt)
+                if mode == len(transforms):
+                    data = '{"automatic_go":true,' + data[1:]  # duplicate key, even if same final value
+                target = io.BytesIO()
+                with zipfile.ZipFile(target, "w") as z:
+                    z.writestr(dual.CONTROL_RECEIPT_FILENAME if mode != len(transforms) + 1 else
+                               "../rc6-control-ci-partition.json", data)
+                    if mode == len(transforms) + 2:
+                        z.writestr("extra.txt", "extra")
+                client.raw = target.getvalue()
+                if mode == len(transforms) + 3:
+                    client.raw += b"unclaimed bytes"
+                # Even if a replacement were resealed with internally
+                # agreeing REST list + detail, shape/framing cannot pass.
+                updated = {"size_in_bytes": len(client.raw), "digest": "sha256:" + hashlib.sha256(client.raw).hexdigest()}
+                client.data[prefix + "/actions/artifacts/991"].update(updated)
+                client.data[rp + "/artifacts?per_page=100"]["artifacts"][0].update(updated)
+                with self.assertRaises(dual.PartitionHold):
+                    self.verify(f)
+                self.assertEqual(client.zip_calls, [991])

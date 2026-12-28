@@ -1,7 +1,8 @@
-from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 import json
+
+import pytest
 
 from be_paper_engine import PaperStore, Quote
 from bs_instrument_contracts import InstrumentContract
@@ -72,36 +73,80 @@ def test_prior_day_rejection_does_not_poison_new_session(tmp_path):
     assert out['state']=='PENDING_LIVE_CONFIRMATION'
 
 
-def test_partial_shadow_capability_is_observable_only():
-    assert "READY_SHADOW_PARTIAL" in scalping.SCALPING_PAPER_CAPABILITIES
+@pytest.mark.parametrize("dated_capability", ["READY_PAPER_SHADOW", "READY_SHADOW", "READY_SHADOW_COMPLEMENTED", "READY_SHADOW_PARTIAL"])
+def test_historical_capability_never_enables_native_scalping_signal(tmp_path, dated_capability):
+    # A dated capability is inventory/evidence, not the current PAPER contract.
+    # Require a canonical denial before the missing-window gate is even reached.
+    store = make_store(tmp_path)
+    instrument = {**record(), "capability": dated_capability}
+    assert dated_capability not in scalping.SCALPING_PAPER_CAPABILITIES
+    assert scalping.evaluate_candidate(store, instrument,
+        at="2026-12-04T12:40:00-03:00", iol_windows={}) == "HOLD"
+    with store.connect() as db:
+        action,reason = db.execute("SELECT action,reason FROM scalping_candidates").fetchone()
+        assert (action,reason) == ("HOLD", "SCALPING_CONTRACT_NOT_SIMULATABLE")
+        assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 0
 
 
-def test_iol_cost_comparison_preserves_actual_decision_authority(monkeypatch):
+@pytest.mark.parametrize("rebate", ["true", "false"])
+def test_iol_binding_roundtrip_preserves_actual_decision_authority(tmp_path, monkeypatch, rebate):
+    from bq_exit_policy import PaperSessionPolicy
+    from rc6_iol_intraday import stream_window, quote_matches
+    from rc6_iol_market_data import iol_trade_stream_key
+
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
     monkeypatch.setenv("PAPER_EOD_POLICY", "FORCE_CLOSE")
-    monkeypatch.setenv("PAPER_INTRADAY_FEE_REBATE", "true")
-    at = "2026-12-04T12:40:00-03:00"
+    monkeypatch.setenv("PAPER_INTRADAY_FEE_REBATE", rebate)
+    monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
+    monkeypatch.setenv("PAPER_SCALPING_MIN_NET_MARGIN", "0.005")
+    at = datetime.fromisoformat("2026-12-04T12:40:00-03:00")
+    instrument = record()
+    key = scalping._identity(instrument)
+    transport = list(iol_trade_stream_key(key))
+    generation, stream_session = "a" * 64, "b" * 64
+    rows = []
+    # Sixteen authenticated-shaped receipts yield fifteen measured intervals,
+    # 840 seconds of observation, and a narrow 1.6% executable market range.
+    for index in range(16):
+        trade_at = at - timedelta(minutes=15-index, seconds=2)
+        rows.append({"transport_key": transport, "stream_session": stream_session,
+            "trade_at": trade_at.isoformat(), "received_at": (trade_at+timedelta(seconds=1)).isoformat(),
+            "price": str(10000 + 160*(index-1)//14), "day_nominals": str(1000+17*index)})
     contract = InstrumentContract("GGAL", "ACCIONES", "ARS", "BYMA", "A-24HS",
                                   Decimal(1), Decimal(1), "IOL_CONTRACT", minimum_quantity=Decimal(10))
-    quote = Quote("GGAL", "ACCIONES", "A-24HS", Decimal(10_000), Decimal(10_000),
-                  Decimal(10_000), Decimal(12), Decimal(25), at, contract=contract,
-                  currency="ARS", market="BYMA", metadata_source="IOL_REST", book_at=at)
+    end = rows[-1]
+    price = Decimal(end["price"])
+    quote = Quote("GGAL", "ACCIONES", "A-24HS", price, price, price,
+                  Decimal(12), Decimal(25), at.isoformat(), contract=contract,
+                  currency="ARS", market="BYMA", metadata_source="IOL_REST", book_at=at.isoformat(),
+                  trade_at=end["trade_at"], last_kind="TRADE", iol_trade_evidence={
+                      **end, "identity": list(key), "gateway_generation": generation})
+    window = stream_window(rows, generation, key, at, quote=quote)
+    assert len(window["points"]) == 15 and quote_matches(quote, window)
+    store = make_store(tmp_path)
+    store.add_quote(quote)
+    # The historical cost contract permits the rebate only as a ledger policy,
+    # never as a lower entry threshold. No hypothetical comparison writer.
     costs = paper_quote_cost_contract(quote, at)
-    inputs = {"at": at, "spread": Decimal(0), "observed_range": Decimal("0.016"),
-              "net_margin": Decimal("0.005")}
-    result = scalping.intraday_cost_comparison(quote, costs, **inputs)
-    assert result["entry_authority"] is False and result["state"] == "SHADOW_COMPARISON"
-    assert Decimal(result["full_fees"]) == Decimal("1573.00")
-    assert Decimal(result["intraday_fees"]) == Decimal("847.00")
-    assert Decimal(result["full_required_move_fraction"]) == Decimal("0.02113")
-    assert Decimal(result["intraday_required_move_fraction"]) == Decimal("0.01387")
-    assert result["full_range_above_cost"] is False and result["intraday_range_above_cost"] is True
-    assert scalping.intraday_cost_comparison(replace(quote, bid_size=Decimal(9)), costs, **inputs)["reason"] == (
-        "SCALPING_VISIBLE_DEPTH_BELOW_CONTRACT_LOT")
-    assert scalping.intraday_cost_comparison(quote, costs, **{**inputs, "at": "2026-12-04T16:50:00-03:00"})[
-        "reason"] == "EOD_NO_NEW_ENTRIES"
-    monkeypatch.setenv("PAPER_INTRADAY_FEE_REBATE", "false")
-    assert scalping.intraday_cost_comparison(quote, costs, **inputs)["reason"] == (
-        "SCALPING_INTRADAY_REBATE_POLICY_UNAVAILABLE")
+    assert costs.leg_cost(Decimal(100_000), decision_at=at)*2 == Decimal("1573.00")
+    assert costs.leg_cost(Decimal(100_000), decision_at=at)+costs.leg_cost(
+        Decimal(100_000), decision_at=at, rebated=True) == Decimal("847.00")
+    assert scalping.evaluate_candidate(store, instrument, at=at, iol_windows={key: window}) == "HOLD"
+    with store.connect() as db:
+        candidate = db.execute("SELECT action,reason,economics_json FROM scalping_candidates").fetchone()
+        economics = json.loads(candidate["economics_json"])
+        assert (candidate["action"], candidate["reason"]) == ("HOLD", "ECONOMICS_BINDING_RANGE_BELOW_COST")
+        assert economics["binding"] is True and economics["execution_enabled"] is False
+        assert economics["passed"] is False
+        assert Decimal(economics["observed_event_window_range_fraction"]) == Decimal("0.016")
+        assert Decimal(economics["required_move_fraction"]) == Decimal("0.02113")
+        assert economics["temporal_contract"]["passed"] is True
+        receipt = json.loads(db.execute("SELECT payload_json FROM decision_evidence_snapshots").fetchone()[0])
+        assert receipt["inputs_used"]["economics"] == economics
+        assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 0
+    # Session admission retains its independent, binding cutoff regardless of
+    # the rebate or cost result. No synthetic EOD comparison can lift it.
+    assert PaperSessionPolicy().admission_error(quote, "2026-12-04T16:50:00-03:00") == "EOD_NO_NEW_ENTRIES"
 
 
 def test_default_scanner_capacity_can_confirm_large_universe_inside_regular_session():

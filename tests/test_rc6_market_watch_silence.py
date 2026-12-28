@@ -15,6 +15,12 @@ import rc6_market_watch_silence as watch
 NOW = datetime(2026, 10, 14, 16, 32, tzinfo=timezone.utc)
 
 
+@pytest.fixture
+def legacy_admission(monkeypatch):
+    """Historical algorithm with fake transport only; current source has no producer."""
+    monkeypatch.setattr(watch, "producer_block_reason", lambda: None)
+
+
 def test_two_intervals_jitter_and_market_gate():
     assert watch.active_window(NOW)
     assert watch.classify(NOW, NOW - timedelta(minutes=24)) == "OK"
@@ -24,7 +30,7 @@ def test_two_intervals_jitter_and_market_gate():
     assert not watch.active_window(datetime(2026, 10, 17, 16, 32, tzinfo=timezone.utc))
 
 
-def test_alert_ack_dedupe_retry_and_recovery(tmp_path):
+def test_alert_ack_dedupe_retry_and_recovery(tmp_path, legacy_admission):
     path = tmp_path / "state.json"
     sent = []
     def deliver(message):
@@ -43,7 +49,7 @@ def test_alert_ack_dedupe_retry_and_recovery(tmp_path):
     assert json.loads(path.read_text())["status"] == "OK"
 
 
-def test_unacknowledged_alert_retries_without_persisting(tmp_path):
+def test_unacknowledged_alert_retries_without_persisting(tmp_path, legacy_admission):
     path = tmp_path / "state.json"
     assert watch.tick(now=NOW, path=path, fetch=lambda: None,
                       send=lambda text: "0")["delivery"] == "UNVERIFIED"
@@ -52,7 +58,7 @@ def test_unacknowledged_alert_retries_without_persisting(tmp_path):
                       send=lambda text: "852")["delivery"] == "SENT"
 
 
-def test_github_failure_fails_closed_and_invalid_state_does_not_suppress(tmp_path):
+def test_github_failure_fails_closed_and_invalid_state_does_not_suppress(tmp_path, legacy_admission):
     path = tmp_path / "state.json"
     def unavailable():
         raise TimeoutError("never include remote details")
@@ -67,7 +73,7 @@ def test_github_failure_fails_closed_and_invalid_state_does_not_suppress(tmp_pat
                       send=lambda text: pytest.fail("must not send"))["status"] == "STATE_UNVERIFIED"
 
 
-def test_public_api_identity_and_bounded_response():
+def test_public_api_identity_and_bounded_response(legacy_admission):
     class Response:
         def __init__(self, value):
             self.value = value
@@ -153,3 +159,77 @@ def test_installed_systemd_calendar_stays_in_watch_window_and_avoids_publisher()
                for first, second in zip(monday, monday[1:]))
     assert monday[0].astimezone(watch.ART).strftime("%H:%M") == "11:03"
     assert monday[-1].astimezone(watch.ART).strftime("%H:%M") == "17:13"
+
+
+def test_current_retired_producer_is_degraded_without_fetch_send_or_state(tmp_path):
+    assert watch.producer_block_reason() == watch.PRODUCER_RETIRED
+    path = tmp_path / "existing.json"
+    path.write_text("prior transition must not be overwritten")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("retired producer cannot fetch or deliver")
+    result = watch.tick(now=NOW, path=path, fetch=forbidden, send=forbidden)
+    assert result == {"status": watch.PRODUCER_RETIRED, "delivery": "NOT_CALLED"}
+    assert watch.result_exit_code(result) == 2
+    assert path.read_text() == "prior transition must not be overwritten"
+    new = tmp_path / "new"
+    assert watch.tick(now=NOW, path=new, fetch=forbidden, send=forbidden) == result
+    assert not new.exists()
+    with pytest.raises(ValueError, match=watch.PRODUCER_RETIRED):
+        watch.latest_schedule(opener=forbidden)
+
+
+@pytest.mark.parametrize("case", ["missing", "malformed", "duplicate_keys",
+                                  "unknown_schema", "missing_retirement",
+                                  "catalog_reintroduced", "file_reintroduced",
+                                  "symlink_reintroduced", "duplicate_retirement",
+                                  "wrong_status", "oversized", "policy_symlink"])
+def test_policy_drift_cannot_admit_removed_producer(tmp_path, monkeypatch, case):
+    policy = tmp_path / watch.RETIREMENT_POLICY
+    policy.parent.mkdir(parents=True)
+    row = {"path": watch.WORKFLOW,
+           "compaction": {"status": "SOURCE_RETIRED_ONLY_PROPOSED"}}
+    value = {"schema": "porota.retired-workflows.v1", "workflow_catalog": {},
+             "retired": [row]}
+    if case == "unknown_schema":
+        value["schema"] = "other"
+    elif case == "missing_retirement":
+        value["retired"] = []
+    elif case == "catalog_reintroduced":
+        value["workflow_catalog"][Path(watch.WORKFLOW).name] = "MARKET_WATCH"
+    elif case in {"file_reintroduced", "symlink_reintroduced"}:
+        path = tmp_path / watch.WORKFLOW
+        path.parent.mkdir(parents=True)
+        if case == "file_reintroduced":
+            path.write_text("not authorized")
+        else:
+            path.symlink_to(tmp_path / "absent")
+    elif case == "duplicate_retirement":
+        value["retired"].append(row)
+    elif case == "wrong_status":
+        row["compaction"]["status"] = "ACTIVE"
+    if case == "malformed":
+        policy.write_text("{")
+    elif case == "duplicate_keys":
+        policy.write_text('{"schema":"porota.retired-workflows.v1","schema":"bad"}')
+    elif case == "oversized":
+        policy.write_bytes(b" " * (watch.MAX_POLICY_BYTES + 1))
+    elif case == "policy_symlink":
+        target = policy.parent / "target.json"
+        target.write_text(json.dumps(value))
+        policy.symlink_to(target)
+    elif case != "missing":
+        policy.write_text(json.dumps(value))
+    assert watch.producer_block_reason(tmp_path) == watch.PRODUCER_UNVERIFIED
+
+    producer_block_reason = watch.producer_block_reason
+    monkeypatch.setattr(watch, "producer_block_reason", lambda: producer_block_reason(tmp_path))
+    def forbidden(*args, **kwargs):
+        pytest.fail("policy drift must not fetch or deliver")
+    state = tmp_path / "state.json"
+    result = watch.tick(now=NOW, path=state, fetch=forbidden, send=forbidden)
+    assert result == {"status": watch.PRODUCER_UNVERIFIED, "delivery": "NOT_CALLED"}
+    assert watch.result_exit_code(result) == 2
+    assert not state.exists()
+    with pytest.raises(ValueError, match=watch.PRODUCER_UNVERIFIED):
+        watch.latest_schedule(opener=forbidden)

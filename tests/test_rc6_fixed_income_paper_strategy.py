@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from be_paper_engine import Quote
 from bs_instrument_contracts import InstrumentContract
-from rc6_fixed_income_strategy_shadow import ShadowScenario
+from rc6_fixed_income_scenario_contract import IndicativeScenario
 from rc6_fixed_income_paper_strategy import (
     PAPER_ONLY, REAL_ROUTES_USED, STRATEGY_VERSION,
     decide_fixed_income, decide_fixed_income_from_inputs,
@@ -36,10 +36,10 @@ def fixture(family="BONOS", *, symbol="AL30"):
                   AT.isoformat(), contract=contract, currency="ARS",
                   market="BYMA", book_at=AT.isoformat(), trade_at=AT.isoformat())
     key = contract.key
-    scenario = ShadowScenario(
+    scenario = IndicativeScenario(
         key, AT.isoformat(), LATER.isoformat(), "MARKET_EXIT", Decimal("100"),
         Decimal("1000"), Decimal("1001"), (("ARS", Decimal("19")),),
-        Decimal("20"), Decimal("20"), SHA, (), "SHADOW_HYPOTHESIS",
+        Decimal("20"), Decimal("20"), SHA, (), "INDICATIVE_RISK_SCENARIO",
         "STATIC_BID_OR_FIXED_REDEMPTION_SCENARIO", "POSITIVE_SCENARIO",
         observed_book_source="PPI_PRIMARY")
     terms = {
@@ -198,3 +198,48 @@ def test_unsupported_and_malformed_inputs_fail_closed():
     assert decide(q, s, t, {**v, "net_after_cost_bps": "NaN"})[0] == "HOLD"
     bad_family = replace(q, asset_class="ACCIONES")
     assert decide(bad_family, s, t, v)[2] == "FI_FAMILY_UNSUPPORTED"
+
+
+def test_shared_scenario_type_has_single_identity_without_importing_the_evaluator():
+    import subprocess
+    import rc6_fixed_income_paper_strategy as paper
+    from rc6_fixed_income_scenario_contract import IndicativeScenario as neutral
+
+    assert IndicativeScenario is neutral is paper.IndicativeScenario
+    # Check a fresh interpreter: preloaded modules must not hide a dependency.
+    command = '''
+import builtins
+import sys
+real_import = builtins.__import__
+def without_shadow(name, *args, **kwargs):
+    if name == "rc6_fixed_income_strategy_shadow":
+        raise AssertionError("PAPER imported the hypothetical evaluator")
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = without_shadow
+import rc6_fixed_income_paper_strategy as paper
+from rc6_fixed_income_scenario_contract import IndicativeScenario
+assert paper.IndicativeScenario is IndicativeScenario
+assert "rc6_fixed_income_strategy_shadow" not in sys.modules
+'''
+    subprocess.run([sys.executable, "-B", "-c", command], cwd=ROOT, check=True, timeout=30)
+
+
+def test_structurally_identical_or_authorizing_scenario_cannot_bypass_admission():
+    from dataclasses import asdict, FrozenInstanceError
+    q, scenario, terms, validation = fixture()
+    assert decide(q, scenario, terms, validation)[0] == "BUY"  # existing synthetic independent proofs
+    with pytest.raises(FrozenInstanceError):
+        scenario.entry_authority = True
+    fake = SimpleNamespace(**asdict(scenario))
+    assert decide(q, fake, terms, validation)[2] == "FI_PIT_SCENARIO_MISSING"
+    assert decide(q, replace(scenario, entry_authority=True), terms, validation)[2] == \
+        "FI_SCENARIO_NOT_INDEPENDENT_ENTRY_PROOF"
+    assert decide(q, replace(scenario, real_routes_used=("SYNTHETIC_INVALID",)), terms, validation)[2] == \
+        "FI_SCENARIO_NOT_INDEPENDENT_ENTRY_PROOF"
+
+
+def test_retired_hypothesis_status_is_not_a_native_risk_result():
+    quote, result, terms, validation = fixture()
+    action, _, reason, features = decide(quote, replace(result, status="SHADOW_HYPOTHESIS"), terms, validation)
+    assert (action, reason) == ("HOLD", "FI_SCENARIO_NOT_INDEPENDENT_ENTRY_PROOF")
+    assert not features["entry_authority"]

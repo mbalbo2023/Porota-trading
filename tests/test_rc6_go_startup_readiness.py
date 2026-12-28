@@ -10,7 +10,7 @@ import pytest
 
 
 def program():
-    text = Path('.github/workflows/porota-deploy-v2-promote.yml').read_text()
+    text = Path('.github/workflows/porota-deploy-v2-promote-production.yml').read_text()
     body = text.split('RUNTIME_CHECK="$(sudo -n timeout 1260 python3', 1)[1]
     return compile(textwrap.dedent(body.split("<<'PY'\n", 1)[1].split('\n          PY\n', 1)[0]),
                    'canonical-deploy-go.py', 'exec')

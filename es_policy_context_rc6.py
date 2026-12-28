@@ -280,14 +280,7 @@ def admission_modes():
     """Freeze the explicit PAPER authority before reading any policy inputs."""
     import ck_policy_gate_hf6 as policy
 
-    modes = policy.active_policies()
-    allowed = {"BINDING", "OBSERVATION_ONLY", "ALERT_ONLY", "SHADOW", "OFF"}
-    if (any(modes.get(key) not in allowed for key in
-            ("expectancy", "regime", "sector_concentration"))
-            or type(modes.get("sector_limit")) is not int
-            or modes["sector_limit"] < 1):
-        raise ValueError("POLICY_AUTHORITY_CONFIG_INVALID")
-    return modes
+    return policy.active_policies()
 
 
 def admission_evaluation(store, *, at, candidate, modes):
@@ -302,6 +295,9 @@ def admission_evaluation(store, *, at, candidate, modes):
     when = sector_clock(at)
     authorities = {"expectancy": modes["expectancy"], "regime": modes["regime"],
                    "sector": modes["sector_concentration"]}
+    if (any(value not in policy.AUTHORITY_MODES for value in authorities.values())
+            or type(modes.get("sector_limit")) is not int or modes["sector_limit"] < 1):
+        raise ValueError("POLICY_AUTHORITY_CONFIG_INVALID")
     context = {"candidate_sector_mapping": None}
     gates = {}
     deferred = {}

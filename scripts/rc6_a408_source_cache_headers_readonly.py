@@ -23,7 +23,7 @@ MAX_RECORDS = 60_000
 INPUTS = (
     ("PRIMARY_MARKET", Path("/opt/porota-trading/data/market/primary_last.json"), "PRIMARY"),
     ("PRIMARY_APP", Path("/app/data/market/primary_last.json"), "PRIMARY"),
-    ("IOL_SHADOW", Path("/opt/porota-trading/data/market/iol_shadow_latest.json"), "IOL"),
+    ("IOL_OBSERVATION", Path("/opt/porota-trading/data/market/iol_observation_latest.json"), "IOL"),
     ("BYMA_PUBLIC", Path("/opt/porota-trading/data/market/rc6_public_sources_latest.json"), "BYMA"),
 )
 NATIVE_CLOCKS = ("source_at", "provider_observed_at", "provider_timestamp",

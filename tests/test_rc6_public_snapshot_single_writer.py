@@ -32,6 +32,7 @@ def test_scanner_structured_capture_does_not_re_fetch_or_rewrite(tmp_path, monke
     state, detail = _health(store)
     assert state == "VERDE"
     assert "single_writer=host_collector" in detail
+    assert "REFERENCE_ONLY" in detail
 
 
 def test_scanner_missing_or_stale_public_snapshot_fails_closed(tmp_path, monkeypatch):

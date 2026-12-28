@@ -8,6 +8,7 @@ import pytest
 
 from be_paper_engine import PaperBroker, PaperStore
 from rc6_performance.costs import paper_cost_contract
+from rc6_debt_capacity_facts import CAPTURE_KEY, SCHEMA
 import rc6_paper_causal_decision_receipt as causal
 from tests.test_rc6_fixed_income_runtime import letter_broker
 from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway
@@ -29,143 +30,50 @@ def rejected(broker, quote):
     return row[1], detail
 
 
-@pytest.mark.parametrize("risk,expected", [("0.001", "1"), ("0.0005", None)])
-def test_model_bond_shadow_reprices_smaller_lot_without_overwriting_signed_decision(
-        tmp_path, tmp_path_factory, monkeypatch, model_env, risk, expected):
+@pytest.mark.parametrize("risk", ["0.001", "0.0005"])
+def test_model_bond_rejected_lot_keeps_signed_factual_decision(
+        tmp_path, tmp_path_factory, monkeypatch, model_env, risk):
     monkeypatch.setattr(causal, "PINNED_RELEASE_SHA256", model_env)
     monkeypatch.setattr(causal, "PINNED_DECISION_SIGNER_KEY_SHA256", "c" * 64)
     spec = contract("AL30", "BONOS")
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory, spec.key) as (server, client, http, _):
         http.price = 84000
         q = current_quote(server, client, http, spec, AT)
-        broker = PaperBroker(PaperStore(str(tmp_path / "shadow.sqlite")), initial_cash="1000000",
+        broker = PaperBroker(PaperStore(str(tmp_path / "paper.sqlite")), initial_cash="1000000",
                              risk_pct=risk, economics_mode="BINDING", clock_fn=lambda: http.now.isoformat())
-        from rc6_shadow_runtime import debt_capacity
-        from rc6_shadow_runtime.spot_exit_replay import run_closed, _path
-        from rc6_shadow_runtime.debt_capacity_replay import read_result
-        original = debt_capacity.preselect
-        with monkeypatch.context() as local:
-            local.setattr(debt_capacity, "preselect", lambda **kw: pytest.fail("PAPER performed counterfactual"))
-            reason, detail = rejected(broker, q)
-            assert run_closed(broker.store.path, AT)["state"] == "NOT_DUE"
-            assert not _path(broker.store.path).exists()
+        import builtins
+        original = builtins.__import__
+        def guard(name, *args, **kwargs):
+            if name.startswith("rc6_shadow_runtime"):
+                pytest.fail("PAPER performed retired counterfactual")
+            return original(name,*args,**kwargs)
+        monkeypatch.setattr(builtins,"__import__",guard)
+        reason, detail = rejected(broker,q)
         with broker.store.connect() as db:
             key, digest = db.execute("SELECT decision_key,payload_sha256 FROM paper_fi_capacity_capture").fetchone()
-            assert db.execute("SELECT payload_sha256 FROM decision_evidence_snapshots WHERE decision_key=?", (key,)).fetchone()[0] == digest
-            before = list(db.iterdump())
-        assert read_result(broker.store.path, key)["state"] == "NO_VERIFICADO"
-        called = []
-        monkeypatch.setattr(debt_capacity, "preselect", lambda **kw: called.append(kw) or original(**kw))
-        close = AT + timedelta(hours=8)
-        cut = run_closed(broker.store.path, close)
-        assert cut["debt_capacity"]["processed"] == 1 and len(called) == 1
-        assert run_closed(broker.store.path, close)["debt_capacity"]["processed"] == 0
-        assert len(called) == 1
-        replay = read_result(broker.store.path, key, now=close)
-        assert read_result(broker.store.path, key, now=AT)["state"] == "NO_VERIFICADO"
-        assert replay["state"] == "REPLAYED_FACTS", replay
-        assert replay["entry_authority"] is False and replay["decision_effect"] == "NONE"
-        from rc6_trader_dashboard.projection import Store, Projection
-        from rc6_trader_dashboard.view_common import decision_detail
-        with Store(broker.store.path, now=close) as source:
-            row, = Projection(source).decisions().rows
-            assert row["final"] == "BLOCKED"
-            assert row["debt_capacity_shadow"] == replay
-            assert "debt_capacity_shadow.state" in {field.key for field in decision_detail(row)}
-        with broker.store.connect() as db:
-            assert list(db.iterdump()) == before
-            with pytest.raises(__import__("sqlite3").IntegrityError, match="IMMUTABLE_FI_CAPACITY_CAPTURE"):
+            assert db.execute("SELECT payload_sha256 FROM decision_evidence_snapshots WHERE decision_key=?",(key,)).fetchone()[0] == digest
+            with pytest.raises(__import__("sqlite3").IntegrityError,match="IMMUTABLE_FI_CAPACITY_CAPTURE"):
                 db.execute("DELETE FROM paper_fi_capacity_capture")
-            # Corrupt the source in this isolated fixture; a stored positive
-            # SHADOW result cannot survive changed raw bytes or a changed hash.
-            db.execute("UPDATE decision_evidence_snapshots SET payload_json=payload_json||' ' WHERE decision_key=?", (key,))
-        assert read_result(broker.store.path, key)["state"] == "NO_VERIFICADO"
-        from rc6_shadow_runtime.debt_capacity_replay import _replay
-        with broker.store.connect() as db:
-            locator = db.execute("SELECT * FROM paper_fi_capacity_capture").fetchone()
-            assert _replay(db, locator, close)["state"] == "NO_VERIFICADO"
-        assert len(called) == 1
     assert reason == "FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY"
     assert detail["fixed_income_exit_plan"]["quantity_vn"] == detail["model_entry"]["detail"]["quantity_vn"] == "10"
-    marker = detail["size_diagnostics"]["preselection_shadow"]
-    assert not marker["entry_authority"] and marker["mode"] == "SHADOW"
+    marker = detail["size_diagnostics"][CAPTURE_KEY]
+    assert not marker["entry_authority"] and marker["mode"] == "PAPER_FACTUAL_CAPTURE"
+    assert marker["schema"] == SCHEMA
+    assert marker["evaluation_policy"] == "POSTCLOSE_COUNTERFACTUAL_ONLY"
     assert marker["state"] == "NO_VERIFICADO" and marker["quantity_vn"] is None
-    shadow = replay["result"]
-    assert not shadow["entry_authority"] and shadow["mode"] == "SHADOW"
-    assert shadow["quantity_vn"] == expected
-    assert Decimal(shadow["entry_price"]) == broker._spot_fill_price(q.ask, side="BUY", contract=spec, at=AT)
-    assert Decimal(shadow["minimum_cash"]) > q.ask * spec.cash_multiplier
-    if expected:
-        assert shadow["state"] == "REVIEW_REQUIRED"
-        assert 0 < Decimal(shadow["principal_at_risk"]) == Decimal(shadow["minimum_cash"]) < 1000
-    else:
-        assert shadow["state"] == "HOLD" and Decimal(shadow["minimum_cash"]) > 500
 
 
 def test_fixed_redemption_review_is_never_an_intraday_counterfactual(tmp_path, monkeypatch):
     quote, _, broker = letter_broker(tmp_path, monkeypatch, risk_pct="0.00005")
     reason, detail = rejected(broker, quote)
     assert reason == "FI_NATIVE_MATURITY_REVIEWED_LOT_EXCEEDS_CAPACITY"
-    assert "preselection_shadow" not in detail["size_diagnostics"]
+    assert CAPTURE_KEY not in detail["size_diagnostics"]
 
 
-def example(family="OBLIGACIONES"):
-    spec = replace(contract("SYNTH", family), quantity_step=Decimal(2), minimum_quantity=Decimal(4))
-    fee = paper_cost_contract(family, "ARS", AT, symbol=spec.symbol, market=spec.market,
-                              settlement=spec.settlement, market_data_channel="IOL_REST")
-    return dict(contract=spec, cost=fee, at=AT, entry_price="10000",
-                model={"identity": list(spec.key), "lot_vn": "100", "quantity_vn": "10"},
-                sizing={"quantity_step": "2", "reviewed_quantity_vn": "10", "max_quantity_vn": "6",
-                        "qty_by_risk": "7", "qty_by_cash": "100", "qty_by_liquidity": "7",
-                        "qty_by_position_cap": "40", "qty_by_total_cap": "40",
-                        "per_trade_risk_budget": "1800", "concurrent_risk_remaining": "750"})
 
 
-@pytest.mark.parametrize("family", ["OBLIGACIONES", "BONOS", "LETRAS"])
-def test_counterfactual_uses_actual_step_minimum_and_five_limits(family):
-    from rc6_shadow_runtime.debt_capacity import preselect
-    case = example(family)
-    result = preselect(**case)
-    assert result["quantity_vn"] == "6"
-    assert result["principal_at_risk"] == str(600 + case["cost"].leg_cost(600, decision_at=AT))
-    assert result["minimum_quantity_vn"] == "4"
-    assert result["reviewed_shortfalls"] == ["concurrent", "liquidity"]
-    for field in ("cash", "liquidity", "position_cap", "total_cap"):
-        case = example(family)
-        case["sizing"].update({"qty_by_" + field: "3", "max_quantity_vn": "2"})
-        hold = preselect(**case)
-        assert hold["state"] == "HOLD" and hold["quantity_vn"] is None
-        assert field in hold["reviewed_shortfalls"]
 
 
-@pytest.mark.parametrize("defect", ["currency", "step", "missing_min", "unit", "price", "source",
-                                    "review", "capacity", "fee_boundary", "clock"])
-def test_unverified_counterfactual_never_suggests_a_lot(defect):
-    from rc6_shadow_runtime.debt_capacity import preselect
-    case = example()
-    if defect == "currency":
-        case["contract"] = replace(case["contract"], currency="USD_MEP")
-    elif defect == "step":
-        case["sizing"]["quantity_step"] = "1"
-    elif defect == "missing_min":
-        case["contract"] = replace(case["contract"], minimum_quantity=None)
-    elif defect == "unit":
-        case["model"]["lot_vn"] = "1"
-    elif defect == "price":
-        case["entry_price"] = "NaN"
-    elif defect == "source":
-        case["cost"] = example("BONOS")["cost"]
-    elif defect == "review":
-        case["model"]["quantity_vn"] = "8"
-    elif defect == "capacity":
-        case["sizing"]["max_quantity_vn"] = "7"
-    elif defect == "fee_boundary":
-        case["sizing"]["concurrent_risk_remaining"] = "600"
-    else:
-        case["at"] = "2025-12-01T14:00:00Z"
-    hold = preselect(**case)
-    assert hold["state"] == "HOLD" and hold["reason"] == "FI_SHADOW_CAPACITY_UNVERIFIED"
-    assert not hold["entry_authority"] and hold["quantity_vn"] is None
 
 
 def test_letter_intraday_exit_cannot_latch_stop_from_wrong_nominal_contract(
@@ -199,93 +107,14 @@ def test_letter_intraday_exit_cannot_latch_stop_from_wrong_nominal_contract(
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
-def replay_case():
-    from rc6_fixed_income_paper_model import nominal_terms
-    from rc6_shadow_runtime.debt_execution import _fee_contract
-    spec = contract("AL30", "BONOS")
-    manifest = nominal_terms(spec.key, spec, AT, snapshot={})
-    fee = paper_cost_contract("BONOS", "ARS", AT, symbol="AL30", market="BYMA",
-                              settlement="A-24HS", market_data_channel="IOL_REST")
-    signal_fee, _ = _fee_contract(spec.key, AT)
-    row = dict(id=104, t=AT.isoformat(), sym="AL30", family="BONOS", currency="ARS",
-               settlement="A-24HS", reason="FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY",
-               bound=True, minimum="1", step="1", quantity_step="1", multiplier=".01",
-               price="84000", ask="84000", lot_vn="100", model_vn="10", plan_vn="10",
-               reviewed_quantity_vn="10", qty_by_risk="1", qty_by_cash="100",
-               qty_by_liquidity="10", qty_by_position_cap="50", qty_by_total_cap="70",
-               max_quantity_vn="1", concurrent_risk_remaining="1000", per_trade_risk_budget="1800",
-               binding_limits=["RISK"], insufficient_limits=["RISK"],
-               entry_cash=str(8400 + signal_fee.leg_cost(8400, decision_at=AT)),
-               nominal_source_known_at=manifest["known_at"],
-               nominal_source_reference=manifest["reference"].split(":")[0],
-               fee_digest=fee.diagnostic()["policy_sha256"])
-
-    def probe(report):
-        return {"source_sha": "b" * 40, "state": "OBSERVED", "read_only": True, "orders_guard": "BLOCKED",
-                "operating_mode": "PRODUCTION_PAPER", "execution_mode": "SIMULATION", "shadow_isolated": True,
-                "chunks": [{"query_only": True, "real_orders_sent": 0, "observed_at_utc": AT.isoformat(),
-                            "report": report}]}
-
-    return probe({"debt_lots": [row]}), probe({"twenty": {"buys": {"2026-12-09": {
-        "BONOS": {"BLOCKED." + row["reason"]: 1}}}}})
 
 
-def test_shadow_debt_replay_counts_independent_windows_and_refuses_omissions():
-    from scripts.rc6_debt_replay import compare
-    probe, census = replay_case()
-    summary = compare(probe, census, "2026-12-09")
-    assert summary["entry_authority"] is False
-    assert summary["families"]["BONOS"]["proposed_vn"] == {"1": 1}
-    assert summary["families"]["BONOS"]["shortfalls"] == {"per_trade+concurrent": 1}
-    probe["chunks"][0]["report"]["debt_lots"] *= 2
-    with pytest.raises(ValueError, match="CENSUS"):
-        compare(probe, census, "2026-12-09")
 
 
-@pytest.mark.parametrize("defect", ["bound", "price", "minimum", "nominal_source_reference",
-                                    "nominal_source_known_at", "fee_digest", "plan_vn",
-                                    "entry_cash", "insufficient_limits"])
-def test_shadow_debt_replay_refuses_modified_or_missing_receipt(defect):
-    from scripts.rc6_debt_replay import compare
-    probe, census = replay_case()
-    probe["chunks"][0]["report"]["debt_lots"][0][defect] = None
-    with pytest.raises(ValueError):
-        compare(probe, census, "2026-12-09")
 
 
-@pytest.mark.parametrize("symbol,price,axis", [("AL30", 84000, "BOND_PAYMENT"),
-                                                ("YMCJO", 163000, "CORPORATE_PAYMENT")])
-def test_bond_shadow_reports_cost_of_later_sale_without_paying_unverified_coupons(symbol, price, axis):
-    from tests.test_rc6_shadow_debt_execution import live, quote
-    case = live(quote(symbol, AT, price - 10, price))
-    review = case["detail"]["investment_review"]["holding_comparison"]
-    assert review["review_event"] == axis and review["days_to_payment"] > 1
-    assert review["payment_currency"] == "USD" and review["quote_currency"] == "ARS"
-    assert Decimal(review["later_same_bid_pnl"]) < Decimal(review["intraday_same_bid_pnl"]) < 0
-    assert review["projected_income_included"] is False
-    assert not review["entry_authority"] and not review["overnight_authority"]
-    assert "maturity_difference_before_fees" not in review
-    assert [event["kind"] for event in case["events"]] == ["SHADOW_BUY"]
 
 
-def test_letter_shadow_only_compares_fixed_payment_after_independent_receipt():
-    from tests.test_rc6_letter_shadow_dispatch import book
-    from tests.test_rc6_299_lecap import CUT, FIXED
-    from tests.test_rc6_shadow_debt_execution import live
-    from rc6_shadow_runtime.debt_issuer import single_payment
-    early = CUT - timedelta(microseconds=1)
-    before = live(book(early, price="104"), at=early)
-    assert before["state"] == "HOLD" and "holding_comparison" not in before["detail"]["investment_review"]
-    case = live(book(CUT, price="104"), at=CUT)
-    assert case["state"] == "OPEN"
-    review = case["detail"]["investment_review"]["holding_comparison"]
-    assert review["review_event"] == "FIXED_TREASURY_MATURITY"
-    assert review["days_to_payment"] == 45 and review["payment_currency"] == "ARS"
-    projected = single_payment(FIXED, CUT)["final_per_vn"] * Decimal(case["detail"]["quantity_vn"])
-    assert Decimal(review["maturity_difference_before_fees"]) == (
-        projected - Decimal(case["entry_cash"])).quantize(Decimal(".01"))
-    assert not review["overnight_authority"] and not review["projected_income_included"]
-    assert not case["detail"]["coupon_cash_booked"]
 
 POLICY = "PRE_REVIEW_FULL_PRINCIPAL_V1"
 
@@ -435,23 +264,25 @@ def test_v1_uses_signed_second_book_for_smaller_lot_after_restart(
             assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
-def test_replay_preserves_actual_trade_cap_and_no_fund_credits():
-    from scripts.rc6_debt_replay import compare
-    probe, decisions = replay_case()
-    day = "2026-12-09"
-    probe["chunks"][0]["report"].update(
-        profile={"PAPER_RISK_PER_TRADE": "0.002"},
-        causal={"integrity": {}, "equity": [{"art": AT.isoformat(), "binding": True, "inputs_agree": True,
-                                            "lot": {"budget": "13500", "soft_pct": "1.5"}}]})
-    ledger = {"release_sha": probe["source_sha"], "state": "COMPLETE", "known_at": AT.isoformat(),
-              "safety": {"native_real_orders_sent": 0, "mode": "PRODUCTION_PAPER"},
-              "coverage": {"all_retained_rows_read": True},
-              "specialized": {"family_events": [], "family_lifecycles": []}}
-    result = compare(probe, decisions, day, ledger)
-    family = result["families"]["BONOS"]
-    assert family["windows"]["legacy_soft_2"] == family["windows"]["v1_existing"] == 0
-    assert family["windows"]["v1_soft_2"] == 1 and family["pre_review_v1"] == {"2": 1}
-    assert result["funding"]["cash_credited"] is False
-    ledger["safety"]["native_real_orders_sent"] = 1
-    with pytest.raises(ValueError, match="FI_REPLAY_LEDGER"):
-        compare(probe, decisions, day, ledger)
+def test_capacity_marker_is_only_factual_and_locator_never_changes_existing_hash():
+    import sqlite3
+    from rc6_debt_capacity_facts import LOCATOR_SCHEMA, REASON, locate, marker
+    with sqlite3.connect(":memory:") as db:
+        db.executescript(LOCATOR_SCHEMA)
+        facts = marker(at=AT, entry_price="100", fee_digest="f" * 64)
+        assert facts["schema"] == SCHEMA
+        assert facts["mode"] == "PAPER_FACTUAL_CAPTURE"
+        assert facts["evaluation_policy"] == "POSTCLOSE_COUNTERFACTUAL_ONLY"
+        assert facts["reason"] == "FI_CAPACITY_POSTCLOSE_EVALUATION_PENDING"
+        assert facts["entry_authority"] is False
+        assert facts["decision_effect"] == "NONE"
+        assert facts["quantity_vn"] is None
+        evidence = {"decision_key": "review-1", "decision": {"final_result": "BLOCKED", "reason": REASON},
+                    "inputs_used": {"size_diagnostics": {CAPTURE_KEY: facts}}}
+        locate(db, evidence, "a" * 64)
+        locate(db, evidence, "b" * 64)
+        assert db.execute("SELECT payload_sha256 FROM paper_fi_capacity_capture").fetchall() == [("a" * 64,)]
+        evidence["decision_key"] = "review-2"
+        evidence["decision"]["final_result"] = "APPROVE"
+        locate(db, evidence, "c" * 64)
+        assert db.execute("SELECT count(*) FROM paper_fi_capacity_capture").fetchone() == (1,)

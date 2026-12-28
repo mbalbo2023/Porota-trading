@@ -50,7 +50,7 @@ def test_connected_native_rows_reach_owner_writer_and_joint_nav_terms_without_fa
     assert marks["2026-12-04"]["known_at"] == AT.isoformat()
     assert datetime.fromisoformat(marks["2026-12-04"]["provider_bar_at"]).timestamp() == rows[-1]["time"]
     assert transport.calls == ["token", symbol, "bars"]
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
     summary = _fci_metadata(SimpleNamespace(path=str(tmp_path / "native.db")), AT)

@@ -49,10 +49,10 @@ def catalog(path, size=1):
 
 def test_new_identity_and_terms_are_mandatory_runtime_inputs():
     from scripts.porota_validate_deploy_artifact import is_runtime_relevant
-    from rc6_shadow_runtime import debt_execution as debt
+    import rc6_fixed_income_paper_contract as debt
     assert is_runtime_relevant("POROTA_SECTOR_IDENTITIES_V2.json")
     for path, _ in debt.SUPPLEMENTS:
-        assert is_runtime_relevant("rc6_shadow_runtime/" + path.name)
+        assert is_runtime_relevant("reference_data/financial/" + path.name)
 
 
 def test_all_keys_including_distinct_times_ambiguous_and_non_ohlcv(tmp_path):
@@ -93,9 +93,9 @@ def test_daily_conflict_keeps_distinct_scanner_terms_and_dated_debt_evidence(
     from be_paper_engine import PaperStore
     import bu_instrument_catalog as catalog_module
     from tests.test_rc6_etf_native_paper_model import _store_merv_stock_reference
-    from tests import test_rc6_letter_shadow_dispatch as letter
+    from tests import rc6_native_debt_receipt_fixtures as letter
 
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     store = PaperStore(tmp_path / "paper.sqlite")
     _store_merv_stock_reference(store, NOW, attested=attested)
     raw = dict(ticker="S29E7", type="LETRAS", market="BYMA", currency="ARS", settlement="A-24HS",
@@ -121,7 +121,7 @@ def test_daily_conflict_keeps_distinct_scanner_terms_and_dated_debt_evidence(
     # Preflight sees only PAPER. An older collector record cannot replace
     # a later dated rejection. A new synthetic receipt affects just S29E7.
     absent = check.census_receipt(store.path, NOW)
-    assert absent["structural_holds"]["FI_SHADOW_IOL_FLOW_SINGLE_PAYMENT_UNVERIFIED"] == 1
+    assert absent["structural_holds"]["FI_MODEL_IOL_FLOW_SINGLE_PAYMENT_UNVERIFIED"] == 1
     collector = tmp_path / "iol_family_reference_latest.json"
     collector.write_text(json.dumps({"source": "IOL_REST", "records": [letter.letter_record()]}))
     assert check.census_receipt(store.path, NOW) == absent
@@ -238,8 +238,8 @@ def test_sector_pass_never_hides_observation_only_parent_or_currency(monkeypatch
     report = coverage._census(NOW, dict.fromkeys(keys, {}), keys, keys, mapping, {}, {}, {})
     assert report["totals"]["mapped"] == 3
     assert report["totals"]["scanner_hold"] == 2 and report["totals"]["requires_live"] == 1
-    assert report["structural_holds"] == {"OPTION_UNDERLYING_T1_SHADOW_ONLY": 1,
-                                          "FI_SHADOW_NATIVE_QUOTE_ONLY": 1}
+    assert report["structural_holds"] == {"OPTION_UNDERLYING_T1_NO_ENTRY_AUTHORITY": 1,
+                                          "FI_MODEL_NATIVE_QUOTE_ONLY": 1}
     now_parent = (*parent[:4], "INMEDIATA")
     assert coverage._contract_block(option, {}, NOW, {"GGAL": [now_parent, parent]}, "GGAL", {}) is None
     monkeypatch.setattr(bu_instrument_catalog, "contract_for", contract_for)

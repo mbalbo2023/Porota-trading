@@ -1,4 +1,5 @@
 """Read PAPER evidence at its decision, fill and order-book clocks."""
+from rc6_runtime_default_contract import (ECONOMICS_REPORT_ONLY, HISTORICAL_ECONOMICS_MODE, recorded_economics_mode)
 import hashlib
 import json
 import re
@@ -344,13 +345,13 @@ def _fixed_income_hold_terms(row, facts, reason):
     prefix = "STRATEGY_NOT_VALIDATED:"
     if not reason.startswith(prefix):
         return
-    from .family_execution import REASONS
+    from .paper_reason_labels import REASONS, display_reason_code
 
     strategy = facts.get("strategy")
-    code = reason.removeprefix(prefix).strip()
+    code = display_reason_code(reason.removeprefix(prefix).strip())
     row.update(strategy=(strategy if isinstance(strategy, str) and strategy else "Validación de renta fija PAPER"),
                first_filter=REASONS.get(code, f"Se detuvo la validación de renta fija. {code}"))
-    if code == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" or (code.startswith("FI_SHADOW_PROVIDER_") and code in REASONS):
+    if code == "FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED" or (code.startswith("FI_MODEL_PROVIDER_") and code in REASONS):
         row["signal"] = "NOT_EVALUATED"
 
 
@@ -418,7 +419,7 @@ def _economics_terms(row, gate):
         row["economics_detail"].update(observed)
     mode = gate.get("economics_mode")
     row["economics_display"] = state
-    if mode in ("SHADOW", "BINDING"):
+    if recorded_economics_mode(mode) is not None:
         row["economics_detail"]["modo"] = mode
         row["economics_mode"] = mode
         if state in ("PASS", "FAIL"):
@@ -426,8 +427,10 @@ def _economics_terms(row, gate):
     elif state in ("PASS", "FAIL"):
         row["economics_display"] = f"{state} · modo sin acreditar"
     if state == "FAIL":
-        if mode == "SHADOW":
-            row["economics_reason"] = "Resultado económico negativo en SHADOW: evaluación observacional, no veto de admisión."
+        if mode == HISTORICAL_ECONOMICS_MODE:
+            row["economics_reason"] = "Resultado económico negativo en evaluación observacional histórica, no veto de admisión."
+        elif mode == ECONOMICS_REPORT_ONLY:
+            row["economics_reason"] = "Resultado económico negativo registrado como informe; no veta por esta política."
         elif mode == "BINDING":
             row["economics_reason"] = "Resultado negativo del filtro económico vinculante; no habilita una nueva apertura."
         else:
@@ -584,24 +587,6 @@ def book_source(record, contract_identity):
     return _book_origin(record, contract_identity)[0]
 
 
-def _net_path_point(row, path, value, quantity, entry, factor, fee):
-    """Only frozen full-lot marks before or at the first binding intention."""
-    point = object_terms(value)
-    if (path.get("schema") != "rc6.spot-bid-path.v1" or path.get("mode") != "SHADOW"
-            or path.get("scope") != "OBSERVED_BIDS_FULL_LOT_BEFORE_PARTIAL_SALES"
-            or path.get("decision_effect") != "OBSERVE_ONLY" or not point.get("market_source")
-            or number(point.get("quantity")) != quantity):
-        return None
-    times = [clock(v) for v in (row.get("opened_at"), point.get("book_at"), point.get("received_at"),
-             point.get("evaluated_at"), row.get("exit_due_at"), row.get("closed_at"))]
-    if not all(times) or times != sorted(times):
-        return None
-    bid, depth, sell, cost, net = (number(point.get(k)) for k in
-                                   ("bid", "available_depth", "sell_mark", "exit_cost", "net_mark"))
-    if (None in (bid, depth, sell, cost, net) or depth < quantity or not 0 < sell <= bid or cost < 0
-            or (sell * quantity * factor - entry * quantity * factor - fee - cost) != net):
-        return None
-    return net, times[1].isoformat()
 
 
 def _exit_mandate(row, report):
@@ -707,7 +692,7 @@ def _close_analysis(row, fills):
         return
     if row.get("asset_class") not in {"ACCIONES", "CEDEARS", "ETFS"}:
         return
-    report = {"alcance": "PAPER realizado y observaciones SHADOW. Ninguna alternativa es una venta."}
+    report = {"alcance": "PAPER realizado y observaciones del libro factual. Ninguna alternativa es una venta."}
     row["close_analysis"] = report
     _exit_mandate(row, report)
     gross, fee, exit_cost, actual = (number(row.get(k)) for k in ("gross_pnl", "entry_cost", "exit_cost", "net_pnl"))
@@ -736,38 +721,6 @@ def _close_analysis(row, fills):
             report["límite"] = "Supone vender el lote original sin costos ni deslizamiento. No acredita tamaño ni continuidad."
         else:
             report["trayectoria"] = "Sin mejor bid verificable. Ver cobertura y motivos de descarte."
-        replay = object_terms(row.get("shadow_exit_replay"))
-        if replay.get("state") == "REPLAYED_FACTS":
-            path = object_terms(replay.get("path"))
-            report["origen SHADOW"] = "Reproducción de observaciones factualizadas, exclusivamente fuera de rueda."
-        else:
-            # Historical inline observations remain historical, never
-            # represented as a completed deferred replay.
-            path = object_terms(object_terms(row.get("exit_latest_assessment")).get("shadow_path"))
-            report["origen SHADOW"] = ("Observación histórica previa a la separación."
-                if path else "Reproducción fuera de rueda no verificada: " + str(replay.get("reason") or "SIN_RECIBO"))
-        best_net = _net_path_point(row, path, path.get("best_net_before_intent"), quantity, entry, factor, fee)
-        if not best_net:
-            report["lote completo"] = "Sin marca neta acreditada hasta la primera intención de salida."
-            return
-        report["mejor neto SHADOW del lote hasta la intención"] = str(best_net[0])
-        report["libro del mejor neto"] = best_net[1]
-        protection = _net_path_point(row, path, path.get("protect_on_first_net_decline"), quantity, entry, factor, fee)
-        if protection and 0 < protection[0] <= best_net[0]:
-            report["libro del primer retroceso con ganancia"] = protection[1]
-            report["neto SHADOW al retroceso"] = str(protection[0])
-            report["diferencia del retroceso frente al neto realizado"] = str(protection[0] - actual)
-            later = object_terms(path.get("after_protection"))
-            signal = clock(path["protect_on_first_net_decline"].get("evaluated_at"))
-            subsequent = _net_path_point(row, path, later.get("point"), quantity, entry, factor, fee)
-            if (later.get("status") == "FULL_LOT_MARK" and subsequent
-                    and clock(later.get("signal_at")) == signal
-                    and clock(later.get("book_at")) == clock(subsequent[1]) > signal):
-                report["libro del primer precio posterior a la señal"] = subsequent[1]
-                report["neto SHADOW al primer libro posterior"] = str(subsequent[0])
-                report["diferencia del primer libro posterior frente al neto realizado"] = str(subsequent[0] - actual)
-            else:
-                report["precio posterior"] = "Sin primer libro posterior acreditado para el lote completo."
     except (ArithmeticError, TypeError, ValueError, KeyError, RecursionError):
         report["trayectoria"] = "Datos insuficientes para conciliar unidad, costo y trayectoria del lote."
 
@@ -976,7 +929,7 @@ def carry_terms(row, receipt, now):
         comparison = {"neto de salida inmediata": str(immediate), "neto medio modelado al continuar": str(mean),
                       "riesgo de salto descontado": str(stress), "ventaja de continuar tras estrés": str(advantage)}
         if reason == "CARRY_NET_AFTER_GAP_INSUFFICIENT" and advantage > 0 and mean <= 0:
-            comparison["lectura SHADOW"] = ("Esperar mejoraba el resultado estimado tras estrés, pero el neto esperado "
+            comparison["lectura económica"] = ("Esperar mejoraba el resultado estimado tras estrés, pero el neto esperado "
                                            "seguía sin ser positivo. El mandato exigía ambas condiciones.")
         row["carry"]["comparison"] = comparison
 
@@ -1109,9 +1062,6 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     else:
         row.update(book_window(store,row,side,end,budget,deadline))
     if closed:
-        if row.get("asset_class") in {"ACCIONES","CEDEARS","ETFS"}:
-            from rc6_shadow_runtime.spot_exit_replay import read_position
-            row["shadow_exit_replay"] = read_position(store.path,row["paper_id"],source_connection=store.connection,now=now)
         _close_analysis(row, fills)
     row["mfe_reason"] = row["mae_reason"] = row.get("trajectory_reason")
     row["trajectory_coverage_reason"] = row.get("trajectory_reason")

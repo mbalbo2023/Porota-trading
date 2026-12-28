@@ -25,6 +25,7 @@ import time
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from scripts.rc6_iol_rest_units import HISTORICAL_COLLECTOR, HISTORICAL_TIMER
 
 LEGACY_NAMES = (
     "porota_production_observer", "porota_production_dashboard", "porota_trading_bot",
@@ -179,6 +180,11 @@ def unit_inventory(source=REPO, *, run=subprocess.run):
                                   for name in discovered):
         return {"status": "NO_VERIFICADO", "units": []}
     definitions = {Path(path).name: item for path, item in units.items()}
+    if policy_available:
+        masks = policy.get("retired_observation_unit_masks", [])
+        if set(masks) != {HISTORICAL_COLLECTOR, HISTORICAL_TIMER}:
+            return {"status": "NO_VERIFICADO", "units": []}
+        definitions.update({name: {"role": "RETIRED_OBSERVATION_MASK"} for name in masks})
     rows = []
     for name in sorted(set(definitions) | discovered):
         item = definitions.get(name, {"role": "UNKNOWN"})

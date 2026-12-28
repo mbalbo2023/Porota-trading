@@ -10,10 +10,8 @@ import bu_instrument_catalog as catalog
 import di_caucion_cash_sweep_runtime_hf6 as sweep
 from rc6_caucion_horizon import compare_terms, native_review
 from rc6_caucion_repo_book import iol_offers_from_store
-from rc6_shadow_runtime import repo_execution as repo
 from tests.test_rc6_iol_caucion_book_runtime import _read_tick
 from tests.test_rc6_native_caucion_paper_model import AT, DUE, publish, runtime
-from tests.test_rc6_shadow_repo_execution import prospective, snapshot
 
 
 def offer(days, rate, depth=1_000_000):
@@ -54,24 +52,8 @@ def reserve(store, amount, due):
             (AT.isoformat(), str(-amount), json.dumps({"due_at": due.isoformat()})))
 
 
-def test_archived_ars_terms_are_compared_without_claiming_depth_or_booking_more_placements():
-    opened, = repo._history(AT)
-    assert opened['instrument'] == 'PESOS1'
-    alternatives = opened['tenor_comparison']
-    assert [c['days'] for c in alternatives] == [1,2,3]
-    assert [c['rate_pct'] for c in alternatives] == ['21.6','20.5','20.8']
-    assert all(not c['entry_authority'] and 'events' not in c for c in alternatives)
-    assert [c['preferred'] for c in alternatives] == [True, False, False]
-    assert D(alternatives[2]['net']) > D(alternatives[0]['net'])
 
 
-@pytest.mark.parametrize('short,long,chosen', [(30,38,2), (30,20,1), (30,30,1)])
-def test_shadow_compares_capital_days_while_retaining_the_original_net_benchmark(short,long,chosen):
-    cases = prospective(snapshot([offer(1,short),offer(2,long)],section=AT),AT)
-    baseline, = [item for item in cases if item['state']=='OPEN']
-    assert baseline['term_days']==2
-    selected, = [c for c in baseline['tenor_comparison'] if c['preferred']]
-    assert selected['days']==chosen
 
 
 @pytest.mark.parametrize('days', [2,5])

@@ -14,17 +14,17 @@ MANIFEST = ARCHIVE / "requirements.archive.cp312-linux-amd64.json"
 
 
 class ArchiveDependencyManifestTest(TestCase):
-    def test_archive_has_only_two_wheel_outputs_and_exact_ancestor_build_support(self):
+    def test_archive_has_three_wheel_outputs_and_exact_ancestor_build_support(self):
         archive = wheelhouse.manifest(LOCK, MANIFEST, "archive")
         runtime = wheelhouse.manifest(ROOT / "requirements.lock.txt", ROOT / "requirements.lock.cp312-linux-amd64.json")
-        self.assertEqual(set(archive["archive"]), {"ppi-client", "signalrcoreppi"})
+        self.assertEqual(set(archive["archive"]), {"ppi-client", "signalrcoreppi", "requests-toolbelt"})
         self.assertTrue(set(archive["archive"]).isdisjoint(runtime["runtime"]))
         self.assertEqual(archive["qualification_ancestor"], runtime["qualification_ancestor"])
         self.assertEqual(archive["qualification_ancestor"]["runtime_count"],
-                         len(runtime["runtime"]) + len(archive["archive"]))
+                         len(set(runtime["runtime"]) | set(archive["archive"]) | wheelhouse.RETIRED_GRAPH_NAMES))
         self.assertEqual({name: runtime["runtime"][name] for name in archive["build_support"]},
                          archive["build_support"])
-        self.assertEqual(len(wheelhouse._input_records(archive, "archive")), 5)
+        self.assertEqual(len(wheelhouse._input_records(archive, "archive")), 6)
         self.assertNotIn("runtime", archive)
         with self.assertRaisesRegex(AssertionError, "DEPENDENCY_PROFILE_MISMATCH"):
             wheelhouse.manifest(LOCK, MANIFEST)
@@ -45,7 +45,7 @@ class ArchiveDependencyManifestTest(TestCase):
                 dist = overlay / f"{name.replace('-', '_')}-{version}.dist-info"
                 dist.mkdir()
                 (dist / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n\n")
-            for module in ("ppi_client", "signalrcore"):
+            for module in ("ppi_client", "signalrcore", "requests_toolbelt"):
                 package = overlay / module
                 package.mkdir()
                 (package / "__init__.py").write_text("raise AssertionError('SDK must not be imported')\n")
@@ -53,3 +53,17 @@ class ArchiveDependencyManifestTest(TestCase):
             (overlay / "untrusted.pth").write_text("raise AssertionError('path injection')\n")
             with self.assertRaisesRegex(AssertionError, "ARCHIVE_OVERLAY_PATH_INJECTION"):
                 wheelhouse.verify_archive(LOCK, overlay)
+
+    def test_exclusive_archive_transitive_cannot_be_missing_or_incompatible(self):
+        from types import SimpleNamespace
+        runtime = wheelhouse.pins(ROOT / "requirements.lock.txt")
+        archive = wheelhouse.pins(LOCK)
+        declared = [SimpleNamespace(requires=["requests-toolbelt>=0.9.1", "requests>=2.25.1"])]
+        wheelhouse.verify_archive_transitives(declared, runtime, archive)
+        missing = dict(archive)
+        del missing["requests-toolbelt"]
+        with self.assertRaisesRegex(AssertionError, "ARCHIVE_TRANSITIVE_PIN_MISSING:requests-toolbelt"):
+            wheelhouse.verify_archive_transitives(declared, runtime, missing)
+        missing["requests-toolbelt"] = "0.8"
+        with self.assertRaisesRegex(AssertionError, "ARCHIVE_TRANSITIVE_PIN_INCOMPATIBLE:requests-toolbelt"):
+            wheelhouse.verify_archive_transitives(declared, runtime, missing)

@@ -13,8 +13,8 @@ from rc6_dynamic_universe.orchestrator import (EnginePolicy, UniverseOrchestrato
 from rc6_dynamic_universe.routing import (strategy_route, dispatch_observation,
     option_observation_universe)
 from rc6_dynamic_universe.runtime import read_runtime
-from cf_intraday_scalping import shadow_sampling_plan
-from scripts.rc6_dynamic_universe_shadow import run_shadow
+from cf_intraday_scalping import observation_sampling_plan
+from rc6_dynamic_universe.live import plan_observations
 from tests.test_rc6_dynamic_tradeability import instrument, daily, quotes, audited_sessions
 from tests.test_rc6_ppi_capacity_benchmark import wire, measure
 
@@ -133,14 +133,15 @@ def test_iol_book_cannot_complete_native_ppi_spot_warmup():
 
 
 @pytest.mark.parametrize("family", ["ACCIONES", "CEDEARS", "ETFS"])
-def test_iol_equity_shadow_requires_its_own_trades_and_book(family):
+def test_iol_equity_observation_requires_its_own_trades_and_book(family):
     assets = catalog(1)
     assets[0]["instrument_type"] = family
     planner = UniverseOrchestrator(assets, policy=EnginePolicy(engine="EQUITY_SPOT", warmup_samples=3))
     scope = dict(session_open=OPEN, frozen=frozen(assets), market_provider="IOL_REST")
-    measured = dict(capacity(), measured_identities=[identity(assets[0])])
-    previous = planner.plan(at=OPEN, capacity={}, **scope)
+    historical = dict(capacity(), measured_identities=[identity(assets[0])])
+    previous = planner.plan(at=OPEN, capacity=historical, **scope)
     assert previous["telemetry"][0]["state"] == "DISCOVERY"
+    measured = {**historical, "status": "PAPER_OPERATIONAL_CAPACITY", "mode": "PRODUCTION_PAPER"}
     previous = planner.plan(at=OPEN, capacity=measured, previous=previous, **scope)
     assert previous["telemetry"][0]["state"] == "WARM"
 
@@ -295,7 +296,7 @@ def test_joint_budget_shares_book_and_rejected_task_does_not_advance_checkpoint(
 
 
 def test_existing_scalping_adapter_is_shadow_and_real_routes_never_called():
-    assets=catalog(); report=shadow_sampling_plan(assets,at=OPEN,session_open=OPEN,frozen=frozen(assets),capacity=capacity(),policy=POLICY)
+    assets=catalog(); report=observation_sampling_plan(assets,at=OPEN,session_open=OPEN,frozen=frozen(assets),capacity=capacity(),policy=POLICY)
     assert report['real_orders_sent']==0 and report['real_routes']=='NOT_CALLED'
     assert all(not r['entry_authority'] for r in report['telemetry'])
     root=Path(__file__).resolve().parents[1]
@@ -365,45 +366,6 @@ def test_runtime_ready_view_keeps_every_ready_family_and_does_not_mutate_catalog
     assert Path(store.path).read_bytes()==before
 
 
-def test_shared_exit_lab_uses_actual_dependency_or_explicitly_reports_missing():
-    from rc6_dynamic_universe.economics import (shadow_exit_lab, shadow_economics,
-                                               preregister_exit_variants)
-    try:
-        from rc6_performance.replay import ExitPolicy
-        from rc6_performance.costs import paper_fee_model
-    except ModuleNotFoundError:
-        assert shadow_exit_lab([],[],[],fees=None)['reason']=='DEPENDENCY_PR_456_NOT_INTEGRATED'
-        assert shadow_economics({})['status']=='NO_VERIFICADO'
-        return
-    from decimal import Decimal
-    entry={'id':'paper-test','symbol':'A','asset_class':'ACCIONES','settlement':'A-24HS',
-           'currency':'ARS','market':'BYMA','opened_at':OPEN.isoformat(),'entry_price':'100','quantity':'1'}
-    deadline=OPEN+timedelta(minutes=10)
-    base=ExitPolicy('FACTUAL',Decimal('.02'),Decimal('.05'),99999)
-    registered=preregister_exit_variants(base,as_of=OPEN,eod_at=deadline,volatility='.01',
-        volatility_available_at=OPEN-timedelta(minutes=1),horizon_seconds=3600)
-    assert registered['policies'][0] is base and not registered['parameter_promotion']
-    path=[]
-    for second,bid in ((60,'103'),(120,'97'),(600,'101')):
-        at=OPEN+timedelta(seconds=second)
-        book={k:entry[k] for k in ('symbol','asset_class','settlement','currency','market')}
-        book.update(bid=bid,ask=str(Decimal(bid)+1),bid_size='100',ask_size='100',
-                    book_at=at.isoformat(),observed_at=at.isoformat(),source='PPI_PRIMARY')
-        path.append({'as_of':at.isoformat(),'book':book})
-    result=shadow_exit_lab([entry],registered['policies'],path,fees=paper_fee_model('ACCIONES'),
-                           replay_kwargs={'eod_at':deadline.isoformat(),'slippage':'0'})
-    assert result['status']=='SHADOW_REPLAY' and result['edge_oos']=='NO_VERIFICADO'
-    assert len({r['input_sha256'] for r in result['results']})==1
-    assert all(r['result']['factual_entry']==entry for r in result['results'])
-    assert result['results'][0]['forward_label']['mfe_observed']==Decimal('.03')
-    assert result['results'][0]['forward_label']['mae_observed']==Decimal('-.03')
-    assert all(c['complete_eod_labels']==1 and c['continuous_hit_probability']=='NO_VERIFICADO'
-               for c in result['entry_hour_cohorts'])
-    assert not result['real_order_routes'] and all(not r['result']['real_order_routes'] for r in result['results'])
-    partial=shadow_exit_lab([entry],registered['policies'],path[:-1],fees=paper_fee_model('ACCIONES'),
-                            replay_kwargs={'eod_at':deadline.isoformat()})
-    assert all(c['complete_eod_labels']==0 and c['sampled_target_touch_fraction'] is None
-               for c in partial['entry_hour_cohorts'])
 
 
 class SyntheticBenchmarkReader:
@@ -439,76 +401,121 @@ class SyntheticBenchmarkReader:
         self.session.close()
 
 
-def _shadow_anomaly_inputs(wire):
-    assets=catalog(25); target=assets[-1]
-    preopen=OPEN-timedelta(minutes=10)
-    bundle={'safety':{'mode':'PRODUCTION_PAPER','real_orders_sent':0,'real_routes':'NOT_CALLED'},
-        'as_of':preopen.isoformat(),'session_open':OPEN.isoformat(),'frozen_at':preopen.isoformat(),
-        'preopen_cutoff':'2026-10-02T20:00:00+00:00','sessions':audited_sessions(),'catalog':assets,
-        'history':sum([daily(a) for a in assets[:-1]],[]),'preopen_observations':sum([quotes(a) for a in assets[:-1]],[])}
-    before=run_shadow(bundle)
-    from tests.test_rc6_dynamic_tradeability import profiles,intraday
-    measured=measure(wire,batches=(20,),cadence_seconds=1,reader_factory=SyntheticBenchmarkReader)
-    # Exercise the complete benchmark receipt and the real capacity verifier.
-    # It is synthetic fixture evidence only, never a market measurement.
-    assert measured['status']=='OPEN_OBSERVATIONS_RECORDED' and measured['market_phase']=='OPEN'
-    assert measured['evidence_digest']==digest({k:v for k,v in measured.items() if k!='evidence_digest'})
-    assert measured['wire_metrics']['requests']==len(wire[1])==len(measured['observations'])+1
-    at=wire[0].now()+timedelta(seconds=2)
-    bundle.update(as_of=at.isoformat(),capacity_report=measured,intraday_history=profiles(target))
-    bundle['observations']=[{'identity':identity(target),'source':'SHADOW_TEST_RADAR','source_at':r['observed_at'],
-        'received_at':r['published_at'],'useful':True,'fields':{k:r[k] for k in ('cumulative_volume','price','trades','spread_bps')},
-        'volume_unit':'SHARES'} for r in [intraday(target,'2026-10-05',25,volume=80),intraday(target,'2026-10-05',30,volume=400)]]
+def _native_anomaly_inputs():
+    from rc6_dynamic_universe.iol_capacity import cycle_evidence
+    from tests.test_rc6_dynamic_tradeability import profiles, intraday
+
+    assets = catalog(25)
+    target = assets[-1]
+    preopen = OPEN - timedelta(minutes=10)
+    bundle = {'safety': {'mode': 'PRODUCTION_PAPER', 'real_orders_sent': 0, 'real_routes': 'NOT_CALLED'},
+        'as_of': preopen.isoformat(), 'session_open': OPEN.isoformat(), 'frozen_at': preopen.isoformat(),
+        'market_provider': 'IOL_REST',
+        'preopen_cutoff': '2026-10-02T20:00:00+00:00', 'sessions': audited_sessions(), 'catalog': assets,
+        'history': sum([daily(a) for a in assets[:-1]], []),
+        'preopen_observations': sum([quotes(a) for a in assets[:-1]], [])}
+    before = plan_observations(bundle)
+    # Synthetic completed IOL cycles, including the out-of-basket target.
+    # These are local fixtures, not actual provider measurements.
+    generation = 'a' * 64
+    cohort = [identity(a) for a in assets[:3] + [target]]
+    budget = {'calls_per_minute': 60, 'scanner_batch_limit': 4, 'scanner_calls_per_instrument': 3,
+              'batches_per_minute': 1, 'planned_exit_calls': 2}
+    cycles = []
+    for n, minute in enumerate((28, 29, 30), 1):
+        start = OPEN + timedelta(minutes=minute)
+        at = start + timedelta(seconds=6)
+        metrics = {'provider': 'IOL_REST', 'authenticated': True, 'trade_stream_state': 'SUBSCRIBED',
+                   'session_generation': generation, 'wire_attempts': 3 * len(cohort) * n,
+                   'rate_limited_attempts': 0}
+        pairs = [[list(key), start.isoformat(), (start + timedelta(seconds=1)).isoformat(),
+                  at.isoformat(), generation] for key in cohort]
+        cycles.append({**cycle_evidence(metrics, pairs, budget, complete=True),
+                       'started_at': start.isoformat(), 'finished_at': at.isoformat()})
+    bundle.update(as_of=at.isoformat(), capacity_report=cycles, intraday_history=profiles(target))
+    bundle['observations'] = [
+        {'identity': identity(target), 'source': 'IOL_REST', 'endpoint': 'current',
+         'source_at': r['observed_at'], 'received_at': (datetime.fromisoformat(r['observed_at'])
+            + timedelta(seconds=6)).isoformat(), 'book_at': r['published_at'], 'book_useful': True,
+         'is_trade': True, 'useful': True, 'fields': {k: r[k] for k in
+             ('cumulative_volume', 'price', 'trades', 'spread_bps')}, 'volume_unit': 'SHARES'}
+        for r in [intraday(target, '2026-10-05', 25, volume=80),
+                  intraday(target, '2026-10-05', 30, volume=400)]]
     return bundle, before, identity(target)
 
 
-def _assert_shadow_anomaly(bundle, before, target):
-    after=run_shadow(bundle,previous={'engines':before['engines'],'frozen':before['frozen']})
-    event=next(e for e in after['events']['events'] if tuple(e['identity'])==target)
+def _assert_native_anomaly(bundle, before, target):
+    after = plan_observations(bundle, previous={'engines': before['engines'], 'frozen': before['frozen']})
+    event = next(e for e in after['events']['events'] if tuple(e['identity']) == target)
     assert event['promotion_candidate'] and 'RVOL_ANOMALY' in event['reason_codes']
-    assert after['frozen']==before['frozen']
-    assert after['real_orders_sent']==0 and after['real_routes']=='NOT_CALLED'
-    scalping=after['engines']['SCALPING']
-    assert scalping['phase']=='OPEN'
-    row=next(r for r in scalping['telemetry'] if tuple(r['identity'])==target)
-    assert row['signal_result']=='NOT_READY' and row['entry_authority'] is False
-    assert row['paper_result']=='NOT_CALLED' and row['risk_result']=='NOT_CALLED'
+    assert after['frozen'] == before['frozen']
+    assert after['real_orders_sent'] == 0 and after['real_routes'] == 'NOT_CALLED'
+    scalping = after['engines']['SCALPING']
+    assert scalping['phase'] == 'OPEN'
+    row = next(r for r in scalping['telemetry'] if tuple(r['identity']) == target)
+    assert row['signal_result'] == 'NOT_READY' and row['entry_authority'] is False
+    assert row['paper_result'] == 'NOT_CALLED' and row['risk_result'] == 'NOT_CALLED'
     return after, scalping, row
 
 
-def test_shadow_runner_persists_preopen_and_outside_basket_anomaly_path(wire):
-    bundle, before, target=_shadow_anomaly_inputs(wire)
-    after, scalping, row=_assert_shadow_anomaly(bundle,before,target)
-    assert scalping['capacity']['status']=='SHADOW_RECOMMENDATION'
-    assert scalping['capacity']['safe_limit']>0
-    assert scalping['capacity']['evidence_digest']==bundle['capacity_report']['evidence_digest']
-    assert row['state']=='WARM'
+def test_native_runner_persists_preopen_and_outside_basket_anomaly_path():
+    bundle, before, target = _native_anomaly_inputs()
+    after, scalping, row = _assert_native_anomaly(bundle, before, target)
+    assert scalping['capacity']['status'] == 'PAPER_OPERATIONAL_CAPACITY'
+    assert scalping['capacity']['safe_limit'] == 3
+    assert scalping['capacity']['evidence_digest'] == digest(bundle['capacity_report'])
+    assert row['state'] == 'WARM'
     assert 'RVOL_ANOMALY' in row['promotion_reasons'] and row['promoted_at'] is not None
 
 
-def test_shadow_runner_anomaly_without_verified_capacity_remains_discovery(wire):
-    bundle, before, target=_shadow_anomaly_inputs(wire)
-    # A self-consistent receipt with NO_VERIFICADO status must not grant
-    # capacity even at the same valid OPEN clock where radar detected RVOL.
-    measured=bundle['capacity_report']
-    measured['status']='NO_VERIFICADO'
-    measured['evidence_digest']=digest({k:v for k,v in measured.items() if k!='evidence_digest'})
-    after, scalping, row=_assert_shadow_anomaly(bundle,before,target)
-    assert scalping['capacity']['status']=='NO_VERIFICADO'
-    assert scalping['capacity']['reason_codes']==['OPEN_READONLY_EVIDENCE_REQUIRED']
-    assert scalping['capacity']['safe_limit']==0
-    assert row['state']=='DISCOVERY' and 'SCANNER_CAPACITY' in row['rejection_reason']
-    assert target not in map(tuple,scalping['selected'])
-    assert after['aggregate_schedule']['tasks']==[]
+def test_native_runner_anomaly_without_verified_capacity_remains_discovery():
+    bundle, before, target = _native_anomaly_inputs()
+    # A synthetic rate-limited receipt cannot grant capacity despite RVOL.
+    bundle['capacity_report'][-1]['rate_limited_attempts'] = 1
+    after, scalping, row = _assert_native_anomaly(bundle, before, target)
+    assert scalping['capacity']['status'] == 'NO_VERIFICADO'
+    assert scalping['capacity']['reason_codes'] == ['IOL_CAPACITY_RATE_LIMITED']
+    assert scalping['capacity']['safe_limit'] == 0
+    assert row['state'] == 'DISCOVERY' and 'SCANNER_CAPACITY' in row['rejection_reason']
+    assert target not in map(tuple, scalping['selected'])
+    assert after['aggregate_schedule']['tasks'] == []
 
 
-def test_economics_dependency_absence_is_explicit_never_an_alternate_cost_model(monkeypatch):
-    import rc6_dynamic_universe.economics as economic
-    def missing(name):
-        raise ModuleNotFoundError(name=name)
-    monkeypatch.setattr(economic,'import_module',missing)
-    assert economic.shadow_economics({})['reason']=='DEPENDENCY_PR_456_NOT_INTEGRATED'
-    assert economic.shadow_exit_lab([],[],[],fees=None)['status']=='NO_VERIFICADO'
+@pytest.mark.parametrize('provider', [None, 'PPI', 'PPI_REST', 'unknown', ''])
+def test_public_observation_planner_requires_explicit_native_provider(provider, monkeypatch):
+    import builtins
+    original_import = builtins.__import__
+
+    def reject_historical_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == 'rc6_dynamic_universe.capacity' or (
+                level == 1 and name == 'capacity' and (globals or {}).get('__package__') == 'rc6_dynamic_universe'):
+            pytest.fail('Historical PPI capacity import is forbidden in native planner')
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, '__import__', reject_historical_import)
+    bundle = {'safety': {'mode': 'PRODUCTION_PAPER', 'real_orders_sent': 0, 'real_routes': 'NOT_CALLED'}}
+    if provider is not None:
+        bundle['market_provider'] = provider
+    with pytest.raises(ValueError, match='PAPER_SELECTION_REQUIRES_IOL'):
+        plan_observations(bundle)
+
+
+def test_historical_benchmark_receipt_cannot_fund_native_observation(wire):
+    bundle, before, target = _native_anomaly_inputs()
+    measured = measure(wire, batches=(20,), cadence_seconds=1, reader_factory=SyntheticBenchmarkReader)
+    # Retain offline receipt integrity regression without admitting it into the native scheduler.
+    assert measured['status'] == 'OPEN_OBSERVATIONS_RECORDED' and measured['market_phase'] == 'OPEN'
+    assert measured['evidence_digest'] == digest({k: v for k, v in measured.items() if k != 'evidence_digest'})
+    assert measured['wire_metrics']['requests'] == len(wire[1]) == len(measured['observations']) + 1
+    bundle['capacity_report'] = measured
+    with pytest.raises(ValueError, match='PAPER_SELECTION_REQUIRES_IOL'):
+        plan_observations({**bundle, 'market_provider': 'PPI'}, previous=before)
+    after, scalping, row = _assert_native_anomaly(bundle, before, target)
+    assert scalping['capacity']['status'] == 'NO_VERIFICADO'
+    assert scalping['capacity']['safe_limit'] == 0
+    assert row['state'] == 'DISCOVERY'
+    assert after['aggregate_schedule']['tasks'] == []
+
 
 
 def test_global_serial_budget_is_not_multiplied_by_independent_engine_limits():
@@ -561,41 +568,59 @@ def test_runtime_current_book_has_distinct_clocks_and_cannot_promote_unconfirmed
     assert current['entry_authority'] is False
 
 
-@pytest.mark.parametrize('alias',['report_tmp','checkpoint_tmp','checkpoint_lock','report_is_lock'])
-def test_cli_cannot_alias_input_or_outputs_through_temporary_or_lock_paths(tmp_path,monkeypatch,alias):
-    from scripts.rc6_dynamic_universe_shadow import main
-    target=tmp_path/'report.json'; checkpoint=tmp_path/'checkpoint.json'
-    source=tmp_path/'input.json'
-    if alias=='report_tmp': source=target.with_suffix('.json.tmp')
-    if alias=='checkpoint_tmp': source=checkpoint.with_suffix('.json.tmp')
-    if alias=='checkpoint_lock': source=checkpoint.with_suffix('.json.lock')
-    if alias=='report_is_lock': target=checkpoint.with_suffix('.json.lock')
-    at=OPEN-timedelta(minutes=15)
-    bundle={'as_of':at.isoformat(),'session_open':OPEN.isoformat(),'catalog':catalog(2),
-        'safety':{'mode':'SIMULATION','real_orders_sent':0,'real_routes':'NOT_CALLED'},
-        'sessions':audited_sessions(),'preopen_cutoff':'2026-10-02T20:00:00+00:00',
-        'frozen_at':at.isoformat(),'observation_read_truncated':True}
-    assert run_shadow(bundle)['input_quality']['observation_read_truncated'] is True
-    original=json.dumps(bundle); source.write_text(original)
-    monkeypatch.setattr('sys.argv',['shadow','--input',str(source),'--out',str(target),'--checkpoint',str(checkpoint)])
-    with pytest.raises(ValueError,match='OUTPUT_MUST_BE_SEPARATE_FROM_INPUT'): main()
-    assert source.read_text()==original and not checkpoint.exists()
-
-
-def test_cli_atomic_report_does_not_follow_existing_temporary_hardlink(tmp_path,monkeypatch):
-    from scripts.rc6_dynamic_universe_shadow import main
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_paper_evidence_writer_never_overwrites_protected_or_aliased_source(tmp_path, kind):
     import os
-    at=OPEN-timedelta(minutes=15)
-    bundle={'as_of':at.isoformat(),'session_open':OPEN.isoformat(),'catalog':catalog(2),
-        'safety':{'mode':'SIMULATION','real_orders_sent':0,'real_routes':'NOT_CALLED'},
-        'sessions':audited_sessions(),'preopen_cutoff':'2026-10-02T20:00:00+00:00','frozen_at':at.isoformat()}
-    source=tmp_path/'input.json'; target=tmp_path/'report.json'; checkpoint=tmp_path/'checkpoint.json'
-    original=json.dumps(bundle); source.write_text(original)
-    stale=target.with_suffix('.json.tmp'); os.link(source,stale)
-    monkeypatch.setattr('sys.argv',['shadow','--input',str(source),'--out',str(target),'--checkpoint',str(checkpoint)])
-    assert main()==0
-    assert source.read_text()==original and stale.read_text()==original
-    report=json.loads(target.read_text()); saved=json.loads(checkpoint.read_text())
-    assert report['frozen']==saved['frozen'] and report['real_orders_sent']==0
-    assert target.stat().st_mode&0o777==0o600 and checkpoint.stat().st_mode&0o777==0o600
-    assert not list(tmp_path.glob('.*.tmp'))
+    from rc6_paper_evidence_files import EvidenceFiles
+    source = tmp_path / 'input.json'
+    source.write_bytes(b'{"immutable":true}')
+    output = tmp_path / 'paper-evidence'
+    output.mkdir()
+    alias = output / 'status.json'
+    if kind == 'hardlink':
+        os.link(source, alias)
+    else:
+        alias.symlink_to(source)
+    with EvidenceFiles(output, protected=[source]) as files:
+        with pytest.raises(ValueError, match='ALIAS_FORBIDDEN'):
+            files.write('status.json', {'other': True})
+    assert source.read_bytes() == b'{"immutable":true}'
+
+
+@pytest.mark.parametrize("rows", [
+    [(1, "PRODUCTION_PAPER", 0.0)],
+    [(1.0, "PRODUCTION_PAPER", 0)],
+    [(1, "PRODUCTION_PAPER", 0), (1, "PRODUCTION_PAPER", 1)],
+    [(1, "PRODUCTION_PAPER", 0), (2, "PRODUCTION_PAPER", 1)],
+    [(2, "PRODUCTION_PAPER", 0)],
+])
+def test_read_runtime_requires_exact_ledger_zero(tmp_path, rows):
+    from tests.rc6_paper_selector_fixtures import make_store
+    store, _ = make_store(tmp_path, count=1)
+    with sqlite3.connect(store.path) as db:
+        db.execute("DROP TABLE observer_state")
+        db.execute("CREATE TABLE observer_state(id, mode, real_orders_sent)")
+        db.executemany("INSERT INTO observer_state VALUES(?,?,?)", rows)
+    with pytest.raises(ValueError, match="^PAPER_SAFETY_REQUIRED$"):
+        read_runtime(store.path, as_of=OPEN, market_provider="IOL_REST", live_selection=True)
+
+
+@pytest.mark.parametrize("safety", [
+    {"mode": "PRODUCTION_PAPER", "real_orders_sent": value, "real_routes": "NOT_CALLED"}
+    for value in (False, True, 0.0, "0", None, -1, 1)
+] + [{"mode": "PRODUCTION_PAPER", "real_routes": "NOT_CALLED"}, None, []])
+def test_plan_observations_requires_exact_direct_zero(safety):
+    with pytest.raises(ValueError, match="^PAPER_SAFETY_REQUIRED$"):
+        plan_observations({"safety": safety, "market_provider": "IOL_REST"})
+
+
+def test_read_runtime_integer_affinity_preserves_valid_report(tmp_path):
+    from tests.rc6_paper_selector_fixtures import make_store
+    store, _ = make_store(tmp_path, count=1)
+    expected = read_runtime(store.path, as_of=OPEN, market_provider="IOL_REST", live_selection=True)
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE observer_state SET real_orders_sent=?", ("0",))
+        assert db.execute("SELECT typeof(real_orders_sent) FROM observer_state").fetchone() == ("integer",)
+    actual = read_runtime(store.path, as_of=OPEN, market_provider="IOL_REST", live_selection=True)
+    assert actual == expected
+    assert actual["safety"] == {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "real_routes": "NOT_CALLED"}

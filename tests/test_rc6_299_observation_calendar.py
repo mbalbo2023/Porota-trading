@@ -16,7 +16,9 @@ import rc6_scheduler_snapshot as scheduler
 NOW = datetime.fromisoformat("2026-12-15T15:03:00-03:00")
 
 
-def test_expired_original_calendar_does_not_silence_the_scheduled_probe(tmp_path):
+def test_expired_original_calendar_does_not_silence_the_scheduled_probe(tmp_path, monkeypatch):
+    # Historical producer behavior, with synthetic admission and fake transport.
+    monkeypatch.setattr(watch, "producer_block_reason", lambda: None)
     fetch, send = Mock(return_value=NOW - timedelta(minutes=26)), Mock(return_value="123")
     result = watch.tick(now=NOW, path=tmp_path / "watch.json", fetch=fetch, send=send)
     assert result["status"] == "SILENT" and result["delivery"] == "SENT"
@@ -88,7 +90,9 @@ def test_watch_rejects_unverified_module_without_fetching_or_notifying(tmp_path,
     send.assert_not_called()
 
 
-def test_pending_run_cannot_hide_a_recent_genuine_run_or_refresh_a_stale_one():
+def test_pending_run_cannot_hide_a_recent_genuine_run_or_refresh_a_stale_one(monkeypatch):
+    # Historical producer behavior, with synthetic admission and fake transport.
+    monkeypatch.setattr(watch, "producer_block_reason", lambda: None)
     import io
     import json
     base = dict(event="schedule", path=watch.WORKFLOW, head_branch="main",

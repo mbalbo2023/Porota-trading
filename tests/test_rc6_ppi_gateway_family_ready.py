@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
 import json
 import os
 from types import SimpleNamespace
@@ -23,15 +24,14 @@ import cp_contract_evidence_v2_hf6 as evidence
 import cr_contract_evidence_v2_mass_hf6 as mass
 import rc6_contract_bridge as bridge
 import rc6_paper_admission_gate as admission
-from rc6_paper_family_lifecycle import FUTURE_QUOTE_PROOF_SCHEMA
+from rc6_paper_family_lifecycle import FUTURE_QUOTE_PROOF_SCHEMA, future_cash_effect, future_positions
 from rc6_ppi_gateway_reader_adapter import SharedPPIReaderAdapter
 from rc6_ppi_shared_feed import ReadOnlyUnixFeedClient, ReadOnlyUnixFeedServer
 import rc6_ppi_native_request_receipt as settlement_proof
 from rc6_ppi_shared_session_owner import (
     PPISharedSessionOwner, PrimaryPPICatalogAuthority, load_primary_ppi_catalog_snapshot,
 )
-from rc6_shadow_runtime.entry_signals import evaluate_runtime_entry_signals
-from rc6_shadow_runtime.funnel import evaluate_runtime_funnel
+from rc6_performance.metrics import decision_funnel
 from tests.test_rc6_a680_ppi_guard_wire_receipt import FakeBudget
 from tests.test_rc6_etf_cost_cycle import synthetic_terms
 from tests.test_rc6_ppi_native_request_receipt import PARTS, RELEASE, pin
@@ -214,10 +214,10 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
         return response
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
-    reader = ProductionMarketReader("OFFHOST_KEY", "OFFHOST_SECRET", budget=budget, consumer="SCANNER")
     # Only an offline authenticated-session fixture. Every market GET still
     # crosses the project's real SDK guard and the injected HTTPAdapter.send.
     from ppi_client.ppi import PPI
+    reader = ProductionMarketReader("OFFHOST_KEY", "OFFHOST_SECRET", budget=budget, consumer="SCANNER")
     reader._ProductionMarketReader__client = PPI(sandbox=False)
     reader._ProductionMarketReader__authenticated = True
     reader._ProductionMarketReader__guard.login_calls = 1
@@ -329,7 +329,7 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
             monkeypatch.setattr(costs, "paper_cost_contract", test_fee_contract)
         policy = PaperSessionPolicy()
         broker = PaperBroker(store, clock_fn=lambda: ReplayClock.value.isoformat(), ai_mode="OFF",
-                             economics_mode="SHADOW", admission_guard=admission.paper_admission_guard,
+                             economics_mode="REPORT_ONLY", admission_guard=admission.paper_admission_guard,
                              session_policy=policy, require_supervisor=False, risk_pct=".02",
                              initial_cash="10000000" if family == "FUTUROS" else "1000000",
                              max_position_pct=".30" if family == "FUTUROS" else ".10")
@@ -338,9 +338,6 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
         assert request in selected
         allowed, reason = observer._scanner_opening_capacity(request, focus=focus, feasibility=feasibility)
         assert allowed, reason
-        _, checkpoint = evaluate_runtime_funnel(store.path, as_of=ReplayClock.value, planner_report={})
-        if family == "FUTUROS":
-            _, entry_checkpoint = evaluate_runtime_entry_signals(store.path, as_of=ReplayClock.value)
         prices = range(1490, 1535, 5) if family == "FUTUROS" else range(95, 104)
         for turn, price in enumerate(prices, start=1):
             ReplayClock.value = AT + timedelta(minutes=turn)
@@ -400,19 +397,30 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
                     "PRODUCTION_PAPER", 0)
             assert calls == ["Current", "Book"] * (20 if family == "OPCIONES" else 11) + ["Book"]
         as_of = ReplayClock.value + timedelta(seconds=1)
-        report, _ = evaluate_runtime_funnel(store.path, as_of=as_of, planner_report={}, previous=checkpoint)
-        native, = (row for row in report["by_currency_channel"] if row["channel"] == "NATIVE_FACTUAL")
-        assert all(native["stages"][stage] == 1 for stage in ("PAPER_OPENED", "EXIT_REASON", "NET_PNL"))
+        with store.connect() as db:
+            evidence_rows = db.execute("SELECT payload_json,payload_sha256 FROM decision_evidence_snapshots").fetchall()
+        assert evidence_rows and all(hashlib.sha256(row[0].encode()).hexdigest()==row[1] for row in evidence_rows)
+        snapshots = [json.loads(row[0]) for row in evidence_rows]
         if family == "FUTUROS":
-            entry, _ = evaluate_runtime_entry_signals(store.path, as_of=as_of, previous=entry_checkpoint)
-            assert entry["native_decisions_observed"] == 1
+            # Native lifecycle projection (including all factual proof digests)
+            # is authoritative; no independent experimental funnel.
+            closed, = future_positions(store, as_of=as_of)
+            assert closed["status"] == "CLOSED"
+            assert Decimal(closed["realized_pnl"]).is_finite()
+            assert len(decisions) == 1
+            assert future_cash_effect(store, "ARS", as_of).is_finite()
             with store.connect() as db:
                 assert db.execute("UPDATE decision_evidence_snapshots SET payload_sha256=? WHERE schema_version=?",
                                   ("f" * 64, FUTURE_QUOTE_PROOF_SCHEMA)).rowcount == 3
-            with pytest.raises(ValueError, match="IMMUTABLE_DECISION_HASH_MISMATCH"):
-                evaluate_runtime_funnel(store.path, as_of=as_of, planner_report={}, previous=checkpoint)
-            with pytest.raises(ValueError, match="IMMUTABLE_DECISION_HASH_MISMATCH"):
-                evaluate_runtime_entry_signals(store.path, as_of=as_of, previous=entry_checkpoint)
+            with pytest.raises(ValueError, match="FUTURES_RUNTIME_QUOTE_PROOF_DIGEST_INVALID"):
+                future_cash_effect(store, "ARS", as_of)
+        else:
+            native = [row for row in snapshots if "quote_used" in row and "decision" in row]
+            report = decision_funnel(native)
+            assert report["stages"]["OPENED"] == 1
+            closed, = store.recent_closed()
+            assert closed["close_reason"] == "TAKE_PROFIT_PAPER"
+            assert Decimal(closed["net_pnl"]).is_finite()
         return store
     finally:
         ReplayClock.value = AT

@@ -660,6 +660,10 @@ def test_expired_chunk_checkpoints_progress_and_next_call_resumes(tmp_path, monk
 def test_completed_revisions_keep_one_working_cohort_and_all_historical_aggregates(tmp_path, monkeypatch):
     store = setup(tmp_path, monkeypatch)
     root = tmp_path / "reports"
+    # Historical counterfactual tables come from their actual owner, not
+    # incidental initialization by the factual Scalping report.
+    from rc6_counterfactual_close import _writer as cf_writer
+    cf_writer(root / retrospective.DB_NAME).close()
     reports = []
     for number in range(4):
         if number:
@@ -812,6 +816,10 @@ def test_lock_is_held_until_json_publication_and_compaction_finish(tmp_path, mon
 def test_old_checkpoint_schema_migrates_additively_without_reusing_unknown_processing_code(tmp_path, monkeypatch):
     store = setup(tmp_path, monkeypatch)
     root = tmp_path / "reports"
+    # Historical counterfactual tables come from their actual owner, not
+    # incidental initialization by the factual Scalping report.
+    from rc6_counterfactual_close import _writer as cf_writer
+    cf_writer(root / retrospective.DB_NAME).close()
     first = body(materialize(store, root))
     first_id = first["coverage"]["continuation"]["run_id"]
     with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
@@ -1051,20 +1059,24 @@ def test_unfinished_scan_never_spends_release_publication_reserve(tmp_path, monk
 
 
 @pytest.mark.parametrize("rows", [1, 2])
-def test_exact_319_report_only_successor_preserves_incomplete_capture(tmp_path, monkeypatch, rows):
+@pytest.mark.parametrize("previous,scope", [
+    (retrospective._COMPATIBLE_REPORT_319, "PUBLICATION_READ_PLAN_ONLY"),
+    (retrospective._COMPATIBLE_STORAGE_PREDECESSOR, "STORAGE_SCHEMA_OWNERSHIP_ONLY"),
+])
+def test_exact_compatible_successor_preserves_incomplete_capture(tmp_path, monkeypatch, rows, previous, scope):
     store = setup(tmp_path, monkeypatch)
     root = tmp_path / "reports"
     current = retrospective.PROCESSING_SHA256
     monkeypatch.setattr(retrospective, "MAX_ROWS", rows)
-    monkeypatch.setattr(retrospective, "PROCESSING_SHA256", retrospective._COMPATIBLE_REPORT_319)
+    monkeypatch.setattr(retrospective, "PROCESSING_SHA256", previous)
     first = body(materialize(store, root))
     assert first["coverage"]["continuation"]["stage"] in ("CYCLES", "CANDIDATES")
     monkeypatch.setattr(retrospective, "PROCESSING_SHA256", current)
     final = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=2), root=root))
     assert final["state"] == "OBSERVED"
     assert final["coverage"]["continuation"]["run_id"] == first["coverage"]["continuation"]["run_id"]
-    assert final["processing_compatibility"]["scope"] == "PUBLICATION_READ_PLAN_ONLY"
-    assert final["processing_module_sha256"] == retrospective._COMPATIBLE_REPORT_319
+    assert final["processing_compatibility"]["scope"] == scope
+    assert final["processing_module_sha256"] == previous
     assert final["publication_module_sha256"] == current
     assert_accounted(final)
 

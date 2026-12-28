@@ -66,3 +66,51 @@ Se pudieron comparar 5 últimos intervalos del día. Estado del journal `UNAVAIL
 - `porota-iol-shadow-collector-rc6.timer` y `porota-snapshot-postclose-rc6.timer` · 1 ocasiones · primera a las 17:08:00 ART.
 - `porota-local-eod-history-rc6.timer` y `porota-runtime-evidence-rc6.timer` · 6 ocasiones · primera a las 17:50:00 ART.
 - `porota-rc6-candle-inmarket-verify.timer` y `porota-runtime-evidence-rc6.timer` · 7 ocasiones · primera a las 10:50:00 ART.
+
+
+---
+
+# RC6 stage7 — auditoría estática de timers, owners y workers
+Fuente inmutable: db1e3b56964bbf447d1b8bc7b59af8e4be69a804/tree 18ae4b7f72847329b69b65a64500c9d43c6d354d. READ_ONLY/OFFHOST. Estado físico de todos los rows: **NO_VERIFICADO**. SOURCE_BRIDGE_HOLD. No órdenes de activar/suspender/remover unidades.
+## Inventario y autoridad
+69 archivos Git-tracked bajo systemd/, ops/systemd/, deploy/systemd/. host-control-plane-reconciliation-v2.json cubre exactamente 44 RC6: 17 ACTIVE_SERVICE,16 ACTIVE_TIMER,5 QUARANTINED_TIMER,2 QUARANTINED_SERVICE,2 RETIRED_SERVICE,2 RETIRED_TIMER. ACTIVE significa intención source, no systemctl. TIMERS.md: captura 22/11/2026 19:57:50 ART,32 timers,16 activos (los 16 vigentes),11 deshabilitados,5 masked; no extrapolar.
+25 archivos históricos: deploy/systemd/ (contract-evidence-dashboard-hf6.service + pares contract-evidence-hf6, contract-evidence-rc5, introspeccion-hf5, introspection-publish, log-export-hf6, scheduler-export-hf6); systemd/ (pares a3-cem-history-rc4, contract-evidence-rc4, functional-deep-audit-rc4, functional-health-rc4, history-postclose-rc4, host-general-backup-rc4). Sin ruta de instalación canónica encontrada; inventory usa glob porota*rc6* (scripts/porota_rootless_setup.py:162), ausencia física NO_VERIFICADO. Tres HF6 históricamente disabled; ocho nombres host-only históricamente disabled no están en Git. No consultar PPI Watch.
+11 adapted services: 8 Docker jobs + preopen/publish/inmarket. 5 preserved: runtime evidence, scheduler export, BYMA morning, IOL collector/health (override IOL_REST específico). A3 template #17 retenido sólo reparación. SchedulerPlan bootstrap adapta ExecStart, dependencias Docker y preserva calendarios/drop-ins/states revisados; no instala indiscriminadamente todas. scripts/porota_rootless_setup.py:396–540; scripts/porota_rootless_jobs.py; scripts/rc6_iol_rest_units.py.
+## Timers ACTIVE propuestos (ART)
+| Owner / unidad prefijo porota-...-rc6 salvo candle-inmarket | Ventana nominal | Trabajo/autoridad y costo |
+|---|---|---|
+| byma-morning-watch | L-V 08:30 guard 08:30–09 | Referencia pública previa, dependencia preopen; fecha desconocida no crea rueda. |
+| preopen | L-V 09:45/10:20 | Gate PAPER, salud/admisión/revalidación acotadas. Necesario apertura. |
+| snapshot-preopen | L-V 10:10 | Dashboard, freshness15s/validation45s child, no habilita rueda. |
+| iol-shadow-collector | L-V min 10:30–17:59 | IOL REST read-only TTL público60s/evidencia5min,210s, T+1/FCI independientes; no cortar por spot. |
+| iol-oauth-health (nombre legado) | Boot2min/cada10min,09:30/10:20 | IOL_REST guardian/referencia pública y FCI independiente, no OAuth esperado. |
+| candle-integrity | L-V10:35;11–16 :05/:35;17:05;23:45 | Auditoría read-only, business_day, distinta del worker. |
+| porota-rc6-candle-inmarket-verify | L-V10:40/:50;11–16 cada10min | OPEN 10:30–17, verificación local, no materializador. |
+| market-watch-silence | L-V11–16 :03/13/23/33/43/53;17:03/13 | GitHub schedule/Telegram transición; **productor retirado**, no PPI Watch. |
+| introspection | hora :35 | OPEN-only guard privado; en cierre recibo skipped. |
+| introspection-publish | hora :42 | OPEN-only, publisher distinto. |
+| scheduler-export | Boot2min/cada5min | Telemetría units/dashboard liviana. |
+| runtime-evidence | hora :50 | Publisher no privilegiado sanitario, fuente pinneada. |
+| fast-functional-health | Boot3min/cada5min | Liviano guard PAPER+schema/heartbeats, sin quick_check. |
+| local-eod-history | L-V17:15–22:55 cada5min | Delta COLD local, runtime CLOSED/no OPEN unsafe,45s child+60s unit,nice15/lote acotado. |
+| full-db-integrity | L-V23:20 random120s,guard23:20–23:45 | SQLite quick_check pesado read-only, unit15min. |
+| snapshot-postclose | L-V17:23/18:23, una fecha determinada | close+8..+15 (18:23–18:30), snapshot/review/decision/validation/CF,7min acumulado+reserva. Fecha futura desconocida no crea rueda. |
+| A3 daily/reconcile/weekend; history-postclose; host-general-backup | 18:30/23:30/03:00 finde;18:45;04:15 | Cinco QUARANTINED_TIMER: NO activar. A3 template reparación revisada; proveedor/backup suspendidos, EOD local distinto. |
+| GDELT; functional-health viejo | históricos | RETIRED, install=false/remove=true, no health pesado frecuente. |
+## Runtime Compose y workers
+- compose.rootless observer1024/dashboard512/shadow256 CPU shares; mismo release image; legacy bot/init_permissions no autoridad producción (scripts/rc6_compose_contract_guard.py). Shadow red none, no creds, restart unless-stopped; no inferir liberación física PID.
+- Observer bv_paper_runtime.py: lock, reloj5s, quiet supervision15s,mark60s/watchdog300s. IOL gateway, scanner, PAPER selector, performance, EXIT reader, notifications, candles, scalping,caucion+FCI. Dynamic Shadow sólo sin servicio aislado. Gateway/EXIT/FCI/familias deben conservar obligaciones fuera spot.
+- PAPER selector PREOPEN/OPEN30s, cierre/next-session exacto; sellado 30/12 no autoriza futuro. EXIT reader OPEN vivo,preopen5s,cerrado60s sin proveedor/read; A3/FCI separados. Notifications outbox1s empty-fast-path, seguridad 24h. Candles cerrado polling15s/heartbeat60s, archivo acotado.
+- Costo idle candidato: scalping cerrado20s escribe HOT worker_state; caucion WAITING30s init schema/write, FCI5min independiente. Throttle transición+bounded liveness sólo luego de lectores/obligaciones probados. Performance capture5s cursor/HOT, enabled por policy/postflight, no-data evita write, reporte300s; evaluar backoff sin perder captura/frescura. No CPU/RAM medidos.
+## Brechas concretas
+1. P0 productor/consumidor: retired-workflows.json:2490 SOURCE_RETIRED_ONLY_PROPOSED rc6-market-watch-readonly; ausente de siete workflows actuales. host-control-plane-reconciliation-v2.json:112–126 silence activo. rc6_market_watch_silence.py:21–26,110–151 consulta URL y permite aviso UNKNOWN. Replacement/receipt explícito o HOLD tipado sin fetch/send; no reactivar workflow viejo, distinguir Market Watch vs PPI Watch.
+2. P0 custody: candle-integrity/full-db/snapshot-postclose/candle-inmarket ExecCondition usa /opt/porota-trading/scripts/rc6_source_cycle_dispatch.py. SchedulerPlan.fragment sólo adapta ExecStart; porota_rootless_host.py:66 PRESERVED_RELEASE_SOURCES cuatro fuentes scheduler snapshot/export + runtime evidence/publisher, no dispatcher/calendario. Potencial guard stale vs source privado. BYMA morning preservado igual. Condición exacta privada y release-bound, sin broadening; redundancia postclose preservada.
+3. P1 timeout: scripts/porota_rootless_jobs.py:428,1239 CLI default600s(full DB900), unit candle180/fast30/market30/snapshot pre120/introspection180; inmarket sin TimeoutStartSec explícito. Terminar CLI no garantiza exec hijo muerto; EOD y postclose ya tienen child/cumulative guard. scheduler_lock SH fence deploy, no serializa timers; source_cycle exclusivo sólo collection. No global lock que degrade EXIT/PAPER. Budget child+reserva y prueba cancelación/late launch; Nice/IO host no asegura contenedor.
+4. P1 full-db defer_when_market_open compara MARKET_OPEN, observer también OPEN; guard stale aumenta riesgo llamada directa. Snapshot preopen late-phase a investigar.
+5. P2 ausencia física legacy exacta y CPU/RAM/cgroups/worker/PID/IO posterior #323, sin borrar por nombre ni consultar PPI Watch. Solapamientos nominales (collector min con candle/inmarket;preopen/guardian10:20) no equivalen a CPU medido.
+
+### Fix-forward de contrato de productor (27/12, fuente, sin activar unidades)
+El consumidor `rc6_market_watch_silence` ahora consulta la política inmutable local de retiro antes de cualquier consulta de GitHub/entrega y evalúa explícitamente `PRODUCER_RETIRED_NO_ADMITTED_SUCCESSOR` o `PRODUCER_AUTHORITY_UNVERIFIED`. El estado degradado sale 2 dentro de ventana, no reescribe estado de transición ni emite Telegram por productor ausente. No es un sustituto de un watchdog activo ni una afirmación de salud. No existe toggle de env que lo admita; una restauración de archivo o desaparición de fila tampoco acredita sucesor. Conserva contrato fuera de ventana y otras notificaciones; el timer todavía tiene cadencia de fuente y falta diseño atómico de unidad/reemplazo/postflight. 38 focal PASS aislados; integración exacta 142 PASS, JUnit `6c885100a41866ed2d0ea79f778b4fe5cb6e654e0140515ed5ed2449afa10b39`, sin red de proveedor. No host ni órden de suspensión/reanudación.
+
+### Guard de fase dentro del dispatcher privado (27/12, fuente)
+Las unidades candle-integrity, full-db-integrity e inmarket reciben segunda admisión en `scripts/porota_rootless_jobs.py::run_job` antes de cualquier child, bajo el fence de deploy con calendario del release vigente: business_day/db_postclose/open. Emite NOT_DUE para cierre conocido, BLOQUEADO/exit2 para calendario o fase no acreditados, sin lanzar Docker/DB work e identidad source/image en receipt. 85 PASS+74 subtests aislados, 194 PASS+26 integrados, JUnit `1dd882b0338592f3afd46a62b974bd5873edab1d87fb89d3b0d885901e10`. El guard evita falso positivo de condición vieja o llamada directa; no corrige falso negativo de la unidad host ni BYMA preservada, requiere migración coordinada de fragmentos/condiciones y mismo receipt. No modificación systemd/Compose; P1 deadlines de child y terminación efectiva pendientes. No alterar EXIT/PAPER, mutex ni CF.

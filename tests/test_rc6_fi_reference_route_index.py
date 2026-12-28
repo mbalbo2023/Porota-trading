@@ -27,7 +27,7 @@ def row(symbol='AL30', family='BONOS', currency='ARS', at=AT, term='A-24HS'):
 
 @pytest.fixture
 def source(tmp_path, monkeypatch):
-    monkeypatch.setenv('POROTA_IOL_SHADOW_ROOT', str(tmp_path))
+    monkeypatch.setenv('POROTA_IOL_OBSERVATION_ROOT', str(tmp_path))
     _reference_route_index.cache_clear()
     yield tmp_path/'iol_family_reference_latest.json', SimpleNamespace(path=str(tmp_path/'paper.db'))
     _reference_route_index.cache_clear()
@@ -138,7 +138,7 @@ def test_conflicting_currency_and_family_stays_ambiguous_in_nominal_model(source
     publish(path, [row(), row(currency='USD_MEP'), row(family='LETRAS')])
     full = reference_snapshot(store)
     for supplied in (None, full):
-        with pytest.raises(ValueError, match='FI_SHADOW_SCHEDULE_AMBIGUOUS'):
+        with pytest.raises(ValueError, match='FI_MODEL_SCHEDULE_AMBIGUOUS'):
             nominal_terms(KEY, spec, AT, store=store, snapshot=supplied)
 
 

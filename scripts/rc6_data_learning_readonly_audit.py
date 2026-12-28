@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RC6 read-only audit of live-data, candles, historical ingestion and SHADOW learning.
+"""RC6 read-only audit of factual market data, history, candles and PAPER receipts.
 
 This script opens SQLite databases with mode=ro/query_only, performs no network
 calls, does not start scrapers and cannot send orders. It is intended for
@@ -48,7 +48,7 @@ def grouped(c, name, column, limit=30):
 def generic_matching_tables(c, names):
     result = {}
     for name in sorted(names):
-        if not any(token in name.lower() for token in ('history','histor','contract','evidence','source_sync','ingest','learning','shadow','candle')):
+        if not any(token in name.lower() for token in ('history','histor','contract','evidence','source_sync','ingest','learning','candle')):
             continue
         cols = [r[1] for r in c.execute(f'PRAGMA table_info("{name}")')]
         stamp_cols = [x for x in cols if any(k in x.lower() for k in ('_at','date','day','time','updated','checked','observed','known'))]
@@ -136,8 +136,10 @@ def audit_observer():
                     'latest_complete': scalar(c, 'SELECT MAX(completed_at) FROM history_attempt_ledger_v2'),
                 }
             result['matching_tables'] = generic_matching_tables(c, ts)
-            real_orders = int((result.get('observer_state') or {}).get('real_orders_sent') or 0)
-            result['state'] = 'GREEN' if qc == 'ok' and real_orders == 0 else 'RED'
+            observer = result.get('observer_state') or {}
+            real_orders = observer.get('real_orders_sent')
+            result['state'] = 'GREEN' if (qc == 'ok' and observer.get('mode') == 'PRODUCTION_PAPER'
+                and type(real_orders) is int and real_orders == 0) else 'RED'
     except Exception as exc:
         result['state'] = 'RED'; result['error'] = f'{type(exc).__name__}:{exc}'
     return result
@@ -198,24 +200,15 @@ def audit_history():
     return result
 
 
-def shadow_learning():
-    try:
-        import et_shadow_learning_rc6
-        return et_shadow_learning_rc6.collect(OBSERVER_DB)
-    except Exception as exc:
-        return {'state': 'RED', 'read_only': True, 'detail': f'{type(exc).__name__}:{exc}'}
-
-
 def main():
     result = {
-        'schema': 'POROTA_RC6_DATA_LEARNING_READONLY_AUDIT_V1',
+        'schema': 'POROTA_RC6_DATA_LEARNING_READONLY_AUDIT_V2',
         'generated_at_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
         'read_only': True,
         'network_calls_performed': False,
         'orders_performed': False,
         'observer': audit_observer(),
         'history': audit_history(),
-        'shadow_learning': shadow_learning(),
     }
     hard_red = result['observer'].get('state') == 'RED' or result['history'].get('state') == 'RED'
     result['status'] = 'RED' if hard_red else 'GREEN'

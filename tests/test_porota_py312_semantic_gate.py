@@ -20,7 +20,7 @@ def qualified(monkeypatch, *, archive_sdk=False):
     versions={"numpy":"2.5.5","scipy":"1.18.1","scikit-learn":"1.10.0","pandas":"2.3.3",
               "websocket-client":"1.0.0","msgpack":"1.0.2"}
     if archive_sdk:
-        versions.update({"ppi-client":"1.3.0","signalrcoreppi":"0.9.2"})
+        versions.update({"ppi-client":"1.3.0","signalrcoreppi":"0.9.2","requests-toolbelt":"1.0.0"})
     looked_up=[]
     def version(name):
         looked_up.append(name)

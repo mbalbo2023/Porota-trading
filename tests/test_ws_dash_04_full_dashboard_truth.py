@@ -11,7 +11,6 @@ import er_dashboard_truth_projection_rc6 as projection
 import ep_dashboard_truth_layer_rc6 as truth_layer
 import o_dashboard
 import rc6_annual_instrument_analysis as annual
-import zz_wave8_dashboard_live_rc6 as wave8
 from scripts import rc6_dashboard_route_inventory as route_inventory
 
 
@@ -207,10 +206,18 @@ def test_iol_live_cache_fresh_cache_stale_and_unavailable_are_distinct():
     assert section["raw_source_state"] == "SOURCE_UNAVAILABLE"
 
 
-def test_dashboard_iol_default_points_to_the_container_data_mount():
-    source = Path("er_dashboard_truth_projection_rc6.py").read_text(encoding="utf-8")
-    assert '"/app/data/market"' in source
-    assert '"/opt/porota-trading/data/market"' not in source
+def test_dashboard_iol_default_points_to_the_container_data_mount(monkeypatch):
+    from rc6_iol_observation_paths import ROOT_ENV, CACHE_ENV
+    monkeypatch.delenv(ROOT_ENV, raising=False)
+    monkeypatch.delenv(CACHE_ENV, raising=False)
+    paths = []
+    def capture(path, kind):
+        paths.append((path, kind))
+        return {"state": "SOURCE_UNAVAILABLE"}
+    monkeypatch.setattr(projection, "_file_summary", capture)
+    projection.iol_truth()
+    assert paths == [(Path("/app/data/market/iol_observation_latest.json"), "quotes"),
+                     (Path("/app/data/market/iol_family_reference_latest.json"), "families")]
 
 
 def test_cross_route_readiness_numbers_cannot_diverge(monkeypatch):
@@ -222,13 +229,11 @@ def test_cross_route_readiness_numbers_cannot_diverge(monkeypatch):
 
     instruments = bg._family_ux_table(tuple(COUNTS))
     analysis = annual._render_family_readiness([])
-    strategies = wave8._family_activity_section("")
 
     for count in COUNTS.values():
         expected = f"{count:,}/{count:,}".replace(",", ".")
         assert expected in instruments
         assert expected in analysis
-        assert expected in strategies
     assert "5.558/5.558" in analysis
 
 
@@ -285,7 +290,7 @@ def test_every_core_read_only_surface_and_canonical_api_returns_http_200(tmp_pat
 
     paths = (
         "/", "/en-vivo", "/trading", "/trading/bonos", "/universo-operativo",
-        "/instrumentos", "/validacion", "/analisis", "/aprendizaje", "/scalping",
+        "/instrumentos", "/sistema/evidencia", "/analisis", "/aprendizaje", "/scalping",
         "/riesgo", "/historicos", "/reportes", "/sistema", "/salud",
         "/api/dashboard/truth",
     )
@@ -302,7 +307,7 @@ def test_active_surfaces_have_no_legacy_two_family_readiness_filters():
         "bg_paper_dashboard.py",
         "bh_universe_dashboard_hf6.py",
         "rc6_annual_instrument_analysis.py",
-        "zz_wave8_dashboard_live_rc6.py",
+        "rc6_trader_dashboard/views_trading.py",
     )
     source = "\n".join(Path(name).read_text(encoding="utf-8") for name in files)
     forbidden = (

@@ -21,21 +21,33 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
 
 ## Vigencia y límites que deben mantenerse coherentes
 
-- PAPER/SHADOW ONLY: `PRODUCTION_PAPER / SIMULATION`, órdenes reales
-  bloqueadas y requisito `real_orders_sent=0`. SHADOW conserva simulación,
-  hipótesis y evidencia independientes; no autoriza operaciones del ledger
-  PAPER ni sustituye su admisión por instrumento.
+- PAPER ONLY: `PRODUCTION_PAPER / SIMULATION`, órdenes reales bloqueadas
+  y requisito `real_orders_sent=0`. Un único runtime de ejecución PAPER.
+  Los contrafácticos se producen de forma autónoma, una vez tras el cierre
+  auditado, a partir de capturas factuales inmutables. No autorizan entradas,
+  salidas, cambios de parámetros ni reconstrucción de información futura.
 - IOL REST (`IOL_REST`) es la fuente operativa de mercado. BYMA/A3/ROFEX
   complementan con evidencia válida. PPI y PPI Watch están retirados del
   alcance operativo; conservar origen/campos históricos y no reactivarlos.
   Market Watch READ_ONLY de GitHub era un monitor distinto, no PPI Watch.
   La compactación de fuente no acredita retiro físico, deshabilitación
-  remota ni ausencia de procesos.
+  remota ni ausencia de procesos. El código/entrypoints históricos PPI aún
+  conservados para fixtures, evidencia y compatibilidad no son rutas
+  operativas autorizadas: no ejecutarlos. No inferir desaparición de todas
+  las rutas directas del código ni borrar fixtures sin auditar consumidores.
 - Rama objetivo: `main`. Estado de configuración: `SOURCE_BRIDGE_HOLD`.
   Este árbol de convergencia sólo conserva código e historias. Ningún ref
   de release se admite en esta configuración: policy `canonical_release_ref: null`,
   jobs canónicos y rutas de host/observación de mercado bloqueados literalmente.
-  El filtro histórico de PR no concede autoridad. El futuro corte coordinado a
+  En el catálogo de siete workflows, el campo histórico `operating_workflows`
+  clasifica cuatro roles de release/mantenimiento/rearm; no dice que ejecuten
+  ni concede autoridad. Sus jobs operativos están en HOLD; CI, attestation y
+  canario conservan únicamente sus contratos offhost. La extensión de
+  migración de rutas conserva los pins del catálogo histórico y mueve
+  Promote, mantenimiento y rearm a tres rutas nuevas de producción sin
+  modificar sus bytes ni activarlos; el árbol conserva nueve workflows.
+  La revocación y exclusividad remotas siguen sin acreditarse. El filtro histórico de
+  PR no concede autoridad. El futuro corte coordinado a
   main requiere CI de ingeniería limpia, custodia, revisión de protección y
   exclusividad remota de rutas/credenciales, además de ambos refs concordantes.
   HOLD en source no revoca rutas de refs antiguos, ejecuciones históricas
@@ -56,16 +68,26 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   [antecedentes de observabilidad](audit/RC6_REPOSITORY_HYGIENE_20261226.md)
   describen el timer de silencio local y sus riesgos de cambio, no una
   autorización para modificarlo.
-- Corte de fuente observado: [PR #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435),
-  commit [8b9b3ed97fe4161917e30d8333d3b130cfcdd6c1](https://github.com/mbalbo2023/Porota-trading/commit/8b9b3ed97fe4161917e30d8333d3b130cfcdd6c1),
-  [CI de control #1396](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184484)
-  exitoso en ambos jobs requeridos y
-  [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)
-  exitoso sobre ese mismo SHA. Esta evidencia corresponde al puente de fuente,
-  no al catálogo compacto aún en desarrollo; no acredita pruebas de aplicación,
-  release autorizado, Predeploy, Deploy #323, runtime, ni retiro remoto de A358.
+- Corte de fuente integrado observado: [PR #1455](https://github.com/mbalbo2023/Porota-trading/pull/1455),
+  merge `d53f34648ca5a295f104b424c3d7f89b8d1edf05`,
+  árbol `e1eb2ef78a3d97bf17900512eccf944ba3e84f69`; [CI de fuente main](https://github.com/mbalbo2023/Porota-trading/actions/runs/52106392832)
+  verde (14.883 producto, 5.660 controles históricos/actuales, cero fallos/skips).
+  El [PR #1456](https://github.com/mbalbo2023/Porota-trading/pull/1456)
+  prepara la siguiente cohorte de ingeniería; la CI Stage7 terminó RED por
+  contaminación del logging global de un validador histórico local (23/24
+  subsets PASS, [RCA/guard](auditoria-rc6/RCA_Y_LECCIONES.md)). El sucesor
+  `5d3eeae4ef602a66906b776947e070da70394b76` (árbol
+  `2cd2822e9d18dae48087379f54a313df3ea5cf76`) pasó
+  [CI 52191470636](https://github.com/mbalbo2023/Porota-trading/actions/runs/52191470636)
+  con 14.366 entradas de producto + 5.840 controles, 0 fallos/errores/skips,
+  fuente únicamente. El candidato posterior requiere CI propia para su SHA
+  exacto antes de integrar. Ninguno de estos recibos acredita imagen,
+  release, runtime, retiro remoto de credenciales o mercado. La autorización
+  de release continúa en HOLD. [Recibo previo de puente #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435)
+  y [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)
+  son historia, no pruebas actuales de actividad.
 - Release futuro, una vez admitido el corte: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
-  construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml)
+  construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote-production.yml)
   lo verifica, promueve y acredita física e integralmente. No reconstruir en
   Droplet. FIX-FORWARD ONLY. Mutex `rc6-unified-paper-deploy` con
   `cancel-in-progress: false`. La salud futura no es precondición de
@@ -116,8 +138,20 @@ histórica, nunca una orden de repetir acciones, restaurar PPI ni modificar lo i
 - [docs/audit/RC6_315_FI_ADMIN_CLOSURE_RCA_2026-12-22.md](audit/RC6_315_FI_ADMIN_CLOSURE_RCA_2026-12-22.md) — EVIDENCE
 - [docs/audit/RC6_316_DEFERRED_CUSTODY_RCA_2026-12-22.md](audit/RC6_316_DEFERRED_CUSTODY_RCA_2026-12-22.md) — EVIDENCE
 - [docs/audit/RC6_317_CLOSED_CADENCE_RCA_2026-12-22.md](audit/RC6_317_CLOSED_CADENCE_RCA_2026-12-22.md) — EVIDENCE
+- [docs/audit/RC6_323_FI_FACTUAL_RECEIPT_RCA_20261227.md](audit/RC6_323_FI_FACTUAL_RECEIPT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_AI_IOL_NEGATIVE_CUSTODY_20261227.md](audit/RC6_323_AI_IOL_NEGATIVE_CUSTODY_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_LOCAL_CONTINUITY_RCA_20261227.md](audit/RC6_323_LOCAL_CONTINUITY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NEUTRAL_SQLITE_INDEX_TRANSITION_RCA_20261227.md](audit/RC6_323_NEUTRAL_SQLITE_INDEX_TRANSITION_RCA_20261227.md) — EVIDENCE
 - [docs/audit/RC6_323_POSTCLOSE_RESOURCE_RCA_2026-12-26.md](audit/RC6_323_POSTCLOSE_RESOURCE_RCA_2026-12-26.md) — EVIDENCE
 - [docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md](audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md) — EVIDENCE
+- [docs/audit/RC6_323_REPORT_ONLY_ECONOMICS_RCA_20261227.md](audit/RC6_323_REPORT_ONLY_ECONOMICS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIREMENT_CUSTODY_RCA_20261227.md](audit/RC6_323_RETIREMENT_CUSTODY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIRED_POLICY_LABELS_RCA_20261227.md](audit/RC6_323_RETIRED_POLICY_LABELS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_TYPED_NEGATIVE_CUSTODY_20261227.md](audit/RC6_323_TYPED_NEGATIVE_CUSTODY_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_V1_REPORT_ONLY_CUSTODY_RCA_20261227.md](audit/RC6_323_V1_REPORT_ONLY_CUSTODY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_IOL_OBSERVATION_NAMESPACE_RCA_20261227.md](audit/RC6_IOL_OBSERVATION_NAMESPACE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIRED_CI_CONTRACT_CUSTODY_20261227.md](audit/RC6_323_RETIRED_CI_CONTRACT_CUSTODY_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIRED_POSTCLOSE_CAMPAIGN_CUSTODY_20261227.md](audit/RC6_323_RETIRED_POSTCLOSE_CAMPAIGN_CUSTODY_20261227.md) — EVIDENCE
 - [docs/audit/RC6_CALENDAR_CAFCI_REFRESH_PENDING.md](audit/RC6_CALENDAR_CAFCI_REFRESH_PENDING.md) — EVIDENCE
 - [docs/audit/RC6_CAPACIDAD_IOL_2026-12-04.md](audit/RC6_CAPACIDAD_IOL_2026-12-04.md) — EVIDENCE
 - [docs/audit/RC6_COMPLEXITY_ARCHITECTURE_20261226.md](audit/RC6_COMPLEXITY_ARCHITECTURE_20261226.md) — EVIDENCE
@@ -147,6 +181,71 @@ histórica, nunca una orden de repetir acciones, restaurar PPI ni modificar lo i
 - [docs/auditoria-rc6/rueda-2026-12-04/operaciones.md](auditoria-rc6/rueda-2026-12-04/operaciones.md) — EVIDENCE
 - [docs/history/README.md](history/README.md) — HISTORY_INDEX
 - [docs/ops/RC6_MAIN_BRIDGE_SOURCE_ONLY_PROPOSAL_20261226.md](ops/RC6_MAIN_BRIDGE_SOURCE_ONLY_PROPOSAL_20261226.md) — PROPOSAL
+- [docs/audit/RC6_323_CI_IMPORT_AND_NATIVE_VISUAL_RCA_20261227.md](audit/RC6_323_CI_IMPORT_AND_NATIVE_VISUAL_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_DASHBOARD_COLD_CUSTODY_RCA_20261227.md](audit/RC6_323_DASHBOARD_COLD_CUSTODY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_DUAL_CONTROL_AND_WORKFLOW_PIN_RCA_20261227.md](audit/RC6_323_DUAL_CONTROL_AND_WORKFLOW_PIN_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_ACTIVE_FAMILY_ROLE_PROJECTION_RCA_20261227.md](audit/RC6_323_ACTIVE_FAMILY_ROLE_PROJECTION_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_MARKET_MONITOR_PAPER_RETIREMENT_RCA_20261227.md](audit/RC6_323_MARKET_MONITOR_PAPER_RETIREMENT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_EXACT_PAPER_LEDGER_ZERO_RCA_20261227.md](audit/RC6_323_EXACT_PAPER_LEDGER_ZERO_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_LEGACY_WORKFLOW_FREEZE_RCA_20261227.md](audit/RC6_323_LEGACY_WORKFLOW_FREEZE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_ROTATION_UID_EXACT_RCA_20261227.md](audit/RC6_323_ROTATION_UID_EXACT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_CARRY_POSTCLOSE_RCA_20261227.md](audit/RC6_323_CARRY_POSTCLOSE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NEUTRAL_SOURCE_COMPARISON_RCA_20261227.md](audit/RC6_323_NEUTRAL_SOURCE_COMPARISON_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_CONTROL_PROVENANCE_CANARY_RCA_20261227.md](audit/RC6_323_CONTROL_PROVENANCE_CANARY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIRED_BENCHMARK_REENTRY_RCA_20261227.md](audit/RC6_323_RETIRED_BENCHMARK_REENTRY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_SANITIZED_SNAPSHOT_EXACT_ZERO_RCA_20261227.md](audit/RC6_323_SANITIZED_SNAPSHOT_EXACT_ZERO_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_ROOTLESS_DATABASE_EXACT_ZERO_RCA_20261227.md](audit/RC6_323_ROOTLESS_DATABASE_EXACT_ZERO_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_ISSUE600_NATIVE_CAPACITY_FIXTURE_RCA_20261227.md](audit/RC6_323_ISSUE600_NATIVE_CAPACITY_FIXTURE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_REMOVED_TEST_CUSTODY_RELOCATION_RCA_20261227.md](audit/RC6_323_REMOVED_TEST_CUSTODY_RELOCATION_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_ACTIVE_CODEC_FUND_REASON_RCA_20261227.md](audit/RC6_323_ACTIVE_CODEC_FUND_REASON_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_MODULE_INVENTORY_NATIVE_SCALE_RCA_20261227.md](audit/RC6_323_MODULE_INVENTORY_NATIVE_SCALE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_COUNTERFACTUAL_READER_RCA_20261227.md](audit/RC6_323_NATIVE_COUNTERFACTUAL_READER_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_FAILURE_RELAY_FI_REASON_RCA_20261227.md](audit/RC6_323_NATIVE_FAILURE_RELAY_FI_REASON_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_RUNTIME_TEST_CONTRACTS_RCA_20261227.md](audit/RC6_323_NATIVE_RUNTIME_TEST_CONTRACTS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_TECHNICAL_ADMISSION_RCA_20261227.md](audit/RC6_323_NATIVE_TECHNICAL_ADMISSION_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_TEST_SUCCESSORS_RCA_20261227.md](audit/RC6_323_NATIVE_TEST_SUCCESSORS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_POSTCLOSE_AND_ECONOMICS_REGRESSION_RCA_20261227.md](audit/RC6_323_POSTCLOSE_AND_ECONOMICS_REGRESSION_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_SQLITE_DEPLOY_FENCE_RCA_20261227.md](audit/RC6_323_SQLITE_DEPLOY_FENCE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_CAPACITY_SELECTOR_RETIREMENT_RCA_20261227.md](audit/RC6_CAPACITY_SELECTOR_RETIREMENT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_IOL_NATIVE_CAPACITY_LABEL_RCA_20261227.md](audit/RC6_IOL_NATIVE_CAPACITY_LABEL_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_NATIVE_REGRESSION_SEAMS_RCA_20261227.md](audit/RC6_NATIVE_REGRESSION_SEAMS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_PAPER_EVIDENCE_ERROR_OWNERSHIP_RCA_20261227.md](audit/RC6_PAPER_EVIDENCE_ERROR_OWNERSHIP_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_REFERENCE_INVENTORY_STATUS_RCA_20261227.md](audit/RC6_REFERENCE_INVENTORY_STATUS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_SCALPING_DATED_CAPABILITY_RCA_20261227.md](audit/RC6_SCALPING_DATED_CAPABILITY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_A138_HISTORICAL_BLOB_CUSTODY_RCA_20261227.md](audit/RC6_323_A138_HISTORICAL_BLOB_CUSTODY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_ACTIVE_DIAGNOSTIC_FIXTURES_RCA_20261227.md](audit/RC6_323_ACTIVE_DIAGNOSTIC_FIXTURES_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_CURRENT_RUNTIME_PROVIDER_RCA_20261227.md](audit/RC6_323_CURRENT_RUNTIME_PROVIDER_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_DASHBOARD_NATIVE_CONTRACT_RCA_20261227.md](audit/RC6_323_DASHBOARD_NATIVE_CONTRACT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_DUAL_PLAN_CADENCE_REPIN_RCA_20261227.md](audit/RC6_323_DUAL_PLAN_CADENCE_REPIN_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_FI_CAPACITY_MARKER_RCA_20261227.md](audit/RC6_323_FI_CAPACITY_MARKER_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_HOST_CREDENTIAL_ROTATION_CONTRACT_20261227.md](audit/RC6_323_HOST_CREDENTIAL_ROTATION_CONTRACT_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_IOL_ROUTING_POLICY_RCA_20261227.md](audit/RC6_323_IOL_ROUTING_POLICY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_LEGACY_DIAGNOSTIC_CONTROL_CUSTODY_20261227.md](audit/RC6_323_LEGACY_DIAGNOSTIC_CONTROL_CUSTODY_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_CADENCE_REGRESSION_RCA_20261227.md](audit/RC6_323_NATIVE_CADENCE_REGRESSION_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_CONTROL_FIXTURES_RCA_20261227.md](audit/RC6_323_NATIVE_CONTROL_FIXTURES_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_LEDGER_GATE_RETIREMENT_RCA_20261227.md](audit/RC6_323_NATIVE_LEDGER_GATE_RETIREMENT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_SELECTOR_RETIRED_ERROR_RCA_20261227.md](audit/RC6_323_NATIVE_SELECTOR_RETIRED_ERROR_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_POSTCLOSE_ADMISSION_CUTOFF_RCA_20261227.md](audit/RC6_323_POSTCLOSE_ADMISSION_CUTOFF_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_PRODUCTION_CREDENTIAL_SCOPE_RCA_20261227.md](audit/RC6_323_PRODUCTION_CREDENTIAL_SCOPE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_PUBLIC_CAPACITY_RETIREMENT_RCA_20261227.md](audit/RC6_323_PUBLIC_CAPACITY_RETIREMENT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RECOVERED_DOCUMENT_CUSTODY_RCA_20261227.md](audit/RC6_323_RECOVERED_DOCUMENT_CUSTODY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_REMOTE_RELEASE_AUTHORITY_RCA_20261227.md](audit/RC6_323_REMOTE_RELEASE_AUTHORITY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIRED_INCIDENT_ENTRYPOINT_CUSTODY_20261227.md](audit/RC6_323_RETIRED_INCIDENT_ENTRYPOINT_CUSTODY_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIRED_MANUAL_DEPLOY_RCA_20261227.md](audit/RC6_323_RETIRED_MANUAL_DEPLOY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIRED_SCHEDULER_PROJECTION_RCA_20261227.md](audit/RC6_323_RETIRED_SCHEDULER_PROJECTION_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIREMENT_CONFIG_COVERAGE_RCA_20261227.md](audit/RC6_323_RETIREMENT_CONFIG_COVERAGE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RETIREMENT_MIGRATED_CONTROLS_20261227.md](audit/RC6_323_RETIREMENT_MIGRATED_CONTROLS_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_RUNTIME_COUNTER_PROOF_RCA_20261227.md](audit/RC6_323_RUNTIME_COUNTER_PROOF_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_SAME_RUN_CONTROL_PROVENANCE_RCA_20261227.md](audit/RC6_323_SAME_RUN_CONTROL_PROVENANCE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_SELECTOR_GOLDEN_RCA_20261227.md](audit/RC6_323_SELECTOR_GOLDEN_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_UNUSED_CLASS_TERMS_RCA_20261227.md](audit/RC6_323_UNUSED_CLASS_TERMS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_PERFORMANCE_RETIREMENT_RCA_20261227.md](audit/RC6_PERFORMANCE_RETIREMENT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_PUBLIC_SNAPSHOT_SCOPE_RCA_20261227.md](audit/RC6_PUBLIC_SNAPSHOT_SCOPE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_RETIRED_BUDGET_BOOT_BOUNDARY_RCA_20261227.md](audit/RC6_RETIRED_BUDGET_BOOT_BOUNDARY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_ROLE_RESOURCE_POSTFLIGHT_RCA_20261227.md](audit/RC6_323_ROLE_RESOURCE_POSTFLIGHT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_SEALED_CONTROL_ISSUER_INGRESS_RCA_20261227.md](audit/RC6_323_SEALED_CONTROL_ISSUER_INGRESS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_TRADER_DETAIL_COVERAGE_RCA_20261227.md](audit/RC6_323_TRADER_DETAIL_COVERAGE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_CONTROL_COLLECTOR_NAMESPACE_DRAIN_RCA_20261227.md](audit/RC6_323_CONTROL_COLLECTOR_NAMESPACE_DRAIN_RCA_20261227.md) — EVIDENCE
 <!-- porota:classified-documents:end -->
 
 ## Control de vigencia

@@ -15,7 +15,6 @@ from tests.test_rc6_iol_daily_eod_gateway import AT as EOD_AT
 from tests.test_rc6_iol_dollar_venues import CCL, MEP
 from tests.test_rc6_iol_migration_offhost import _scheduled_reference_clients, open_fixture_iol_gateway
 from tests.test_rc6_native_caucion_paper_model import AT, DUE, publish, runtime
-from tests.test_rc6_shadow_repo_execution import prospective, snapshot
 
 
 @pytest.mark.parametrize("key,links,cause", [
@@ -118,10 +117,6 @@ def test_repo_term_ceiling_applies_after_depth_participation_and_survives_settle
     if maximum < depth:
         with pytest.raises(ValueError):
             offer.economics(maximum + 1)
-    shadow, = prospective(snapshot(rows, section=AT), AT)
-    assert shadow["state"] == "OPEN" and Decimal(shadow["principal"]) == principal
-    assert shadow["provenance"]["observed_bid_amount"] == str(depth)
-    assert shadow["provenance"]["provider_maximum_principal"] == str(maximum)
     broker = PaperBroker(store, initial_cash="2000000")
     assert broker.settle_cauciones(DUE) == [placed["paper_id"]]
     assert broker.settle_cauciones(DUE) == []
@@ -136,8 +131,6 @@ def test_invalid_explicit_maximum_cannot_become_an_unlimited_book(
         assert rows[0]["maximum_amount"] is None
     publish(source, rows)
     assert iol_offers_from_store(store, at=AT) == ([], ["IOL_REPO_REFERENCE_MAXIMUM_INVALID"])
-    shadow, = prospective(snapshot(rows, section=AT), AT)
-    assert shadow["state"] == "HOLD" and shadow["reason"] == "IOL_REPO_REFERENCE_MAXIMUM_INVALID"
     assert _read_tick(store, AT)["state"] == "HOLD"
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM paper_cauciones").fetchone()[0] == 0

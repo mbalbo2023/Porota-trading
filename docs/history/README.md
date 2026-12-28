@@ -77,7 +77,7 @@ fixtures que crean su propio archivo temporal.
 | `scripts/rc6_wire_validation_dashboard.py` | Inserción puntual de la extensión del dashboard de validación. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_wire_validation_dashboard.py) |
 | `tools/rc6_wave18_strip_auto_rollback.py` | Edición puntual del trap de despliegue de Wave 18. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/tools/rc6_wave18_strip_auto_rollback.py) |
 | `tools/rc6_wave4_definitive_patch.py` | Aplicador puntual de históricos y arranque de Wave 4. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/tools/rc6_wave4_definitive_patch.py) |
-| `ev_shadow_validation_view_rc6.py` | Vista que sólo referenciaba el aplicador retirado `rc6_wire_shadow_validation_view.py`. El aprendizaje vigente usa `et_shadow_learning_rc6` desde el dashboard y el auditor de datos. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/373c1e985590cd5bd0b4fbc80f389eaa2e7d5a5e/ev_shadow_validation_view_rc6.py) |
+| `ev_shadow_validation_view_rc6.py` | Vista que sólo referenciaba el aplicador retirado `rc6_wire_shadow_validation_view.py`. En el corte histórico se usaba otro productor; no es autoridad vigente. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/373c1e985590cd5bd0b4fbc80f389eaa2e7d5a5e/ev_shadow_validation_view_rc6.py) |
 
 ## Registros y planes de raíz (103)
 

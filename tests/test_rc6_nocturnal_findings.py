@@ -14,9 +14,8 @@ import bh_paper_gemini as gemini
 import ck_policy_gate_hf6 as policy
 import cy_market_source_arbitration_hf6 as arbitration
 import es_policy_context_rc6 as context
-import iol_shadow_observation_rc6 as iol
+import iol_market_observation_rc6 as iol
 import rc6_fast_functional_health as health
-import rc6_ppi_iol_reconciliation_rc6 as reconciliation
 
 
 def test_product_release_refuses_real_start_and_sdk_choke_points(monkeypatch, tmp_path):
@@ -93,19 +92,13 @@ def test_sector_binding_recounts_after_another_writer_commits(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('value', [float('nan'), float('inf'), float('-inf')])
-def test_nonfinite_shadow_numbers_do_not_match_or_promote(value):
-    result = reconciliation.reconcile({'last': value}, {'last': 100})
-    assert result['fields']['last']['state'] != 'MATCH'
-    assert result['shadow_promotion'] is False
-    assert result['contract_state'] == 'BLOCKED_INVALID_NUMERIC'
+def test_nonfinite_numeric_evidence_does_not_match_or_promote(value):
     assert arbitration.compare_background_numeric(value, 100, tolerance_pct=2) == 'BACKGROUND_COMPARISON_INCOMPLETE'
     assert iol._quote_summary({'last': value})['last'] is None
 
 
 def test_zero_base_disagreement_is_not_match():
-    result = reconciliation.reconcile({'last': 0}, {'last': 100})
-    assert result['fields']['last']['state'] == 'DIVERGENCE'
-    assert result['contract_state'] == 'BLOCKED_CONFLICT'
+    assert arbitration.compare_background_numeric(0, 100, tolerance_pct=2) == 'BACKGROUND_DIVERGENCE'
 
 
 @pytest.mark.parametrize('score', ['NaN', True])

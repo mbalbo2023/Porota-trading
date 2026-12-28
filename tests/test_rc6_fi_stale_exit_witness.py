@@ -14,7 +14,7 @@ import unittest
 from bs_instrument_contracts import InstrumentContract
 from bv_paper_runtime import collect_exit_books
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly
-from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
+from iol_market_collector_rc6 import CollectionPolicy, RateGovernor
 from rc6_iol_market_gateway import (
     FI_STALE_SCHEMA, IOLGatewayClient, IOLGatewayMarketReader, IOLMarketGateway,
     _fi_stale_digest, fi_stale_event_suffix,

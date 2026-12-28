@@ -7,7 +7,7 @@ import pytest
 
 from bl_candle_engine import SampleMaterializer
 from bs_instrument_contracts import register_exact_time_sql, utc_microseconds
-from tests.test_rc6_shadow_runtime_wiring import make_store, quote, OPEN
+from tests.fixtures.rc6_paper_market_fixtures import make_store, quote, OPEN
 
 
 OVERFLOW_CLOCKS = (

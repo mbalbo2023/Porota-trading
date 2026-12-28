@@ -7,12 +7,9 @@ from bs4 import BeautifulSoup
 import pytest
 
 from rc6_counterfactual_learning import read_bounded
-from rc6_shadow_runtime.persistence import EvidenceFiles, read_committed_generation
-from rc6_shadow_runtime.worker import durable_exit_observations
 from rc6_trader_dashboard import counterfactuals as cf
 from rc6_trader_dashboard.datasets import instrument_market
 from rc6_trader_dashboard.projection import Projection, Store
-from tests.test_rc6_issue600_regressions import committed
 from tests.test_ws_dash_trader_terminal_08 import database, client, NOW, STAMP
 
 
@@ -28,11 +25,9 @@ def publication(tmp_path, count=12):
 def test_old_publication_remains_historical_with_bounded_pagination(tmp_path):
     publication(tmp_path,121)
     result=read_bounded(tmp_path,as_of=NOW+timedelta(days=20),offset=90)
-    assert result['state']=='HISTORICAL_OBSERVABLE'
-    assert result['total']==100 and len(result['rows'])==10
-    assert result['counts']['WOULD_CONFIRM']==100 and result['sample_truncated']
-    assert result['as_of']==STAMP and 'private-source' not in result['source']
-    assert all(r['entry_authority'] is False for r in result['rows'])
+    assert result['state']=='NO_VERIFICADO'
+    assert result['reason']=='SIN_CIERRE_CONTRAFACTICO_VERIFICADO'
+    assert result['total'] is None and not result['rows']
 
 
 @pytest.mark.parametrize('change', ['future','naive','noncomparable','reversed'])
@@ -44,11 +39,7 @@ def test_pit_comparability_is_required(tmp_path,change):
     else: value['entries'][0]['evidence_at']=(NOW+timedelta(seconds=1)).isoformat()
     (tmp_path/'counterfactual_learning_rc6.json').write_text(json.dumps(value))
     result=read_bounded(tmp_path,as_of=NOW)
-    if change in {'future','naive'}:
-        assert result['total'] is None and result['counts']=={}
-    else:
-        assert result['counts']['INSUFFICIENT_EVIDENCE']==1
-        assert result['counts']['WOULD_CONFIRM']==0
+    assert result['state']=='NO_VERIFICADO' and result['total'] is None and result['counts']=={}
 
 
 @pytest.mark.parametrize('bad', ['{broken','x'*(1024**2+1)],
@@ -56,13 +47,13 @@ def test_pit_comparability_is_required(tmp_path,change):
 def test_corrupt_or_oversized_fallback_cannot_resurrect_other_publications(tmp_path,bad):
     (tmp_path/'decision_evidence_latest.json').write_text(bad)
     result=read_bounded(tmp_path,as_of=NOW)
-    assert result['reason']=='PUBLICATION_REJECTED' and result['total'] is None
+    assert result['reason']=='SIN_CIERRE_CONTRAFACTICO_VERIFICADO' and result['total'] is None
 
 
 def test_missing_or_symlink_publication_is_unknown(tmp_path):
     assert read_bounded(tmp_path,as_of=NOW)['counts']=={}
     (tmp_path/'counterfactual_learning_rc6.json').symlink_to('/etc/passwd')
-    assert read_bounded(tmp_path,as_of=NOW)['reason']=='PUBLICATION_REJECTED'
+    assert read_bounded(tmp_path,as_of=NOW)['reason']=='SIN_CIERRE_CONTRAFACTICO_VERIFICADO'
 
 
 def test_profile_adapter_uses_published_decisions_without_live_cut(tmp_path):
@@ -71,7 +62,7 @@ def test_profile_adapter_uses_published_decisions_without_live_cut(tmp_path):
         'profiles':[{'name':'SHADOW','state':'EVALUATED','action':'CANDIDATE_OPEN'}]}]}
     (tmp_path/'decision_evidence_latest.json').write_text(json.dumps(value))
     result=read_bounded(tmp_path,as_of=NOW)
-    assert result['total']==1 and result['rows'][0]['outcome']=='WOULD_CONFIRM'
+    assert result['total'] is None and not result['rows']
 
 
 def test_canonical_aliases_auth_pagination_and_redaction(client,tmp_path,monkeypatch):
@@ -82,39 +73,13 @@ def test_canonical_aliases_auth_pagination_and_redaction(client,tmp_path,monkeyp
     for path in ('/aprendizaje','/analitica/contrafactuales'):
         response=client.get(path)
         assert response.status_code==200
-        soup=BeautifulSoup(response.text,'html.parser')
-        assert soup.select_one('#terminal-content')['data-view']=='analitica/contrafactuales'
         assert 'do-not-render-secret' not in response.text
-        assert 'channel=gates' in response.text and 'channel=exits' in response.text
-        assert soup.find('th', string='Motor actual') and soup.find('th', string='Conservador')
-        # The older producer has per-profile rows without an exact key to merge.
-        assert not soup.select('tr[data-row]')
-        legacy = soup.find('a', string='Ver comparaciones históricas por perfil')
-        archive = BeautifulSoup(client.get(legacy["href"]).text, 'html.parser')
-        assert len(archive.select('tr[data-row]')) == 10
-        assert archive.find('a', string='Mostrar 10 más')
-        assert 'do-not-render-secret' not in archive.get_text()
-    assert BeautifulSoup(client.get('/validacion').text, 'html.parser').select_one(
-        '#terminal-content')['data-view'] == 'sistema/validacion'
+        assert 'FROZEN_PROFILE' not in response.text
+    assert client.get('/validacion').status_code == 404
     client.headers.pop('Authorization')
     assert client.get('/analitica/contrafactuales').status_code==401
 
 
-def test_real_dashboard_validation_is_authenticated_milestone_campaign(client,monkeypatch):
-    from fastapi.testclient import TestClient
-    from rc6_trader_dashboard import views_validation as validation
-    import o_dashboard as dashboard
-
-    monkeypatch.setattr(validation.projection, 'read', lambda **_kwargs: None)
-    monkeypatch.setattr(validation.iol, 'render', lambda **_kwargs: '')
-    monkeypatch.setattr(validation, '_action4_card', lambda _projection: '')
-    with TestClient(dashboard.app) as real:
-        assert real.get('/validacion').status_code == 401
-        response=real.get('/validacion',headers={'Authorization':client.headers['Authorization']})
-    assert response.status_code == 200
-    assert BeautifulSoup(response.text, 'html.parser').select_one('#terminal-content')['data-view'] == 'sistema/validacion'
-    assert 'M0 ·' in response.text and 'M11 ·' in response.text
-    assert 'Dinero real' in response.text and 'BLOCKED' in response.text
 
 
 def test_gate_sample_deduplicates_exact_positions_and_separates_currencies(database):
@@ -126,53 +91,29 @@ def test_gate_sample_deduplicates_exact_positions_and_separates_currencies(datab
             c.execute('INSERT INTO trade_gate_evaluations VALUES(?,?,?,?,?)',(i,at,'T000',pid,detail))
     with Store(database,now=NOW) as store:
         page=cf.gates(Projection(store))
+        from rc6_trader_dashboard.views_analytics import render
+        from rc6_trader_dashboard.navigation import BY_KEY
+        html=render(Projection(store, {"channel":"gates"}),BY_KEY["analitica"],"contrafactuales")
+        assert "Modelo si gate BINDING" not in html
+        assert "requiere una publicación contrafactual de cierre verificada" in html
     ars=next(r for r in page.rows if r['currency']=='ARS')
     usd=next(r for r in page.rows if r['currency']=='USD')
     unknown=next(r for r in page.rows if r['currency']=='NO_VERIFICADO')
     assert ars['evaluated']==2 and ars['outcome_closed']==1 and ars['outcome_pending']==1
     assert ars['actual_paper_pnl']=='0.1' and usd['actual_paper_pnl']=='5'
-    assert ars['counterfactual_if_bound']=='0' and ars['gains_removed']==1
+    assert all(r['counterfactual_if_bound'] is None and r['losses_avoided'] is None and r['gains_removed'] is None for r in page.rows)
+    assert all(r['counterfactual_if_bound_reason'] == 'SIN_PUBLICACION_CONTRAFACTICA_GATE_DE_CIERRE' for r in page.rows)
     assert unknown['actual_paper_pnl'] is None and unknown['outcome_pending']==1
     assert not any(k.startswith('_') for r in page.rows for k in r)
 
 
-def test_old_cut_revocation_is_enforced_only_for_live_consumers(tmp_path):
-    committed(tmp_path)
-    with EvidenceFiles(tmp_path) as files:
-        files.write('status.json',{'status':'FAIL_CLOSED','as_of':STAMP})
-    with pytest.raises(ValueError,match='GENERATION_REVOKED'):
-        read_committed_generation(tmp_path)
-    cut=read_committed_generation(tmp_path,require_current_status=False)
-    assert cut['live_status_required'] is False
-    with pytest.raises(ValueError,match='READER_MODE'):
-        read_committed_generation(tmp_path,require_current_status='false')
 
 
 def test_exit_lane_never_promotes_censored_results_or_unknown_currency(database):
-    base={'entry':{'paper_id':'closed-0','symbol':'T000','currency':'ARS','asset_class':'ACCIONES',
-                  'market':'BYMA','settlement':'INMEDIATA','opened_at':STAMP},
-          'registered_at':STAMP,'forward_label':{'status':'CENSURADO'},
-          'variants':[{'policy':'FIXED','result':{'state':'CLOSED','net':'100'}}]}
-    lab=durable_exit_observations({'entries':[base]*101})
-    assert len(lab['rows'])==100 and all(r['modeled_net'] is None for r in lab['rows'])
-    lab['rows'][0].update(state='EVALUABLE',modeled_net='5',currency='NO_VERIFICADO')
     with Store(database,now=NOW) as store:
-        p=Projection(store)
-        p.shadow_history={'state':'HISTORICAL_COHERENT_SHADOW','report':{'as_of':STAMP,'economic_exit_lab':lab}}
-        result=cf.exits(p)
-    assert len(result.rows)==10 and result.rows[0]['modeled_net'] is None
-    assert result.rows[0]['reason'].startswith('PATH_COVERAGE_NOT_VERIFIED')
-    assert all(r['entry_authority'] is False for r in result.rows)
-
-
-@pytest.mark.parametrize('elapsed,age,fresh', [(2,40,True),(2,65,False),(200,119,True),(200,121,False)])
-def test_live_generation_liveness_uses_measured_cadence_and_source_cap(database,elapsed,age,fresh):
-    with Store(database,now=NOW) as store:
-        p=Projection(store)
-        p.shadow={'state':'COMMITTED_COHERENT_SHADOW','report':{'as_of':(NOW-timedelta(seconds=age)).isoformat()},
-                  'status':{'generation_timing':{'poll_seconds':30,'tick_seconds':elapsed}}}
-        assert p.shadow_fresh is fresh
-        assert p.shadow_liveness['budget_seconds']<=120
+        result=cf.exits(Projection(store))
+    assert result.total is None and not result.rows
+    assert 'No hay publicación autónoma' in result.reason
 
 
 @pytest.mark.parametrize(

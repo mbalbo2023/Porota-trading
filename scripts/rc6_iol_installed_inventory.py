@@ -17,6 +17,7 @@ import time
 
 from rc6_scheduler_snapshot import execution_state, instant, monotonic_target, systemd_clock
 from scripts.porota_rootless_host import Hold, decode, no_alias, read_regular, require
+from scripts.rc6_iol_rest_units import HISTORICAL_COLLECTOR, HISTORICAL_TIMER
 
 
 SCHEMA = "porota.iol.installed-inventory.v1"
@@ -89,6 +90,10 @@ def _controlled_units():
     units.update({name: ("RESIDUAL", None) for name in policy["residual_host_units"]})
     units.update({name: ("EXTERNAL_RC6", None) for name in policy["external_host_units"]})
     units.update({name: ("RETIRED_LEGACY", None) for name in policy["legacy_retire_units"]})
+    masks = policy.get("retired_observation_unit_masks", [])
+    require(set(masks) == {HISTORICAL_COLLECTOR,
+                           HISTORICAL_TIMER}, "INVENTORY_RETIRED_OBSERVATION_SCOPE")
+    units.update({name: ("RETIRED_OBSERVATION_MASK", None) for name in masks})
     timers = {}
     for name, (role, path) in tuple(units.items()):
         if not name.endswith(".timer"):
@@ -228,6 +233,11 @@ def _critical_timer_bindings(timers):
 def _scheduler_inventory():
     units, timers = _controlled_units()
     rows, failures = _show(units)
+    for name, (role, _) in units.items():
+        if role == "RETIRED_OBSERVATION_MASK":
+            row = rows.get(name, {})
+            require(row.get("LoadState") == "masked" and row.get("ActiveState") == "inactive"
+                    and row.get("UnitFileState") == "masked", "INVENTORY_RETIRED_OBSERVATION_MASK_UNVERIFIED")
     observed_timers = {}
     for name, (role, expected) in sorted(timers.items()):
         row = rows.get(name, {})
@@ -250,6 +260,12 @@ def _scheduler_inventory():
         observed_timers[name] = state
     services = {name: _service(rows.get(name, {}), role)
                 for name, (role, _) in sorted(units.items()) if name.endswith(".service")}
+    factual = observed_timers.get("porota-iol-observation-rc6.timer", {})
+    require(factual.get("active") == "active" and factual.get("enabled") in {"enabled", "enabled-runtime"}
+            and factual.get("binding") == "MATCH"
+            and factual.get("service_observed") == "porota-iol-observation-rc6.service"
+            and (factual.get("service") or {}).get("load") == "loaded",
+            "INVENTORY_OBSERVATION_TIMER_UNVERIFIED")
     ppi_units = {}
     for name, row in {**services, **observed_timers}.items():
         if not name.startswith("porota-ppi-"):

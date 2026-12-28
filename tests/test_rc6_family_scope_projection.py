@@ -50,7 +50,7 @@ def test_reference_status_never_implies_paper_authority():
     rows.append({"family": "ACCIONES_USA", "readiness": "CATALOG_AMBIGUOUS"})
     page = prepare_catalog(Page("fixture", rows, len(rows), "AVAILABLE"))
     for row in page.rows[:3]:
-        assert row["contract_readiness"] == "Referencia SHADOW · sin admisión PAPER · Ficha corroborada por IOL"
+        assert row["contract_readiness"] == "Referencia de mercado · sin admisión PAPER · Ficha corroborada por IOL"
         assert "no permiso PAPER" in row["candidate_evaluation"]
         assert "sin admisión PAPER" in row["catalog_scope_reason"]
     assert page.rows[-1]["contract_readiness"] == "Identidad de catálogo ambigua"

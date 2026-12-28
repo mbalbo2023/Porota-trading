@@ -10,14 +10,12 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import hmac
 from pathlib import Path
-import sys
 import unittest
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_a341_external_sensor_verify as a341
+from scripts import rc6_a341_external_sensor_verify as a341
 
 
 IDENTITY = ["GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS"]

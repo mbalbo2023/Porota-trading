@@ -28,13 +28,12 @@ def _fixture_boot(tmp_path, monkeypatch, config):
     assert not (manager.DATA / "diagnosticos" / "observer_runtime_v17.env").exists()
     observer, dashboard = runtime_environments(config, {"DASHBOARD_ACCESS_TOKEN": "synthetic"},
                                                "a"*40, "b"*40)
-    selectors = manager.ppi_budget_observer_selectors(config)  # historical pure validation only
-    assert set(manager.PPI_BUDGET_OBSERVER_SELECTORS).isdisjoint(observer)
-    assert set(manager.PPI_BUDGET_OBSERVER_SELECTORS).isdisjoint(dashboard)
-    return selectors, observer, dashboard
+    assert set(manager.RETIRED_PPI_BUDGET_ENV_KEYS).isdisjoint(observer)
+    assert set(manager.RETIRED_PPI_BUDGET_ENV_KEYS).isdisjoint(dashboard)
+    return observer, dashboard
 
 
-def test_observer_receives_explicit_selectors_only_and_dashboard_does_not(tmp_path, monkeypatch):
+def test_neither_active_role_receives_retired_selectors(tmp_path, monkeypatch):
     paths = {
         "POROTA_CAPACITY_POLICY_PATH": "/app/ops/policy/rc6-dynamic-capacity-v1.json",
         "POROTA_CAPACITY_REPORT_PATH": "/app/data/ppi-capacity/report.json",
@@ -43,12 +42,11 @@ def test_observer_receives_explicit_selectors_only_and_dashboard_does_not(tmp_pa
         "POROTA_CAPACITY_SHADOW_PATH": "/app/data/ppi-capacity/latest.json.gz",
         "POROTA_PPI_STATIC_SHARED_AUTHORITY_PATH": "/app/operator/ppi-capacity/shared-v2.json",
     }
-    selectors, observer, dashboard = _fixture_boot(tmp_path, monkeypatch, {
+    observer, dashboard = _fixture_boot(tmp_path, monkeypatch, {
         **paths, "POROTA_DYNAMIC_CAPACITY_MODE": "approved",
         "PPI_API_KEY": "never-in-observer-file",
         "POROTA_BUILD_SHA": "untrusted-operator-override",
     })
-    assert selectors == {**paths, "POROTA_DYNAMIC_CAPACITY_MODE": "APPROVED"}
     assert "never-in-observer-file" not in str((observer, dashboard))
     assert "untrusted-operator-override" not in str((observer, dashboard))
     assert observer["POROTA_BUILD_SHA"] == "a"*40
@@ -67,15 +65,14 @@ def test_observer_receives_explicit_selectors_only_and_dashboard_does_not(tmp_pa
     dashboard = manager.dashboard_env("PRODUCTION_PAPER").read_text(encoding="utf-8")
     assert "DASHBOARD_ACCESS_TOKEN=synthetic" in dashboard
     assert "ci-not-real-test-value" not in dashboard
-    assert all(key + "=" not in dashboard for key in manager.PPI_BUDGET_OBSERVER_SELECTORS)
+    assert all(key + "=" not in dashboard for key in manager.RETIRED_PPI_BUDGET_ENV_KEYS)
 
 
 def test_no_explicit_authority_preserves_absent_sidecar(tmp_path, monkeypatch):
-    selectors, observer, dashboard = _fixture_boot(tmp_path, monkeypatch, {})
-    assert selectors == {}
-    assert set(manager.PPI_BUDGET_OBSERVER_SELECTORS).isdisjoint(observer)
-    assert set(manager.PPI_BUDGET_OBSERVER_SELECTORS).isdisjoint(dashboard)
-    for key in manager.PPI_BUDGET_OBSERVER_SELECTORS:
+    observer, dashboard = _fixture_boot(tmp_path, monkeypatch, {})
+    assert set(manager.RETIRED_PPI_BUDGET_ENV_KEYS).isdisjoint(observer)
+    assert set(manager.RETIRED_PPI_BUDGET_ENV_KEYS).isdisjoint(dashboard)
+    for key in manager.RETIRED_PPI_BUDGET_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     database = tmp_path / "paper_v17" / "observer_v17.db"
     sidecar = artifact_root(database) / "ppi-budget/global.sqlite"
@@ -87,10 +84,9 @@ def test_static_selector_cannot_create_authority_without_review_pin(tmp_path, mo
     # Freeze the missing-reviewer scenario even if a future independent
     # approval pins a real signer; this fixture never creates a signing key.
     monkeypatch.setattr(budget_module, "PINNED_STATIC_SHARED_SIGNER_KEY_SHA256", None)
-    selectors, observer, dashboard = _fixture_boot(tmp_path, monkeypatch, {
+    observer, dashboard = _fixture_boot(tmp_path, monkeypatch, {
         "POROTA_PPI_STATIC_SHARED_AUTHORITY_PATH": "/app/operator/ppi-capacity/shared-v2.json"
     })
-    assert selectors == {"POROTA_PPI_STATIC_SHARED_AUTHORITY_PATH": "/app/operator/ppi-capacity/shared-v2.json"}
     assert "POROTA_PPI_STATIC_SHARED_AUTHORITY_PATH" not in observer
     assert "POROTA_PPI_STATIC_SHARED_AUTHORITY_PATH" not in dashboard
     database = tmp_path / "paper_v17" / "observer_v17.db"
@@ -120,10 +116,10 @@ def test_invalid_capacity_selector_is_rejected_before_observer_stop(tmp_path, mo
         raise AssertionError("healthy observer would have been stopped")
 
     monkeypatch.setattr(manager, "stop_engines", cannot_stop)
-    # Preserve the historical validation negatives while requiring active
-    # simulation to fail closed even before parsing those retired selectors.
-    with pytest.raises(RuntimeError, match=reason):
-        manager.ppi_budget_observer_selectors(config)
+    # Invalid retired values cannot reach either active role.
+    from scripts.porota_rootless_host import runtime_environments
+    clean = runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "synthetic"}, "a"*40, "b"*40)
+    assert runtime_environments(config, {"DASHBOARD_ACCESS_TOKEN": "synthetic"}, "a"*40, "b"*40) == clean
     with pytest.raises(SystemExit) as retired:
         manager.simulation()
     assert retired.value.code == 79

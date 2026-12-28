@@ -140,100 +140,131 @@ class MonitorContracts(unittest.TestCase):
         return {f["code"] for f in record["findings"]
                 if severity is None or f["severity"] == severity}
 
-    def test_healthy_with_no_trades_or_economic_edge(self):
-        observation = self.capture()
+
+    def cold_snapshot(self, capture):
+        """An active snapshot must not even inspect or open a retired artifact."""
+        real_open, real_lstat, real_os_open = Path.open, Path.lstat, os.open
+        def deny(path):
+            if isinstance(path,(str,os.PathLike)):
+                parts=Path(path).parts
+                if "dynamic-shadow" in parts or any(".performance.sqlite" in part for part in parts):
+                    raise AssertionError("retired artifact accessed")
+        def open_path(path,*args,**kwargs):
+            deny(path)
+            return real_open(path,*args,**kwargs)
+        def lstat_path(path,*args,**kwargs):
+            deny(path)
+            return real_lstat(path,*args,**kwargs)
+        def open_fd(path,*args,**kwargs):
+            deny(path)
+            return real_os_open(path,*args,**kwargs)
+        with patch.object(Path,"open",open_path), patch.object(Path,"lstat",lstat_path), patch.object(
+                monitor.os,"open",open_fd), patch.object(monitor,"read_performance_report",
+                side_effect=AssertionError("retired report decoded")), patch.object(monitor,
+                "performance_evidence_capacity_stat",side_effect=AssertionError("retired capacity read")):
+            value=capture()
+        for field in ("shadow","shadow_age_seconds","shadow_archive","shadow_archive_age_seconds",
+                      "performance","performance_age_seconds","performance_evidence_capacity"):
+            self.assertNotIn(field,value)
+        self.assertFalse(any(code.startswith(("DYNAMIC_SHADOW_","PERFORMANCE_REPORT_")) for code in self.codes(value)))
+        self.assertFalse(value["ppi_watch_accessed"])
+        self.assertEqual(value["broker_requests"],0)
+        self.assertEqual(value["real_order_routes_called"],0)
+        return value
+
+    def test_healthy_paper_does_not_require_retired_economic_publication(self):
+        self.performance_path.unlink()
+        observation = self.cold_snapshot(self.capture)
         self.assertEqual(observation["severity"], "GREEN")
         self.assertEqual(observation["readiness"], {"total": 2, "ready": 1})
         self.assertEqual(observation["cursors"]["paper_fills"], 1)
-        self.assertFalse(observation["performance"]["edge_validated"])
-        self.assertFalse(observation["ppi_watch_accessed"])
-        self.assertEqual(observation["broker_requests"], 0)
-        self.assertEqual(observation["real_order_routes_called"], 0)
         self.assertEqual(observation["host_control_state"]["legacy_health_timer"], "inactive")
-        report_file = observation["performance"]["report_file"]
-        self.assertEqual(report_file["status"], "VALID")
-        self.assertEqual(report_file["file_type"], "REGULAR_FILE")
-        self.assertEqual(report_file["size_bytes"], self.performance_path.stat().st_size)
-        self.assertEqual(report_file["mtime_ns"], self.performance_path.stat().st_mtime_ns)
-        self.assertEqual(report_file["limit_bytes"], monitor.MAX_JSON_BYTES)
-        self.assertTrue(report_file["read_only"])
 
-    def test_performance_report_missing_is_not_conflated_with_invalid(self):
+
+    def test_retired_performance_decoder_distinguishes_missing_and_invalid(self):
         self.performance_path.unlink()
-        snapshot = self.capture()
-        self.assertEqual(snapshot["performance"]["report_file"]["status"], "MISSING")
-        self.assertIsNone(snapshot["performance"]["report_file"]["size_bytes"])
-        self.assertFalse(snapshot["performance"]["present"])
-        self.assertIn("PERFORMANCE_REPORT_UNAVAILABLE", self.codes(snapshot))
+        report, metadata = monitor.read_performance_report(self.performance_path)
+        self.assertIsNone(report)
+        self.assertEqual(metadata["status"], "MISSING")
+        self.assertIsNone(metadata["size_bytes"])
+        self.performance_path.write_text("PRIVATE_INVALID")
+        report, metadata = monitor.read_performance_report(self.performance_path)
+        self.assertIsNone(report)
+        self.assertEqual(metadata["status"], "MALFORMED")
+        self.assertNotIn("PRIVATE_INVALID", json.dumps(metadata))
+        self.assertEqual(self.cold_snapshot(self.capture)["severity"], "GREEN")
 
-    def test_performance_report_at_observed_size_preserves_staleness_and_redaction(self):
+
+    def test_retired_performance_decoder_bounded_metadata_and_stale_data_not_active(self):
         generated = NOW - timedelta(hours=1)
-        report = json.dumps({"generated_at": generated.isoformat(),
-                             "economic_edge_validated": False,
-                             "private": "PRIVATE_REPORT_DETAIL"}).encode()
+        report = json.dumps({"generated_at":generated.isoformat(),
+                             "economic_edge_validated":False,"private":"PRIVATE_REPORT_DETAIL"}).encode()
         self.performance_path.write_bytes(report.ljust(589623, b" "))
-        snapshot = self.capture()
-        self.assertEqual(snapshot["performance"]["report_file"]["size_bytes"], 589623)
-        self.assertEqual(snapshot["performance"]["report_file"]["status"], "VALID")
-        self.assertIn("PERFORMANCE_REPORT_STALE", self.codes(snapshot))
-        self.assertNotIn("PERFORMANCE_REPORT_UNAVAILABLE", self.codes(snapshot))
-        self.assertNotIn("PRIVATE_REPORT_DETAIL", json.dumps(snapshot))
+        decoded, metadata = monitor.read_performance_report(self.performance_path)
+        self.assertEqual(decoded["generated_at"], generated.isoformat())
+        self.assertEqual(metadata["size_bytes"], 589623)
+        self.assertEqual(metadata["status"], "VALID")
+        self.assertEqual(metadata["file_type"], "REGULAR_FILE")
+        self.assertEqual(metadata["mtime_ns"], self.performance_path.stat().st_mtime_ns)
+        self.assertEqual(metadata["limit_bytes"], monitor.MAX_JSON_BYTES)
+        self.assertTrue(metadata["read_only"])
+        self.assertNotIn("PRIVATE_REPORT_DETAIL", json.dumps(metadata))
+        self.assertNotIn("PRIVATE_REPORT_DETAIL", json.dumps(self.cold_snapshot(self.capture)))
 
-    def test_performance_report_oversize_is_metadata_only_and_does_not_open(self):
+
+    def test_retired_performance_decoder_oversize_is_metadata_only(self):
         over_limit = monitor.MAX_JSON_BYTES + 1
         self.performance_path.write_bytes(b"X" * over_limit)
-        with patch.object(monitor.os, "open",
-                          side_effect=AssertionError("OVERSIZE_WAS_OPENED")):
-            snapshot = self.capture()
-        record = snapshot["performance"]["report_file"]
+        with patch.object(monitor.os,"open",side_effect=AssertionError("OVERSIZE_WAS_OPENED")):
+            report, record = monitor.read_performance_report(self.performance_path)
         self.assertEqual(record["status"], "OVERSIZE")
         self.assertEqual(record["size_bytes"], over_limit)
-        self.assertFalse(snapshot["performance"]["present"])
-        self.assertIn("PERFORMANCE_REPORT_UNAVAILABLE", self.codes(snapshot))
-        self.assertNotIn("OVERSIZE_WAS_OPENED", json.dumps(snapshot))
+        self.assertIsNone(report)
+        self.assertEqual(self.cold_snapshot(self.capture)["severity"], "GREEN")
 
-    def test_performance_report_non_regular_symlink_or_fifo_not_read(self):
+
+    def test_retired_performance_decoder_refuses_symlink_or_fifo(self):
         outside = self.root / "PRIVATE_TARGET.json"
         outside.write_text('{"account":"SECRET_TICKER","token":"PRIVATE_TOKEN"}')
         self.performance_path.unlink()
-        self.performance_path.symlink_to(outside)
-        snapshot = self.capture()
-        self.assertEqual(snapshot["performance"]["report_file"]["status"],
-                         "NOT_REGULAR_FILE")
-        self.assertEqual(snapshot["performance"]["report_file"]["file_type"], "SYMLINK")
-        self.assertIsNone(snapshot["performance"]["report_file"]["size_bytes"])
-        self.assertNotIn("PRIVATE_TOKEN", json.dumps(snapshot))
-        self.assertFalse(snapshot["performance"]["present"])
-        self.performance_path.unlink()
-        os.mkfifo(self.performance_path)
-        snapshot = self.capture()
-        self.assertEqual(snapshot["performance"]["report_file"]["status"],
-                         "NOT_REGULAR_FILE")
-        self.assertEqual(snapshot["performance"]["report_file"]["file_type"], "OTHER")
-        self.assertFalse(snapshot["performance"]["present"])
+        for kind in ("SYMLINK","OTHER"):
+            with self.subTest(kind=kind):
+                if kind == "SYMLINK":
+                    self.performance_path.symlink_to(outside)
+                else:
+                    os.mkfifo(self.performance_path)
+                with patch.object(monitor.os,"open",side_effect=AssertionError("UNSAFE_FILE_OPENED")):
+                    report, metadata = monitor.read_performance_report(self.performance_path)
+                self.assertIsNone(report)
+                self.assertEqual(metadata["status"], "NOT_REGULAR_FILE")
+                self.assertEqual(metadata["file_type"], kind)
+                self.assertIsNone(metadata["size_bytes"])
+                self.assertNotIn("PRIVATE_TOKEN", json.dumps(metadata))
+                self.assertNotIn("PRIVATE_TOKEN", json.dumps(self.cold_snapshot(self.capture)))
+                self.performance_path.unlink()
 
-    def test_performance_report_malformed_json_object_and_depth_fail_closed(self):
-        for raw in (b"PRIVATE_INVALID_JSON", b"[]", b"{}", b"[" * 1024 + b"0" + b"]" * 1024):
+
+    def test_retired_performance_decoder_malformed_depth_and_object_fail_closed(self):
+        for raw in (b"PRIVATE_INVALID_JSON",b"[]",b"{}",b"["*1024+b"0"+b"]"*1024):
             with self.subTest(raw_length=len(raw)):
                 self.performance_path.write_bytes(raw)
-                snapshot = self.capture()
-                self.assertEqual(snapshot["performance"]["report_file"]["status"],
-                                 "MALFORMED")
-                self.assertFalse(snapshot["performance"]["present"])
-                self.assertIn("PERFORMANCE_REPORT_UNAVAILABLE", self.codes(snapshot))
-                self.assertNotIn("PRIVATE_INVALID_JSON", json.dumps(snapshot))
+                report, metadata = monitor.read_performance_report(self.performance_path)
+                self.assertIsNone(report)
+                self.assertEqual(metadata["status"], "MALFORMED")
+                self.assertNotIn("PRIVATE_INVALID_JSON",json.dumps(metadata))
+                self.assertEqual(self.cold_snapshot(self.capture)["severity"], "GREEN")
 
-    def test_performance_report_rejects_non_json_nan_or_infinity_constants(self):
-        for constant in ("NaN", "Infinity", "-Infinity"):
+
+    def test_retired_performance_decoder_rejects_nan_or_infinity(self):
+        for constant in ("NaN","Infinity","-Infinity"):
             with self.subTest(constant=constant):
                 self.performance_path.write_text('{"generated_at":"2026-11-19T17:18:29Z",'
-                                                 '"value":' + constant + '}')
+                                                 '"value":'+constant+'}')
                 report, diagnostic = monitor.read_performance_report(self.performance_path)
                 self.assertIsNone(report)
-                self.assertEqual(diagnostic["status"], "MALFORMED")
-                snapshot = self.capture()
-                self.assertFalse(snapshot["performance"]["present"])
-                self.assertIn("PERFORMANCE_REPORT_UNAVAILABLE", self.codes(snapshot))
+                self.assertEqual(diagnostic["status"],"MALFORMED")
+                self.assertEqual(self.cold_snapshot(self.capture)["severity"],"GREEN")
+
 
     def test_performance_report_permission_failure_redacts_exception(self):
         with patch.object(monitor.os, "open",
@@ -272,19 +303,15 @@ class MonitorContracts(unittest.TestCase):
         self.assertTrue(opened_flags[0] & os.O_NONBLOCK)
         self.assertNotIn("DO_NOT_LEAK", json.dumps(diagnostic))
 
-    def test_performance_report_fields_are_allowlisted_in_snapshot(self):
+    def test_retired_performance_payload_never_read_or_exported_by_paper_monitor(self):
         self.performance_path.write_text(json.dumps({
-            "generated_at": NOW.isoformat(), "economic_edge_validated": {
-                "ticker": "SECRET_TICKER", "token": "PRIVATE_TOKEN"},
-            "forward_signal_evaluation": {"status": "account=PRIVATE_TOKEN"},
-            "payload": {"account": "PRIVATE_TOKEN"}}))
-        snapshot = self.capture()
-        self.assertEqual(snapshot["performance"]["report_file"]["status"], "VALID")
-        self.assertTrue(snapshot["performance"]["present"])
-        self.assertIsNone(snapshot["performance"]["edge_validated"])
-        self.assertIsNone(snapshot["performance"]["forward_status"])
-        self.assertNotIn("PRIVATE_TOKEN", json.dumps(snapshot))
-        self.assertNotIn("SECRET_TICKER", json.dumps(snapshot))
+            "generated_at":NOW.isoformat(),"economic_edge_validated":{"ticker":"SECRET_TICKER"},
+            "forward_signal_evaluation":{"status":"account=PRIVATE_TOKEN"},"payload":{"account":"PRIVATE_TOKEN"}}))
+        snapshot = self.cold_snapshot(self.capture)
+        self.assertNotIn("PRIVATE_TOKEN",json.dumps(snapshot))
+        self.assertNotIn("SECRET_TICKER",json.dumps(snapshot))
+        self.assertEqual(snapshot["severity"],"GREEN")
+
 
     def test_exit_reader_is_observed_with_allowlisted_state_and_utc_heartbeat(self):
         heartbeat = "2026-11-17T00:52:45.885934+00:00"
@@ -419,7 +446,7 @@ class MonitorContracts(unittest.TestCase):
             connection.execute("DROP TABLE paper_events")
             connection.execute("""CREATE TABLE paper_events(
                 id INTEGER PRIMARY KEY, event_type TEXT, event_at TEXT, detail TEXT)""")
-            connection.execute("""CREATE INDEX idx_shadow_event_type_at_jd
+            connection.execute("""CREATE INDEX idx_rc6_paper_event_type_at_jd
                 ON paper_events(event_type, julianday(event_at))""")
             connection.executemany("INSERT INTO paper_events VALUES(NULL,?,?,?)", [
                 ("PPI_GATEWAY_HOLD", NOW.isoformat(), "ProductionAuthResponseError"),
@@ -589,8 +616,8 @@ class MonitorContracts(unittest.TestCase):
                 self.assertNotIn("DEPLOY_PROVENANCE_UNVERIFIED", self.codes(snapshot))
                 self.assertEqual(snapshot["observed_candidate_sha"], source_sha)
                 self.assertEqual(snapshot["expected_product_tree"], product_tree)
-                self.assertEqual(snapshot["performance_evidence_capacity"]
-                                 ["capacity_limit_source"], "NO_VERIFICADO")
+                self.assertNotIn("performance_evidence_capacity", snapshot)
+
 
     def test_release_pending_never_downgrades_public_private_marker_or_cid_drift(self):
         for corrupt in ("source_sha", "source_tree", "image", "duplicate_cid",
@@ -1129,21 +1156,14 @@ class MonitorContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(original + ["POROTA_BUILD_SHA=" + SHA])  # Duplicate is ambiguous.
 
-    def test_shadow_probe_executes_only_validated_private_observer_cid(self):
-        calls = []
-        payload = {"schema": "rc6.shadow-readonly-diagnostic.v1", "read_only": True,
-                   "stages": [{"stage": "RUNTIME_INPUT", "status": "NOT_RUN_STAGE_ONLY"}]}
-        def command(*args, **kwargs):
-            calls.append((args, kwargs))
-            return SimpleNamespace(returncode=0, stdout=json.dumps(payload))
-        context = SimpleNamespace(roles={"observer": "1" * 64, "dashboard": "2" * 64},
-            host=SimpleNamespace(docker=SimpleNamespace(command_result=command)))
-        with patch.object(monitor, "_rootless_context", return_value=context), patch.object(
-                monitor.subprocess, "run", side_effect=AssertionError("rootful Docker forbidden")):
-            result = monitor.shadow_diagnostic_host()
-        self.assertEqual(result["stages"], payload["stages"])
-        self.assertEqual(calls[0][0][:3], ("container", "exec", "1" * 64))
-        self.assertEqual(calls[0][1]["timeout"], 9)
+    def test_retired_shadow_host_probe_not_resolvable_or_executable(self):
+        self.assertFalse(hasattr(monitor,"shadow_diagnostic_host"))
+        with patch.object(monitor,"_rootless_context",side_effect=AssertionError("host accessed")), patch.object(
+                monitor.subprocess,"run",side_effect=AssertionError("Docker accessed")):
+            with self.assertRaises(SystemExit) as error:
+                monitor.main(["shadow-diagnostic-host"])
+        self.assertEqual(error.exception.code,2)
+
 
     def test_all_optional_readers_use_private_cids_and_never_default_docker(self):
         observer_cid, dashboard_cid = "1" * 64, "2" * 64
@@ -1281,107 +1301,45 @@ class MonitorContracts(unittest.TestCase):
             'acknowledged_at':(NOW+timedelta(seconds=1)).isoformat(),'message_id':'2'}))
         self.assertEqual(self.capture()['schedule_watchdog_receipt']['status'],'NO_VERIFICADO')
 
-    def test_shadow_sqlite_context_is_allowlisted(self):
-        payload = {"as_of": NOW.isoformat(), "status": "FAIL_CLOSED",
-                   "real_orders_sent": 0, "real_routes": "NOT_CALLED",
-                   "error_class": "OperationalError", "sqlite_errorcode": 9,
-                   "sqlite_errorname": "SQLITE_INTERRUPT",
-                   "error_module": "runtime", "error_line": 76}
-        self.shadow_path.write_text(json.dumps({
-            "payload": payload, "digest": monitor.canonical_digest(payload)}))
-        record = self.capture()
-        self.assertEqual(record["shadow"]["sqlite_errorname"], "SQLITE_INTERRUPT")
-        self.assertEqual(record["shadow"]["error_module"], "runtime")
-        self.assertEqual(record["shadow"]["error_line"], 76)
-        self.assertIn("DYNAMIC_SHADOW_FAIL_CLOSED", self.codes(record, "P1"))
+    def test_archived_sqlite_diagnostics_not_active_paper_evidence(self):
+        payload={"as_of":NOW.isoformat(),"status":"FAIL_CLOSED","real_orders_sent":0,
+                 "real_routes":"NOT_CALLED","error_class":"OperationalError","sqlite_errorcode":9,
+                 "sqlite_errorname":"SQLITE_INTERRUPT","error_module":"PRIVATE_RUNTIME","error_line":76}
+        self.shadow_path.write_text(json.dumps({"payload":payload,"digest":monitor.canonical_digest(payload)}))
+        snapshot=self.cold_snapshot(self.capture)
+        self.assertNotIn("PRIVATE_RUNTIME",json.dumps(snapshot))
+        self.assertEqual(snapshot["severity"],"GREEN")
 
-        payload.update(sqlite_errorname="SQLITE_INTERRUPT secret",
-                       error_module={"path": "/app/private"},
-                       error_line="76;secret")
-        self.shadow_path.write_text(json.dumps({
-            "payload": payload, "digest": monitor.canonical_digest(payload)}))
-        rejected = self.capture()["shadow"]
-        self.assertNotIn("sqlite_errorname", rejected)
-        self.assertNotIn("error_module", rejected)
-        self.assertNotIn("error_line", rejected)
 
-    def test_shadow_value_error_keeps_only_reviewed_site(self):
-        payload = {"as_of": NOW.isoformat(), "status": "FAIL_CLOSED",
-                   "real_orders_sent": 0, "real_routes": "NOT_CALLED",
-                   "error_class": "ValueError", "error_module": "stages",
-                   "error_line": 42}
-        self.shadow_path.write_text(json.dumps({
-            "payload": payload, "digest": monitor.canonical_digest(payload)}))
-        record = self.capture()
-        self.assertEqual(record["shadow"]["error_module"], "stages")
-        self.assertEqual(record["shadow"]["error_line"], 42)
-        self.assertIn("DYNAMIC_SHADOW_FAIL_CLOSED", self.codes(record, "P1"))
+    def test_archived_error_sites_never_export_private_values_or_generate_alerts(self):
+        for module in ("stages","stages/private-token","cold_audit","cold_audit/private-token"):
+            with self.subTest(module=module):
+                payload={"as_of":NOW.isoformat(),"status":"FAIL_CLOSED","real_orders_sent":0,
+                         "error_class":"ValueError","error_module":module,"error_line":595}
+                self.shadow_path.write_text(json.dumps({"payload":payload,"digest":monitor.canonical_digest(payload)}))
+                snapshot=self.cold_snapshot(self.capture)
+                self.assertEqual(snapshot["severity"],"GREEN")
+                self.assertNotIn("private-token",json.dumps(snapshot))
 
-        payload["error_module"] = "stages/private-token"
-        self.shadow_path.write_text(json.dumps({
-            "payload": payload, "digest": monitor.canonical_digest(payload)}))
-        self.assertNotIn("error_module", self.capture()["shadow"])
 
-        payload.update(error_module="cold_audit", error_line=595)
-        self.shadow_path.write_text(json.dumps({
-            "payload": payload, "digest": monitor.canonical_digest(payload)}))
-        observed = self.capture()["shadow"]
-        self.assertEqual(observed["error_module"], "cold_audit")
-        self.assertEqual(observed["error_line"], 595)
-        payload["error_module"] = "cold_audit/private-token"
-        self.shadow_path.write_text(json.dumps({
-            "payload": payload, "digest": monitor.canonical_digest(payload)}))
-        self.assertNotIn("error_module", self.capture()["shadow"])
+    def test_archived_oversize_payload_does_not_create_current_paper_finding(self):
+        payload={"as_of":NOW.isoformat(),"status":"FAIL_CLOSED","error_class":"EvidencePayloadLimit",
+                 "evidence_file":"preopen-private-token","evidence_measured_bytes":70*1024**2,
+                 "evidence_limit_bytes":64*1024**2}
+        self.shadow_path.write_text(json.dumps({"payload":payload,"digest":monitor.canonical_digest(payload)}))
+        snapshot=self.cold_snapshot(self.capture)
+        self.assertEqual(snapshot["severity"],"GREEN")
+        self.assertNotIn("private-token",json.dumps(snapshot))
 
-    def test_shadow_payload_context_is_strictly_allowlisted(self):
-        payload = {"as_of": NOW.isoformat(), "status": "FAIL_CLOSED",
-                   "real_orders_sent": 0, "real_routes": "NOT_CALLED",
-                   "error_class": "EvidencePayloadLimit",
-                   "evidence_file": "latest.json.gz",
-                   "evidence_measured_bytes": 70 * 1024**2,
-                   "evidence_limit_bytes": 64 * 1024**2}
-        self.shadow_path.write_text(json.dumps({
-            "payload": payload, "digest": monitor.canonical_digest(payload)}))
-        record = self.capture()
-        self.assertEqual(record["shadow"]["evidence_file"], "latest.json.gz")
-        self.assertEqual(record["shadow"]["evidence_measured_bytes"], 70 * 1024**2)
-        self.assertIn("DYNAMIC_SHADOW_FAIL_CLOSED", self.codes(record, "P1"))
-        payload.update(evidence_file="preopen-private-token",
-                       evidence_measured_bytes="private-token",
-                       evidence_limit_bytes=0)
-        self.shadow_path.write_text(json.dumps({
-            "payload": payload, "digest": monitor.canonical_digest(payload)}))
-        rejected = self.capture()["shadow"]
-        self.assertNotIn("evidence_file", rejected)
-        self.assertNotIn("evidence_measured_bytes", rejected)
-        self.assertNotIn("evidence_limit_bytes", rejected)
-        self.assertNotIn("private-token", str(rejected))
 
-    def test_manual_shadow_diagnostic_redacts_sqlite_failure_and_never_ticks(self):
-        runtime = types.ModuleType("rc6_dynamic_universe.runtime")
-        shadow = types.ModuleType("rc6_shadow_runtime.worker")
-        def failing_read(*args, **kwargs):
-            raise sqlite3.OperationalError("secret SQL text and account data")
-        class Reader:
-            @staticmethod
-            def _metadata(obj, at, since):
-                return "readonly", []
-            def tick(self, *args):
-                self.fail("diagnostic must never invoke a writer")
-        runtime.read_runtime = failing_read
-        shadow.ShadowRuntime = Reader
-        with patch.dict(sys.modules, {
-                "rc6_dynamic_universe.runtime": runtime,
-                "rc6_shadow_runtime.worker": shadow}), patch.dict(
-                "os.environ", {"PAPER_V17_DB_PATH": str(self.db)}):
-            record = monitor.shadow_diagnostic()
-        self.assertEqual([x["stage"] for x in record["stages"]],
-                         ["RUNTIME_INPUT", "METADATA"])
-        self.assertEqual([x["status"] for x in record["stages"]],
-                         ["FAIL_CLOSED", "OK"])
-        self.assertEqual(record["stages"][0]["error_class"], "OperationalError")
-        self.assertNotIn("secret", json.dumps(record))
-        self.assertTrue(record["read_only"])
+    def test_retired_shadow_diagnostic_does_not_load_runtime_or_tick(self):
+        self.assertFalse(hasattr(monitor,"shadow_diagnostic"))
+        with patch.object(monitor.sqlite3,"connect",side_effect=AssertionError("DB accessed")), patch.object(
+                monitor,"_rootless_context",side_effect=AssertionError("host accessed")):
+            with self.assertRaises(SystemExit) as error:
+                monitor.main(["shadow-diagnostic"])
+        self.assertEqual(error.exception.code,2)
+
 
     def test_provenance_divergence_is_critical(self):
         payload = json.loads(self.provenance_path.read_text())
@@ -1409,32 +1367,33 @@ class MonitorContracts(unittest.TestCase):
                                ((NOW + timedelta(minutes=3)).isoformat(),))
         self.assertIn("OBSERVER_HEARTBEAT_INVALID", self.codes(self.capture(), "P0"))
 
-    def test_explicit_fail_closed_is_p1_even_in_preopen(self):
-        with sqlite3.connect(self.db) as connection:
-            connection.execute("UPDATE observer_state SET session_state='PREOPEN'")
-        envelope = json.loads(self.shadow_path.read_text())
-        envelope["payload"]["status"] = "FAIL_CLOSED"
-        envelope["payload"]["error_class"] = "ValueError"
-        envelope["digest"] = monitor.canonical_digest(envelope["payload"])
-        self.shadow_path.write_text(json.dumps(envelope))
-        observation = self.capture()
-        self.assertIn("DYNAMIC_SHADOW_FAIL_CLOSED", self.codes(observation, "P1"))
-        self.assertEqual(observation["shadow"]["error_class"], "ValueError")
+    def test_paper_preopen_session_disagreement_remains_p1_despite_retired_failure(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE observer_state SET session_state='PREOPEN'")
+        self.write_shadow(status="FAIL_CLOSED")
+        snapshot=self.cold_snapshot(self.capture)
+        self.assertIn("OBSERVER_SESSION_DISAGREEMENT",self.codes(snapshot,"P1"))
 
-    def test_shadow_hash_corruption_is_detected(self):
-        envelope = json.loads(self.shadow_path.read_text())
-        envelope["payload"]["status"] = "SHADOW_OBSERVING_MODIFIED"
-        self.shadow_path.write_text(json.dumps(envelope))
-        self.assertIn("DYNAMIC_SHADOW_STATUS_MISSING_OR_INVALID",
-                      self.codes(self.capture(), "P1"))
 
-    def test_shadow_stale_when_market_open(self):
-        self.write_shadow(as_of=(NOW - timedelta(minutes=10)).isoformat())
-        self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(self.capture(), "P1"))
+    def test_corrupt_retired_archive_does_not_replace_verified_paper_state(self):
+        envelope=json.loads(self.shadow_path.read_text())
+        envelope["payload"]["status"]="SHADOW_OBSERVING_MODIFIED"
+        self.shadow_path.write_text(json.dumps(envelope))
+        snapshot=self.cold_snapshot(self.capture)
+        self.assertEqual(snapshot["severity"],"GREEN")
+        self.assertEqual(snapshot["observer"]["real_orders_sent"],0)
+
+
+    def test_stale_retired_archive_ignored_but_current_market_staleness_is_p1(self):
+        self.write_shadow(as_of=(NOW-timedelta(minutes=10)).isoformat())
+        self.assertEqual(self.cold_snapshot(self.capture)["severity"],"GREEN")
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE observer_state SET last_market_data_at=?",((NOW-timedelta(minutes=30)).isoformat(),))
+        self.assertIn("PPI_MARKETDATA_NOT_FRESH",self.codes(self.cold_snapshot(self.capture),"P1"))
+
 
     def iol_open(self):
         roles = self.rootless_release(source_sha=SHA, source_tree="c" * 40)
-        roles["shadow"] = dict(roles["observer"], cid="3" * 64)
         for role in roles.values():
             role["market_provider"] = "IOL_REST"
         with sqlite3.connect(self.db) as db:
@@ -1449,6 +1408,7 @@ class MonitorContracts(unittest.TestCase):
         self.shadow_path.write_text(json.dumps({"payload": self.archive,
             "digest": monitor.canonical_digest(self.archive)}))
         return roles
+
 
     def write_live_pair(self, *, selection=None, learning=None, nested_digest=None):
         release = dict(source_sha=SHA, source_tree="c" * 40)
@@ -1472,24 +1432,23 @@ class MonitorContracts(unittest.TestCase):
             content = {"payload": payload, "digest": monitor.canonical_digest(payload)}
             path.write_bytes(gzip.compress(json.dumps(content).encode()))
 
-    def test_live_pair_replaces_only_closed_liveness_and_retains_independent_clocks(self):
-        roles = self.iol_open()
+    def test_iol_paper_health_uses_current_source_not_retired_live_pair(self):
+        roles=self.iol_open()
         self.write_live_pair()
-        result = self.private_probe(roles, expected_tree_sha="c" * 40)
-        self.assertEqual(result["severity"], "GREEN", result["findings"])
-        self.assertEqual(result["market_provider"], "IOL_REST")
-        self.assertEqual(result["observer"]["ppi_auth"], "NOT_ATTEMPTED")
-        self.assertEqual(result["shadow"]["source"], "LIVE_SELECTION")
-        self.assertEqual(result["shadow_age_seconds"], 15)
-        self.assertEqual(result["shadow"]["learning"]["source"], "LIVE_LEARNING")
-        self.assertEqual(result["shadow"]["learning"]["age_seconds"], 0)
-        self.assertEqual(result["shadow_archive_age_seconds"], 7200)
-        self.assertNotIn("PRIVATE_", json.dumps(result))
-        self.assertFalse(result["ppi_watch_accessed"])
-        self.assertEqual(result["broker_requests"], 0)
+        result=self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))
+        self.assertEqual(result["severity"],"GREEN",result["findings"])
+        self.assertEqual(result["market_provider"],"IOL_REST")
+        self.assertEqual(set(result["containers"]), set(monitor.CONTAINERS))
+        self.assertEqual(result["observer"]["ppi_auth"],"NOT_ATTEMPTED")
+        self.assertEqual(result["iol_auth_age_seconds"],0)
+        self.assertEqual(result["iol_market_age_seconds"],0)
         self.write_shadow(real=1)
-        self.assertIn("DYNAMIC_SHADOW_SAFETY_INVALID", self.codes(
-            self.private_probe(roles, expected_tree_sha="c" * 40), "P0"))
+        self.assertEqual(self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))["severity"],"GREEN")
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE observer_state SET real_orders_sent=1")
+        self.assertIn("REAL_ORDER_COUNTER_INVALID",self.codes(
+            self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40)),"P0"))
+
 
     def test_iol_requires_private_identity_and_fresh_source_bound_health(self):
         roles = self.iol_open()
@@ -1497,7 +1456,8 @@ class MonitorContracts(unittest.TestCase):
         self.inspect = roles
         injected = self.capture(expected_tree_sha="c" * 40)
         self.assertIn("PPI_AUTH_NOT_OK", self.codes(injected, "P1"))
-        self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(injected, "P1"))
+        self.assertNotEqual(injected["market_provider"], "IOL_REST")
+        self.assertNotIn("shadow", injected)
         for field, bad in (("source", "OTHER"), ("checked_at", (NOW + timedelta(seconds=1)).isoformat()),
                            ("checked_at", (NOW - timedelta(seconds=301)).isoformat()), ("state", "ROJO")):
             with self.subTest(field=field), sqlite3.connect(self.db) as db:
@@ -1511,102 +1471,94 @@ class MonitorContracts(unittest.TestCase):
                 self.assertIn("IOL_MARKETDATA_NOT_FRESH", self.codes(result, "P1"))
                 self.assertNotIn("PRIVATE_", json.dumps(result))
 
-    def test_live_selection_requires_valid_digest_release_phase_clock_and_safety(self):
-        roles = self.iol_open()
-        for selection in ({"phase": "PREOPEN"}, {"as_of": (NOW + timedelta(seconds=1)).isoformat()},
-                          {"as_of": (NOW - timedelta(seconds=121)).isoformat()},
-                          {"session": "2026-10-13"}, {"provider_requests": False},
-                          {"factual_execution": "CALLED"}, {"real_orders_sent": 1}, {}):
-            with self.subTest(selection=selection):
-                self.write_live_pair(selection=selection, nested_digest=None if selection else "1" * 64)
-                result = self.private_probe(roles, expected_tree_sha="c" * 40)
-                self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(result, "P1"))
-                if "real_orders_sent" in selection or "provider_requests" in selection or "factual_execution" in selection:
-                    self.assertIn("DYNAMIC_SHADOW_SAFETY_INVALID", self.codes(result, "P0"))
-        self.write_live_pair()
-        other = self.rootless_release(source_sha="f" * 40, source_tree="c" * 40)
-        for role in roles.values():
-            role["source_sha"] = other["observer"]["source_sha"]
-        result = self.private_probe(roles, expected_tree_sha="c" * 40)
-        self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(result, "P1"))
 
-    def test_learning_failure_does_not_mask_selector_or_leak_any_payload(self):
-        roles = self.iol_open()
-        for change in ({"source_sha": "b" * 40}, {"source_tree": "f" * 40},
-                       {"runtime_configuration": "1" * 64}, {"source_identity": "2" * 64},
-                       {"selector_as_of": NOW.isoformat()}, {"as_of": (NOW + timedelta(seconds=1)).isoformat()},
-                       {"entry_authority": True}, {"real_orders_sent": False},
-                       {"economic_exit_lab": {"status": "PRIVATE_RAW"}}):
+    def test_invalid_retired_selection_cannot_grant_live_authority_or_hide_paper_safety(self):
+        roles=self.iol_open()
+        for selection in ({"phase":"PREOPEN"},{"as_of":(NOW+timedelta(seconds=1)).isoformat()},
+                          {"as_of":(NOW-timedelta(seconds=121)).isoformat()},{"session":"2026-10-13"},
+                          {"provider_requests":False},{"factual_execution":"CALLED"},{"real_orders_sent":1},{}):
+            with self.subTest(selection=selection):
+                self.write_live_pair(selection=selection,nested_digest=None if selection else "1"*64)
+                result=self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))
+                self.assertEqual(result["severity"],"GREEN")
+                self.assertEqual(result["observer"]["real_orders_sent"],0)
+        roles["observer"]["source_sha"]="f"*40
+        result=self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))
+        self.assertIn("DEPLOY_PROVENANCE_INVALID",self.codes(result,"P0"))
+
+
+    def test_invalid_retired_learning_never_masks_current_iol_health_or_leaks_payload(self):
+        roles=self.iol_open()
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE api_health SET state='ROJO' WHERE component='IOL_REST_AUTH'")
+        for change in ({"source_sha":"b"*40},{"source_tree":"f"*40},{"runtime_configuration":"1"*64},
+                       {"source_identity":"2"*64},{"selector_as_of":NOW.isoformat()},
+                       {"as_of":(NOW+timedelta(seconds=1)).isoformat()},{"entry_authority":True},
+                       {"real_orders_sent":False},{"economic_exit_lab":{"status":"PRIVATE_RAW"}}):
             with self.subTest(change=change):
                 self.write_live_pair(learning=change)
-                result = self.private_probe(roles, expected_tree_sha="c" * 40)
-                self.assertEqual(result["shadow"]["source"], "LIVE_SELECTION")
-                self.assertIn("DYNAMIC_SHADOW_LEARNING_UNVERIFIED", self.codes(result, "P1"))
-                self.assertNotIn("PRIVATE_", json.dumps(result))
-                if "entry_authority" in change or "real_orders_sent" in change:
-                    self.assertIn("DYNAMIC_SHADOW_SAFETY_INVALID", self.codes(result, "P0"))
+                result=self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))
+                self.assertIn("IOL_AUTH_NOT_OK",self.codes(result,"P1"))
+                self.assertNotIn("PRIVATE_",json.dumps(result))
 
-    def test_live_gzip_reader_rejects_bad_digest_links_and_inflated_size(self):
-        roles = self.iol_open()
-        self.write_live_pair()
-        path = self.shadow_path.with_name("live-learning.json.gz")
-        raw = json.loads(gzip.decompress(path.read_bytes()))
-        raw["digest"] = "f" * 64
-        for content in (gzip.compress(json.dumps(raw).encode()), b"bad gzip",
-                        gzip.compress(b" " * monitor.MAX_JSON_BYTES + b"{}")):
-            path.write_bytes(content)
-            result = self.private_probe(roles, expected_tree_sha="c" * 40)
-            self.assertIn("DYNAMIC_SHADOW_LEARNING_UNVERIFIED", self.codes(result, "P1"))
-        self.write_live_pair()
-        path.rename(path.with_suffix(".original"))
-        path.symlink_to(path.with_suffix(".original"))
-        result = self.private_probe(roles, expected_tree_sha="c" * 40)
-        self.assertIn("DYNAMIC_SHADOW_LEARNING_UNVERIFIED", self.codes(result, "P1"))
 
-    def test_live_failure_cannot_be_hidden_by_a_fresh_archive_or_a_previous_lab(self):
-        roles = self.iol_open()
+    def test_corrupt_or_linked_cold_gzip_never_opened_by_current_monitor(self):
+        roles=self.iol_open()
+        self.write_live_pair()
+        path=self.shadow_path.with_name("live-learning.json.gz")
+        raw=json.loads(gzip.decompress(path.read_bytes()))
+        raw["digest"]="f"*64
+        for content in (gzip.compress(json.dumps(raw).encode()),b"bad gzip",
+                        gzip.compress(b" "*monitor.MAX_JSON_BYTES+b"{}")):
+            with self.subTest(length=len(content)):
+                path.write_bytes(content)
+                self.assertEqual(self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))["severity"],"GREEN")
+        original=path.with_suffix(".original")
+        path.rename(original)
+        path.symlink_to(original)
+        self.assertEqual(self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))["severity"],"GREEN")
+
+
+    def test_fresh_retired_archive_and_lab_cannot_hide_current_paper_heartbeat_failure(self):
+        roles=self.iol_open()
         self.write_shadow()
         self.write_live_pair()
-        path = self.shadow_path.with_name("live-selection.json.gz")
-        failure = dict(source_sha=SHA, source_tree="c"*40, status="FAIL_CLOSED",
-                       real_orders_sent=0, real_routes="NOT_CALLED", provider_requests=0,
-                       as_of=NOW.isoformat(), error_class="PRIVATE_FAILURE")
-        failure["failure_digest"] = monitor.canonical_digest(failure)
-        data = {"payload": failure, "digest": monitor.canonical_digest(failure)}
-        path.write_bytes(gzip.compress(json.dumps(data).encode()))
-        result = self.private_probe(roles, expected_tree_sha="c" * 40)
-        self.assertIn("DYNAMIC_SHADOW_FAIL_CLOSED", self.codes(result, "P1"))
-        self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(result, "P1"))
-        self.assertEqual(result["shadow_archive_age_seconds"], 0)
-        self.assertIsNone(result["shadow_age_seconds"])
-        self.assertNotIn("PRIVATE_", json.dumps(result))
-
-    def test_live_pair_reads_lab_first_and_uses_completed_file_clock(self):
-        self.write_live_pair()
-        earlier = NOW - timedelta(seconds=2)
-        parts = (self.shadow_path.parent, earlier, SHA, "c" * 40, Mock())
-        with patch.object(monitor, "now_utc", return_value=NOW), \
-                patch.object(monitor, "_live_payload", wraps=monitor._live_payload) as reader:
-            receipt = monitor._live_shadow(*parts, live_clock=True)
-            self.assertEqual([call.args[0].name for call in reader.call_args_list],
-                             ["live-learning.json.gz", "live-selection.json.gz"])
-            self.assertEqual(receipt["learning"]["source"], "LIVE_LEARNING")
-            self.assertEqual(receipt["checked_at"], NOW.isoformat())
-        self.assertEqual(monitor._live_shadow(*parts)["learning"]["source"], "NO_VERIFICADO")
-
-    def test_iol_closed_session_keeps_archive_and_never_reads_the_live_pair(self):
-        roles = self.iol_open()
-        self.write_shadow()
         with sqlite3.connect(self.db) as db:
-            db.execute("UPDATE observer_state SET session_state='MARKET_CLOSED'")
-        with patch.object(monitor, "_docker_inspect", return_value=roles), \
-                patch.object(monitor, "independent_session", return_value={"state": "CLOSED"}), \
-                patch.object(monitor, "_resources", return_value=self.resources), \
-                patch.object(monitor, "_live_shadow", side_effect=AssertionError("live in CLOSED")), \
-                patch.object(monitor, "_host_control_state", return_value={}):
-            result = monitor.probe(root=self.root, at=NOW, expected_sha=SHA, expected_tree_sha="c" * 40)
-        self.assertEqual(result["severity"], "GREEN")
-        self.assertNotIn("shadow_archive", result)
+            db.execute("UPDATE observer_state SET heartbeat_at=?",((NOW-timedelta(minutes=5)).isoformat(),))
+        result=self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))
+        self.assertIn("OBSERVER_HEARTBEAT_INVALID",self.codes(result,"P0"))
+
+
+    def test_retired_live_readers_absent_and_iol_clock_independent_of_archive(self):
+        for name in ("_live_payload","_live_shadow","read_shadow_status"):
+            self.assertFalse(hasattr(monitor,name),name)
+        roles=self.iol_open()
+        self.write_live_pair()
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE api_health SET last_success_at=? WHERE component='IOL_REST_MARKETDATA'",
+                       ((NOW-timedelta(seconds=301)).isoformat(),))
+        result=self.cold_snapshot(lambda:self.private_probe(roles,expected_tree_sha="c"*40))
+        self.assertEqual(result["iol_market_age_seconds"],301)
+        self.assertIn("IOL_MARKETDATA_NOT_FRESH",self.codes(result,"P1"))
+
+
+    def test_iol_closed_session_never_reads_cold_artifacts_or_requires_open_quotes(self):
+        roles=self.iol_open()
+        self.write_shadow()
+        self.write_live_pair()
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE observer_state SET session_state='MARKET_CLOSED',last_market_data_at=?",
+                       ((NOW-timedelta(days=1)).isoformat(),))
+        def capture():
+            with patch.object(monitor,"_docker_inspect",return_value=roles), patch.object(
+                    monitor,"independent_session",return_value={"state":"CLOSED"}), patch.object(
+                    monitor,"_resources",return_value=self.resources), patch.object(
+                    monitor,"_host_control_state",return_value={}):
+                return monitor.probe(root=self.root,at=NOW,expected_sha=SHA,expected_tree_sha="c"*40)
+        result=self.cold_snapshot(capture)
+        self.assertEqual(result["severity"],"GREEN")
+        self.assertNotIn("IOL_MARKETDATA_NOT_FRESH",self.codes(result))
+
 
     def test_source_stale_is_not_replaced_by_synthetic_data(self):
         with sqlite3.connect(self.db) as connection:
@@ -2014,9 +1966,15 @@ class MonitorContracts(unittest.TestCase):
              patch.object(monitor, 'now_utc', return_value=datetime.fromisoformat('2026-12-04T21:15:00Z')), \
              patch('rc6_market_watch_calendar.observation_day', return_value='REGULAR'), \
              patch.object(os, 'execv', return_value=0) as transport:
-            for operation in ('snapshot', 'critical', 'gateway', 'shadow', 'schedule-api', 'lifecycle', 'dashboard'):
+            for operation in ('snapshot', 'critical', 'gateway', 'schedule-api', 'lifecycle', 'dashboard'):
                 self.assertEqual(0, monitor.main(['workflow-ssh', operation, '-i', 'key']))
-            self.assertEqual(7, transport.call_count)
+            self.assertEqual(6, transport.call_count)
+            with self.assertRaises(SystemExit) as error:
+                monitor.main(['workflow-ssh','shadow','-i','unused'])
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(6, transport.call_count)
+
+
 
     def test_workflow_guards_all_eight_transports_and_requires_a_snapshot_for_consumers(self):
         workflow = (SOURCE.parents[1] / '.github/workflows/rc6-market-watch-readonly.yml').read_text()
@@ -2130,33 +2088,15 @@ class MonitorContracts(unittest.TestCase):
         self.assertFalse(monitor.schedule_watch_due_by_clock(
             datetime(2026, 12, 8, 12, tzinfo=monitor.ART), expected_session=holiday))
 
-    def test_host_diagnostic_uses_bounded_container_read_and_redacts_stderr(self):
-        payload = {"schema": "rc6.shadow-readonly-diagnostic.v1", "read_only": True,
-                   "stages": [{"stage": "RUNTIME_INPUT", "status": "OK"}],
-                   "shadow_worker_process_count": 1,
-                   "shadow_worker_processes": [{"state": "S", "wchan": "futex_wait_queue"}]}
-        run = Mock(return_value=subprocess.CompletedProcess(
-            [], 0, stdout=json.dumps(payload), stderr="secret"))
-        with patch.object(monitor, "_rootless_context", return_value=self.rootless_context(run)):
-            result = monitor.shadow_diagnostic_host()
-            self.assertEqual(result["stages"], payload["stages"])
-            self.assertEqual(result["shadow_worker_processes"], payload["shadow_worker_processes"])
-        args, options = run.call_args
-        self.assertEqual(args[:4], ("container", "exec", "1" * 64, "python"))
-        self.assertEqual(options["timeout"], 9)
-        compile(args[-1], "<container-diagnostic>", "exec")
-        for snippet in ("EXPLAIN QUERY PLAN", "NOT INDEXED", 'result["query_stages"]',
-                        'observation_limit=3001', 'result["observation_source_limit_with_sentinel"]',
-                        'b"--dynamic-shadow-worker" not in argv',
-                        'result["shadow_worker_process_count"]',
-                        'c.set_progress_handler(expired,1000)', 'NOT_RUN_STAGE_ONLY'):
-            self.assertIn(snippet, args[-1])
-        self.assertNotIn('read_runtime(db,as_of=at', args[-1])
-        with patch.object(monitor, "_rootless_context", return_value=self.rootless_context(
-                Mock(side_effect=subprocess.TimeoutExpired(cmd="docker", timeout=9, stderr="secret")))):
-            failure = monitor.shadow_diagnostic_host()
-        self.assertEqual(failure["status"], "CONTAINER_PROBE_TIMEOUT")
-        self.assertNotIn("secret", json.dumps(failure))
+    def test_retired_shadow_host_transport_rejected_before_docker_or_ssh(self):
+        with patch.object(monitor,"_rootless_context",side_effect=AssertionError("private host")), patch.object(
+                monitor.os,"execv",side_effect=AssertionError("SSH invoked")), patch.object(
+                monitor.subprocess,"run",side_effect=AssertionError("Docker invoked")):
+            for args in (["shadow-diagnostic-host"],["workflow-ssh","shadow","-i","unused"]):
+                with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                    monitor.main(args)
+                self.assertEqual(error.exception.code,2)
+
 
     def test_host_state_survives_optional_container_diagnostic_timeout(self):
         def read(command, **kwargs):

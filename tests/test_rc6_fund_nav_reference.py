@@ -57,7 +57,7 @@ def test_dec7_only_native_nav_is_accepted_by_due_runtime_and_release_without_dec
     root = tmp_path / "market"
     root.mkdir()
     (root / "iol_family_reference_latest.json").write_text(json.dumps(ref))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(root))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(root))
     summary = _fci_metadata(SimpleNamespace(path=str(tmp_path / "paper.db")), AT)
     assert summary["native_assets"] == summary["nav_histories"] == summary["required_nav_ready"] == 1
     assert summary["dated_terms_ready"] == 1
@@ -137,7 +137,7 @@ def test_nav_availability_does_not_authorize_a_symbol_with_unpublished_redemptio
             for row in value["marks"].values():
                 row["reference"] = row["reference"].replace(SYMBOL, symbol)
     (tmp_path / "iol_family_reference_latest.json").write_text(json.dumps(ref))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     result = _fci_metadata(SimpleNamespace(path=str(tmp_path / "paper.db")), AT)
     assert result["required_nav_ready"] == 1 and result["availability"] == "AVAILABLE"
     assert result["dated_terms_ready"] == 0 and result["symbols"][0]["dated_terms_ready"] is False
@@ -146,7 +146,7 @@ def test_nav_availability_does_not_authorize_a_symbol_with_unpublished_redemptio
 
 def release_symbol(tmp_path, monkeypatch, ref, at):
     (tmp_path / "iol_family_reference_latest.json").write_text(json.dumps(ref))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     summary = _fci_metadata(SimpleNamespace(path=str(tmp_path / "paper.db")), at)
     assert summary["paper_entry_authority"] is False
     return summary["symbols"][0]
@@ -199,3 +199,28 @@ def test_invalid_or_absent_nav_attempt_never_changes_dated_observations(tmp_path
     row = release_symbol(tmp_path, monkeypatch, ref, AT)
     assert not any(key.startswith("nav_attempt_") for key in row)
     assert row["nav_freshness"] == "REQUIRED_NAV_AVAILABLE" and row["last_read_state"] == "BARS_OBSERVED"
+
+
+@pytest.mark.parametrize("start,sessions", [(date(2026, 12, 31), 1), (date(2026, 1, 1), -1)])
+def test_native_fund_calendar_rejects_unaudited_year_with_current_reason(start, sessions):
+    from rc6_fund_nav_history import business_date
+    with pytest.raises(ValueError, match=r'^FCI_SETTLEMENT_CALENDAR_UNKNOWN$'):
+        business_date(start, sessions)
+
+
+def test_native_fund_calendar_rejects_unverified_valuation_date_with_current_reason():
+    with pytest.raises(ValueError, match=r'^FCI_SETTLEMENT_CALENDAR_UNKNOWN$'):
+        required_valuation_date(datetime(2027, 1, 5, 18, tzinfo=timezone.utc))
+
+
+def test_native_fund_calendar_rejects_exhausted_search_with_current_reason(monkeypatch):
+    import rc6_fund_nav_history as history
+    monkeypatch.setattr(history, "es_dia_habil_operativo", lambda _: False)
+    with pytest.raises(ValueError, match=r'^FCI_SETTLEMENT_CALENDAR_UNKNOWN$'):
+        history.business_date(date(2026, 6, 1), 1)
+
+
+def test_native_fund_calendar_valid_audited_schedule_is_preserved():
+    from rc6_fund_nav_history import business_date
+    assert business_date(date(2026, 12, 4), 1) == date(2026, 12, 9)
+    assert required_valuation_date(AT) == date(2026, 12, 4)

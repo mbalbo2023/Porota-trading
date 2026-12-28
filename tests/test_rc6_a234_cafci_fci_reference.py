@@ -265,3 +265,16 @@ def test_dated_class_comparison_never_enters_friday_replay_or_another_currency()
     assert fund_class_observation("BAVPESA","ARS",at) is None
     assert fund_class_observation("IOLCAMA","ARS",at)["cafci_class_id"] == 3697
     assert fund_class_observation("ADCGLOA","USD",at)["class_name"].endswith("Clase D")
+
+def test_public_reference_operations_do_not_include_a_separate_class_simulator():
+    # Make the narrow first-party public function surface explicit; dataclasses
+    # and imported helpers are not report producers.
+    import ast
+    from pathlib import Path
+    import rc6_cafci_fci_reference as reference
+
+    tree = ast.parse(Path(reference.__file__).read_text(encoding="utf-8"))
+    public_functions = {node.name for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")}
+    assert public_functions == {"parse_cafci_daily_reference", "compare_iol_fund_closings",
+                                "dated_iol_fund_comparison", "fund_class_observation"}

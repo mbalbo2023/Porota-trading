@@ -1,4 +1,6 @@
 """Permanent parity for the literal module inventory optimization."""
+from importlib.util import find_spec
+from pathlib import Path
 import random
 import re
 
@@ -62,6 +64,7 @@ def test_inventory_fixture_preserves_rows_refs_classes_and_collision_map(tmp_pat
         'foo-bar.py': '',
         'niño.py': '',
         'orphan.py': '',
+        'receipt_helper.py': '',
     }.items():
         (tmp_path / name).write_text(text, encoding='utf-8')
     for folder in ('scripts', 'systemd', 'tests'):
@@ -74,6 +77,14 @@ def test_inventory_fixture_preserves_rows_refs_classes_and_collision_map(tmp_pat
     (tmp_path / 'tests' / 'notes.md').write_text('orphan', encoding='utf-8')
     (tmp_path / 'scripts' / 'nested').mkdir()
     (tmp_path / 'scripts' / 'nested' / 'ignored').write_text('orphan', encoding='utf-8')
+    (tmp_path / 'pkg').mkdir()
+    (tmp_path / 'pkg' / '__init__.py').write_text('')
+    (tmp_path / 'pkg' / 'view.py').write_text('from receipt_helper import verify\nfrom .orphan import unrelated\n')
+    (tmp_path / 'pkg' / 'nested_fixture').mkdir()
+    (tmp_path / 'pkg' / 'nested_fixture' / 'example.py').write_text('import orphan\n')
+    (tmp_path / 'tests' / '__init__.py').write_text('')
+    (tmp_path / 'tests' / 'nested_fixture').mkdir()
+    (tmp_path / 'tests' / 'nested_fixture' / '__init__.py').write_text('import orphan\n')
     fast = inventory.build(tmp_path)
     monkeypatch.setattr(inventory, '_referenced_modules',
                         lambda text, words, fallback: _old_matches(text, words | set(fallback)))
@@ -82,7 +93,18 @@ def test_inventory_fixture_preserves_rows_refs_classes_and_collision_map(tmp_pat
     rows, collisions = fast
     by_name = {r['module']: r for r in rows}
     assert by_name['orphan']['status'] == 'REVIEW_REQUIRED'
+    assert by_name['receipt_helper']['status'] == 'LIBRARY_REACHABLE'
+    assert by_name['receipt_helper']['imported_by'] == ['pkg.view']
     assert by_name['aa_helper']['status'] == 'RUNTIME_ACTIVE'
     assert by_name['foo-bar']['references'] == ['scripts/run.sh', 'tests/test_fixture.py']
     assert by_name['niño']['status'] == 'SCHEDULER_ACTIVE'
     assert collisions == {'aa': ['aa_core', 'aa_helper']}
+
+
+
+def test_unscoped_legacy_disk_inventory_entrypoint_is_not_importable():
+    # The current rootless host cleanup owns scope and reference-safety.
+    # An obsolete root-level Docker inventory is not a valid fallback.
+    path = Path(__file__).resolve().parents[1] / "ops_disk_inventory_hf6.py"
+    assert not path.exists() and not path.is_symlink()
+    assert find_spec(path.stem) is None

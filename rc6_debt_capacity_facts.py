@@ -1,4 +1,4 @@
-"""Factual locator and clock for deferred FI capacity SHADOW replay.
+"""Factual locator and clock for deferred postclose FI capacity analysis.
 
 The existing immutable native gate receipt owns the full contract, original
 versioned fee diagnostic, model and sizing inputs. No model is imported here.
@@ -8,7 +8,8 @@ import logging
 import os
 import sqlite3
 
-SCHEMA = "rc6.fi-capacity-facts.v1"
+SCHEMA = "rc6.fi-capacity-facts.v2"
+CAPTURE_KEY = "preselection_capacity_facts"
 REASON = "FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY"
 LOG = logging.getLogger(__name__)
 
@@ -28,10 +29,10 @@ BEFORE DELETE ON paper_fi_capacity_capture BEGIN
 
 def marker(*, at, entry_price, fee_digest):
     """Bounded scalar marker; original facts already reside in the gate."""
-    return {"schema": SCHEMA, "mode": "SHADOW", "entry_authority": False,
+    return {"schema": SCHEMA, "mode": "PAPER_FACTUAL_CAPTURE", "entry_authority": False,
             "decision_effect": "NONE", "state": "NO_VERIFICADO", "quantity_vn": None,
-            "reason": "FI_SHADOW_CLOSED_REPLAY_PENDING",
-            "evaluation_policy": "CLOSED_LEARNING_ONLY",
+            "reason": "FI_CAPACITY_POSTCLOSE_EVALUATION_PENDING",
+            "evaluation_policy": "POSTCLOSE_COUNTERFACTUAL_ONLY",
             "evaluated_at": at.isoformat() if isinstance(at, datetime) else at,
             "entry_price": str(entry_price), "fee_policy_sha256": fee_digest,
             "source_sha": os.getenv("POROTA_BUILD_SHA"),
@@ -44,7 +45,7 @@ def locate(connection, evidence, digest):
     if (evidence.get("decision", {}).get("final_result") != "BLOCKED"
             or evidence["decision"].get("reason") != REASON):
         return
-    item = (evidence.get("inputs_used", {}).get("size_diagnostics") or {}).get("preselection_shadow")
+    item = (evidence.get("inputs_used", {}).get("size_diagnostics") or {}).get(CAPTURE_KEY)
     if not isinstance(item, dict) or item.get("schema") != SCHEMA:
         return
     try:

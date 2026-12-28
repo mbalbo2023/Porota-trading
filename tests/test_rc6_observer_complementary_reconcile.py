@@ -267,7 +267,7 @@ def test_observer_applies_iol_then_byma_without_overwriting_ppi_identity(tmp_pat
     iol={
         "ticker":"AAPL","instrument_type":"CEDEARS","market":"BYMA","currency":"ARS",
         "settlement":"A-24HS","source":"IOL_COMPLEMENTARY",
-        "source_channel":"IOL_SHADOW","observed_at":_fresh(),
+        "source_channel":"IOL_OBSERVATION","observed_at":_fresh(),
         "identity_evidence":{"market_explicit":True,"currency_explicit":True,"settlement_explicit":True},
     }
     byma={
@@ -319,7 +319,7 @@ def test_missing_contract_is_recorded_and_retried_when_no_complement_arrives(tmp
 def test_ambiguous_complement_is_kept_as_special_retry_without_mutation(tmp_path, monkeypatch):
     store = _store(tmp_path)
     rows = [
-        ("YMCIO", "OBLIGACIONES", "OBSERVED_SHADOW"),
+        ("YMCIO", "OBLIGACIONES", "OBSERVED_REFERENCE"),
         ("YMCIO", "ON", "STALE"),
     ]
     with store.connect() as c:
@@ -350,7 +350,7 @@ def test_ambiguous_complement_is_kept_as_special_retry_without_mutation(tmp_path
         ("ON", "PENDING_SPECIAL", "COMPLEMENTARY_IDENTITY_AMBIGUOUS:matches=2", 1),
     ]
     assert [tuple(row) for row in unchanged] == [
-        ("OBLIGACIONES", "OBSERVED_SHADOW", "NEEDS_NOMINAL_UNITS"),
+        ("OBLIGACIONES", "OBSERVED_REFERENCE", "NEEDS_NOMINAL_UNITS"),
         ("ON", "STALE", "NEEDS_NOMINAL_UNITS"),
     ]
 

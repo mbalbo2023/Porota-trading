@@ -7,7 +7,7 @@
 FROM python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd AS rc6-python-headers
 FROM python:3.11-bookworm@sha256:5887f265d8d44d8b4734d3658b21d668edf5aaf92e4945bc0c984afbfab105d3 AS rc6-json-bound-build
 COPY --from=rc6-python-headers /usr/local/include/python3.12/ /frozen-python-headers/
-COPY rc6_shadow_runtime/_rc6_json_bound.c /src/_rc6_json_bound.c
+COPY _rc6_json_bound.c /src/_rc6_json_bound.c
 RUN mkdir -p /out \
     && cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC \
        -I/frozen-python-headers /src/_rc6_json_bound.c -o /out/_rc6_json_bound.so \
@@ -23,7 +23,7 @@ names=[row.split()[7] for row in rows if len(row.split())>=8 and row.split()[6]=
 assert names and all(name.startswith(("Py","_Py")) for name in names), "NATIVE_BOUND_NON_CPYTHON_API"
 PY
 
-# Stage 1: fetch only the 153 qualified operational package artifacts and the
+# Stage 1: fetch only the 139 retained operational package artifacts and the
 # exact build wheel, verifying bytes against the frozen candidate manifest.
 # Stage 2: build the only two approved operational sdists without network, with the
 # identical Python patch, platform and full compiler used by the V3 trial.
@@ -101,7 +101,7 @@ assert not any(root.rglob('*.pyc')), 'RUNTIME_BYTECODE_PRESENT'
 for package in ('chromadb', 'numpy', 'pandas', 'scipy', 'pytest'):
     assert importlib.metadata.version(package), 'LOCKED_RUNTIME_PACKAGE_MISSING:'+package
 # The old transport is deliberately absent, not merely disabled by config.
-for package, module in (('ppi-client', 'ppi_client'), ('signalrcoreppi', 'signalrcore')):
+for package, module in (('ppi-client', 'ppi_client'), ('signalrcoreppi', 'signalrcore'), ('requests-toolbelt', 'requests_toolbelt')):
     try:
         importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
@@ -115,8 +115,8 @@ PY
 # entorno, la base de datos o el indice vectorial dentro de la imagen.
 COPY --chown=1000:1000 . .
 RUN --network=none python -B scripts/porota_dependency_wheelhouse.py verify && pip check
-COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so
-RUN python -c 'from rc6_shadow_runtime import persistence; assert persistence._native_json_bound is not None, "NATIVE_JSON_BOUND_REQUIRED"; n=persistence._native_json_bound; c=n.snapshot_context(); assert n.snapshot_decode(n.snapshot_encode({"actual":1},c),n.snapshot_context()) == {"actual":1}, "NATIVE_AUDIT_CODEC_REQUIRED"; b=n.snapshot_batch([1,2],n.snapshot_context()); assert b[1]==2 and n.snapshot_decode(b[0],n.snapshot_context())==[1,2], "NATIVE_AUDIT_BATCH_REQUIRED"; q=n.snapshot_context(dict,list,True); n.snapshot_encode([1],q); assert n._snapshot_capture_counts(q)==(0,2), "NATIVE_SINGLE_VALUE_WALK_REQUIRED"'
+COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/_rc6_json_bound.so
+RUN python -c 'import rc6_json_codec as codec; n=codec._native_json_bound; assert n is not None, "NATIVE_JSON_BOUND_REQUIRED"; assert n.is_small({"actual":1}, codec.FrozenJSONDict) is True and n.is_small(list(range(300)), codec.FrozenJSONDict) is False, "NATIVE_JSON_BOUND_CONTRACT"; assert codec.streamed_digest({"actual":1}) == __import__("hashlib").sha256(b"{\"actual\":1}").hexdigest(), "CANONICAL_JSON_CONTRACT"'
 
 # Explicit provenance checks without a second payload copy per source.
 # BuildKit exposes the same .dockerignore-filtered checkout read-only for this
@@ -131,7 +131,7 @@ REQUIRED_CONTEXT_PAYLOADS = (
     "requirements.txt", "requirements.lock.txt",
     "docs/evidence/rc6-fi-paper-sale-sources.json",
     "bg_paper_dashboard.py", "zz_wave8_dashboard_live_rc6.py", "da_dashboard_ux_hf6.py",
-    "rc6_annual_instrument_analysis.py", "rc6_on_validation.py",
+    "rc6_annual_instrument_analysis.py",
     "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
     "rc6_dashboard_responsive_ux.py", "rc6_family_readiness.py", "o_dashboard.py",
     "cf_intraday_scalping.py",

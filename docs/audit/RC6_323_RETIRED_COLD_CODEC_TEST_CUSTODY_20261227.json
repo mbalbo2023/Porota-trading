@@ -1,0 +1,452 @@
+{
+  "schema": "rc6.withdrawn-test-case-custody.v1",
+  "source_commit": "9c1453f222fd188ca1d25cf27ff465ebb1cdc4ae",
+  "status": "SOURCE_LOCAL_ONLY",
+  "path": "tests/test_rc6_shadow_cold_audit.py",
+  "blob": "f5e2ae25f4422329c85ffd9fa035e1e31860235c",
+  "sha256": "0e18ac01ccfe89c812297aa7b33f0fe7046b1a12264f480c3f68af1190dbf928",
+  "test_functions": [
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_parked_expiry_survives_restart_and_allows_a_new_audit",
+      "start": 48,
+      "end": 92,
+      "sha256": "ae9b1f5bd815e5deeb4b17b6b7cdbf3d4ead9ad2a8da417fab19f94c56d8c236",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_parking_keeps_the_one_new_expiry_per_release_limit",
+      "start": 95,
+      "end": 108,
+      "sha256": "461530698add28dee24c6555e790940094ddf82ac77c7ccb715c7b89a854a9fd",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_invalid_parking_evidence_blocks_without_rewriting_the_successor",
+      "start": 111,
+      "end": 138,
+      "sha256": "3fdb86b5d5ccddbc500025b96f3a388844a396b65c018c0ecfe8b2bed9cad727",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_snapshot_original_values_and_backward_roles_survive_source_changes",
+      "start": 140,
+      "end": 155,
+      "sha256": "f680bc8415e1fdeac4b0a2d6e6676f5c1eec6f9a8d89cc4cbac046b587f5edac",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_new_capture_cold_replays_original_ascii_without_native_reencoding",
+      "start": 158,
+      "end": 176,
+      "sha256": "8b2f0b51e6a0287b72801a60d6043ac4fa1c0c7ce358d906e3e075423c32104c",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_sealed_pack_global_hash_replaces_redundant_cold_segment_rereads",
+      "start": 179,
+      "end": 196,
+      "sha256": "bfb13839b71bf38d2088af705b7b48be42b04ecfb9f4affcc56b0093584ce9e9",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_snapshot_is_durable_before_pointer_and_queue_blocks_replacement",
+      "start": 198,
+      "end": 208,
+      "sha256": "4e069d7b44b47bc02fa616b43de42ece20e7c6d8bc234122f1f52340624266dc",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_recovery_manifest_fsync_before_queue_fsync",
+      "start": 210,
+      "end": 217,
+      "sha256": "82b253e6a0544d89628a6b9516ec451ae229065f2fc0af160c9849767f12fa59",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_recovery_receipt_fsync_before_queue_and_cleanup_is_idempotent",
+      "start": 219,
+      "end": 225,
+      "sha256": "4d76480c52fa92205569f946a825e88720076cfc20ef88821880247eab1e5e89",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_expired_original_input_is_failed_and_never_replaced_by_probe",
+      "start": 227,
+      "end": 242,
+      "sha256": "6a97d10a857ab699aac7de49c37e7c5571fc303ead859fb960b755c3846df3d1",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_pending_snapshot_changed_or_aliased_revokes_and_cannot_complete",
+      "start": 244,
+      "end": 258,
+      "sha256": "27e170d7a83f609c9ae71e2b4ceaec71e022da9014a5570d30706c64ac50147f",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_corrupt_existing_content_addressed_output_cannot_attest_complete",
+      "start": 260,
+      "end": 266,
+      "sha256": "82c88f9debd68e5c6092a7521a193956a07146e16b085215456157daf365a1a9",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_completed_audit_later_mutation_revokes_without_renewing_source",
+      "start": 268,
+      "end": 272,
+      "sha256": "a38bfd70e4dd17410dbac9e4ccd2623943ae8118c3d0bcef9a9eb04d1cc248ad",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_reference_rebinding_is_rejected",
+      "start": 274,
+      "end": 278,
+      "sha256": "e047434bf6f8ce60a5546d982d56a974836654755786b9eea026d22a72473430",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_pack_quota_does_not_grow_with_literal_delimiters",
+      "start": 280,
+      "end": 289,
+      "sha256": "8afd8bfad6c735ad0af66494b944f67c4f07ba49f8bef60303226459a772564f",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_failed_receipt_retains_only_safe_first_reason",
+      "start": 291,
+      "end": 306,
+      "sha256": "ec55d4dd41ac8fd99c63305f799ab1a5a32755a3a0325650b14c3a555139e076",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_failure_code_does_not_call_untrusted_exception_string",
+      "start": 311,
+      "end": 325,
+      "sha256": "5471253370974e501af942d83b43b7f4c99df24d50ac63c97b43401046b5469f",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_streamed_report_failure_records_phase_without_secret_and_keeps_pack",
+      "start": 328,
+      "end": 343,
+      "sha256": "c872f137f86a0889d73fbe02cffba01f855b2ce903352baf4d93e0b314aef11c",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_reserve_failure_rejects_before_complete_and_keeps_original_snapshot",
+      "start": 346,
+      "end": 352,
+      "sha256": "155b190c0e199c808b875a6d1f2b05a8f5c3d6d72c6ab64e9de21cf860e90dee",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_native_readonly_actual_values_are_authority",
+      "start": 354,
+      "end": 362,
+      "sha256": "e370f39f52a349e34ce484282c3c60bd59209a336a4a569b0cc953a05a8abe5c",
+      "state": "MIGRATED",
+      "successor": "tests/test_rc6_native_json_bound.py::test_actual_values_not_forged_hint_are_digest_authority"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_malformed_codec_input_cannot_allocate_unbounded_or_reuse_context",
+      "start": 364,
+      "end": 368,
+      "sha256": "5213fa26ab25963ee871d19a846782caee59efaa5b5e8e8e6e49567e9621ad94",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_codec_native_has_only_cpython_dependencies",
+      "start": 370,
+      "end": 375,
+      "sha256": "1abd43c992bb3248a0bf79f9cae202aa4b658fdc50dcf969b0ccd68ed3849263",
+      "state": "MIGRATED",
+      "successor": "tests/test_rc6_native_json_bound.py::test_codec_native_has_only_cpython_dependencies"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_worker_deferred_full_sha_checkpoint_and_business_parity",
+      "start": 377,
+      "end": 396,
+      "sha256": "fd288b03ff57f5a5fab62e993bdeb0356966e83951bdcf4c38d32b0f6747ba4b",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_recovery_new_manifest_before_queue_replaces_only_previous_complete",
+      "start": 399,
+      "end": 407,
+      "sha256": "4a4976cd9c53dd3110a068ca17f8da70dc948d14c8fa569adf92781e519aa121",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_failure_survives_lost_queue_and_keeps_first_failure_receipt",
+      "start": 410,
+      "end": 420,
+      "sha256": "4879d32a7796a8e7f5690ccfec48db75083ad2340d67599d01a8007f84571e1d",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_unpublished_pack_is_reconciled_with_aborted_receipt_not_fake_complete",
+      "start": 423,
+      "end": 433,
+      "sha256": "37feee83038cca7f9ee0ad790749eb71af6d1f91cf304ae10c88780327f30ec6",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_manifest_corruption_records_durable_failure_before_rejecting_new_tick",
+      "start": 436,
+      "end": 447,
+      "sha256": "3e0f20976537cf8ef7b5637f6127a6dd6abebf2d894ce887898079caf6b8b64b",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_native_random_primitive_roundtrips_and_memo_budget",
+      "start": 450,
+      "end": 467,
+      "sha256": "8a4b6ef27edd6c36097c5e5b8217ea57e4b693a87143e9b98025d65616bc9621",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_existing_worker_consumes_cold_inside_poll_period_and_failure_waits",
+      "start": 470,
+      "end": 501,
+      "sha256": "039b1ea2fa4a599f1fa028dd885c5f64abdaa23da9af6348ff9414ee3eed71f8",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_worker_poll_is_minimum_start_to_start_and_cold_precedes_next_tick",
+      "start": 504,
+      "end": 539,
+      "sha256": "80eba7fdf8fd523dd5b6d7732354210e76a107cc459acb4497e2ce65af05f33c",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_reader_cannot_downgrade_unknown_or_missing_cold_contract",
+      "start": 542,
+      "end": 557,
+      "sha256": "c4286799e55fab4f5af60ee45b490101a4c406fdc083d186caa2421e7a3c044b",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_sealed_snapshot_rejects_all_further_capture",
+      "start": 560,
+      "end": 565,
+      "sha256": "403fe45163c5c098672db19ae7d97449ade212b5f1f2fbd70808f3b40d2559e2",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_mutable_capture_has_no_path_and_seal_links_same_inode",
+      "start": 568,
+      "end": 581,
+      "sha256": "6dc9342ba32e931f36738edb574bab22160a2959966398f6b3ab84950adee648",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_atomic_seal_cannot_overwrite_an_existing_file",
+      "start": 584,
+      "end": 592,
+      "sha256": "4e82634f746c41a2cde569d419586b96b4af3acce405bc46f0a248c5bfbac315",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_foreign_partial_copy_is_rejected_before_seal_not_allowlisted",
+      "start": 595,
+      "end": 603,
+      "sha256": "ff4eb0033da547129e5a6bb22706e3f5912ba35c6a4c5edfc3ba6943753276bc",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_anonymous_link_capability_for_current_uid_without_capabilities",
+      "start": 606,
+      "end": 634,
+      "sha256": "281a81ae47724e6fdab0ae5d2819e34cdf8ec4824f076630e2e1f8f05c1388ca",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_orderly_stop_cancels_only_unsealed_input_and_preserves_prior_complete",
+      "start": 646,
+      "end": 654,
+      "sha256": "d6ec0000f0e47921ff8fa6eb62595f8cb623f43836b600e7ee87929c3556070d",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_sealed_input_still_drains_after_stop_request",
+      "start": 657,
+      "end": 664,
+      "sha256": "26d80ff603c4e43d2c179c01a07a0f3cde51a01d9451515b27590cff062189bc",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_parent_sends_all_signals_first_and_grants_only_shadow_drain_grace",
+      "start": 667,
+      "end": 680,
+      "sha256": "da36d84aeeb4e79d8292427d77f5acd5b18a68e7a53d2d7decf48ac2893439c1",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_stress_requires_real_complete_cut_and_empty_pending_queue",
+      "start": 683,
+      "end": 696,
+      "sha256": "38b42ef5adf70c668116025491c548fe5bcfe66cc524dcf1ea862e3a3587269d",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_checked_directory_owner_policy_root_read_only",
+      "start": 699,
+      "end": 715,
+      "sha256": "e0be1a23111ec1d25a38a5fae1c30c0946b1b97ddde9f5e7d2e171ea1bbb39b4",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_input_mutated_during_cold_cannot_publish_complete",
+      "start": 718,
+      "end": 729,
+      "sha256": "bed023841064988da0056953475dee7b000a4501f003da8badf6a5c413deb7a4",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_valid_hash_does_not_allow_nondictionary_queue_payload",
+      "start": 732,
+      "end": 736,
+      "sha256": "32f43304fb6985d7d93802ea4f1bcbd7bb0e22c2c55a24c65152b7af09b3d34f",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_native_prefix_batch_preserves_actual_values_and_unchanged_json_bounds",
+      "start": 739,
+      "end": 747,
+      "sha256": "164dfc3941452d2f0cda4b333f7bd413fe44deb325d18af77dfaa2979e499425",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_encoded_string_memo_never_expands_batch_canonical_budget",
+      "start": 750,
+      "end": 757,
+      "sha256": "b39841719f0e29b8085f68410d2ced645ceffeb18581a5e5735b006370153db7",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_unfitting_batch_item_does_not_mutate_string_memo",
+      "start": 760,
+      "end": 768,
+      "sha256": "9ccfd468832a51a3546303cdba16cd81d360a85caae3137d54b7f32d136d3632",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_native_batch_bounds_and_nonfinite_error_poison_partial_context",
+      "start": 771,
+      "end": 777,
+      "sha256": "b3c947762a795241ce647a94791c61df4bf817c027a781ae0789f012bda1331c",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_batch_oversized_first_item_uses_exact_recursive_fallback",
+      "start": 780,
+      "end": 786,
+      "sha256": "f5801aa567a63b79d8230779b6501ad6f0f2680d771734d119adc260a681961c",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_zero_progress_batch_cannot_loop_or_publish",
+      "start": 789,
+      "end": 798,
+      "sha256": "6f233a291556d8b4f2a2fbc6f07b886340a8a4fc2b0739e8dec4f24949833337",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_large_rows_use_bounded_prefix_frames_instead_of_rescanned_singletons",
+      "start": 801,
+      "end": 826,
+      "sha256": "82a9a419d5fd4e744c6bc1a4ed20b61af9c58691e2c842f853820a7e7487bf0e",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_storage_capture_has_one_actual_value_walk",
+      "start": 829,
+      "end": 840,
+      "sha256": "23cccb079bc1cc223f0d5c6716df831ea3975515af8c0fcf640e644715e28d3b",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_soft_nonfit_restores_memo_after_encoding_actual_partial_values",
+      "start": 843,
+      "end": 853,
+      "sha256": "a6cab933ab547296147457c657117639fc05c23f0f46587534d249bf693d29c9",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_batch_nonfit_restores_only_failed_item_and_keeps_accepted_prefix",
+      "start": 856,
+      "end": 863,
+      "sha256": "1f7a030b53f049790293d34884ae60dfe3a4f57ad1b77900cb282082f47ac762",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_capture_fit_matches_original_bounds_at_byte_node_and_width_edges",
+      "start": 866,
+      "end": 879,
+      "sha256": "78a972abefa27aa16c98eea9a44b299b2d569fe83c183be8900ed2afb3bd6151",
+      "state": "MIGRATED",
+      "successor": "tests/test_rc6_native_json_bound.py::test_native_predicate_matches_python_at_size_node_and_width_edges"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_deferred_hot_profile_never_contains_previous_cold_encode_cost",
+      "start": 882,
+      "end": 899,
+      "sha256": "7a3e5738b8079a70e82d71b5134c2b766c8369d8df5eb4e9ebfbf5ffb84c217e",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_native_capability_probe_uses_only_its_owned_fixture_directory",
+      "start": 902,
+      "end": 920,
+      "sha256": "42b179f33f336aa91d98d2e2f075aafb6cb165416b2404d3da3de8fb97386134",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_restarted_writer_reclaims_only_abandoned_computed_report_staging",
+      "start": 924,
+      "end": 942,
+      "sha256": "945db5318432f6c8b65fcb9546aa06d695028905f84616b9588edcc0d43f7e80",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_capacity_custody_preserves_unbound_reports_and_quarantined_original",
+      "start": 1006,
+      "end": 1050,
+      "sha256": "ce1273c58416ee7df9702df2be8539ee806b0ba347633fcff6e8f58ef00c3a33",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_capacity_custody_rejects_corrupt_archive_and_does_not_move_referenced",
+      "start": 1053,
+      "end": 1064,
+      "sha256": "5462cfde9fc00b564c0aaf6a58f83544ce42bfbfd9995936a2335c965fcaf9d6",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_capacity_custody_refuses_cancel_or_oversized_archive_without_discard",
+      "start": 1067,
+      "end": 1079,
+      "sha256": "6219d12bc76770b38448663bd1145a34db7ed160d6f2812611154a5c2fc05b31",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_aggregate_pack_admission_charges_all_retained_bytes",
+      "start": 1082,
+      "end": 1091,
+      "sha256": "2ac14075503a340ea0e9826a9ff88c440d5672459a3f654e02b2773b42010387",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    },
+    {
+      "node": "tests/test_rc6_shadow_cold_audit.py::test_failed_pack_cache_hint_is_advisory_after_first_failure",
+      "start": 1094,
+      "end": 1121,
+      "sha256": "16610249582f8a07bc682196dd78ed713ce3e1d7610a6bd332ae38ba896b79c0",
+      "state": "RETIRED_WITH_EXECUTABLE"
+    }
+  ],
+  "active_successor": [
+    "tests/test_rc6_native_json_bound.py",
+    "tests/test_rc6_root_install_new_files_only.py"
+  ],
+  "note": "The recovered C extension exports only is_small; old snapshot codec and worker custody are withdrawn. Native new-file installer exercises actual atomic file publication. No remaining test fixture import on integrated ff68c3b. All historical prior test bytes and old nodes remain pinned, not represented as live contract."
+}

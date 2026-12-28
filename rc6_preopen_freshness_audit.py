@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as byma_calendar
 from ek_history_freshness_metrics_rc5 import freshness_qualified_metrics
-from rc6_validation_runtime import IDENTITY, bind_deploy
+from rc6_deploy_identity_contract import IDENTITY, bind_deploy
 
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
 DEFAULT_DB = os.getenv("POROTA_PAPER_DB", "/app/data/paper_v17/observer_v17.db")

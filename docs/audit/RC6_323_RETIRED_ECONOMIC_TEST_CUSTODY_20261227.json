@@ -1,0 +1,388 @@
+{
+  "schema": "rc6.withdrawn-test-case-custody.v1",
+  "source_commit": "9c1453f222fd188ca1d25cf27ff465ebb1cdc4ae",
+  "status": "SOURCE_LOCAL_ONLY",
+  "fixture_check": "No imported fixture consumers in integrated tree 6ed89ec30081cd3669efb4a8ec6e232100a0e2ca",
+  "files": [
+    {
+      "path": "tests/test_rc6_shadow_debt_execution.py",
+      "blob": "0f31a8bcf017371b9d552c8e86028b5c9bdd6230",
+      "sha256": "7439ca0e357e9f042712165f34b5c5d7264c743da96bdfc9ca8597ce5a47c019",
+      "test_functions": [
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_dated_market_cases_have_real_prints_separate_modeled_depth_and_pit",
+          "start": 33,
+          "end": 60,
+          "sha256": "279f4721cd2e16b01d9fa90c1b2efeadd46901878741091a12980b2456913104",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_all_archived_lots_match_one_nominal_simulations_and_reconciled_flows",
+          "start": 63,
+          "end": 76,
+          "sha256": "ddf3809954064b8f69d31a95c1440a43ca00539927a1eafe632d153aaf3e6a04",
+          "state": "MIGRATED_NATIVE",
+          "successor": "tests/test_rc6_native_fi_archive_authority.py::test_all_archived_lots_match_one_nominal_simulations_and_reconciled_flows"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_market_entry_exact_vn_and_later_bid_after_costs",
+          "start": 79,
+          "end": 100,
+          "sha256": "09a87b663a7487e7b19cd67193faf1c119097fc982a0b833bad143095a3e4291",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_no_fictitious_open_on_gaps_or_clock_unit_conflict",
+          "start": 103,
+          "end": 117,
+          "sha256": "09487f65e515ba58ad2457e14ce6982eb2d93b9778426a8525852b0daca7fd21",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_exact_identity_and_natively_unstamped_depth_requires_own_recent_get",
+          "start": 120,
+          "end": 135,
+          "sha256": "b1d06714cc3a46132ea6f91cf6aed88e61561453f614aca99b478244e250ed9a",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_equal_capture_conflicting_sources_remain_ambiguous",
+          "start": 138,
+          "end": 143,
+          "sha256": "d54ba6f01db6b1056b2db37514a3b140fb708da557c77557a987ae38dd80ab7a",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_forward_coupon_at_settlement_and_revised_future_schedule",
+          "start": 146,
+          "end": 161,
+          "sha256": "96832954335c9d427e4e3793ff451ddb6f5fa294f24e495fe43a53319a92708a",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_collector_round_trip_via_real_reference_gateway_and_unstamped_depth",
+          "start": 164,
+          "end": 182,
+          "sha256": "946d36ea65495f1c276e56bc4072fdf25752110ed149893e0f1fb3cb8b466c54",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_other_issuer_enters_collector_and_settles_only_with_exact_units_and_identity",
+          "start": 213,
+          "end": 243,
+          "sha256": "567cafa1500d4e66233eca6d07a460c95a4b581d8239842647fbae2b49868df2",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_249_receipts_prove_twenty_schedules_and_explain_every_other_case_after_capture",
+          "start": 246,
+          "end": 288,
+          "sha256": "a5e9ea7efd48210edeae2f858ae7222e5b9f1a009a2148f9d962a65d8cf39fa9",
+          "state": "FACTUAL_PART_MIGRATED_HYPOTHETICAL_PART_RETIRED",
+          "successor": "tests/test_rc6_native_fi_archive_authority.py::test_249_archived_source_receipts_preserve_schedule_payment_venues_without_entry_authority"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_dated_terms_use_exact_fresh_books_for_new_shadow_entry_and_exit",
+          "start": 291,
+          "end": 307,
+          "sha256": "2c891187edc2a0d98ff9050ff66f4393cebc635b88389d65941338dd07d51615",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_new_schedules_are_visible_to_rest_only_for_an_unambiguous_catalogue",
+          "start": 310,
+          "end": 320,
+          "sha256": "1ab3a7cb33a3d07c0282cfb42cc606920354dbbb510ad82029be7d0fa75ac062",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_inconsistent_dollar_series_or_payment_venue_cannot_supply_a_schedule",
+          "start": 323,
+          "end": 344,
+          "sha256": "b28b52d20d337f919ab2859e7402d93b75f5c84e3954023f25b32d063f580338",
+          "state": "MIGRATED_NATIVE",
+          "successor": "tests/test_rc6_native_fi_archive_authority.py::test_inconsistent_dollar_series_or_payment_venue_cannot_supply_a_schedule"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_future_sweep_cannot_hide_the_book_known_at_the_cut",
+          "start": 347,
+          "end": 355,
+          "sha256": "1bec738ad3528061e6eff5d73384b1679d7122ce5782baeafe69621f7c6497fa",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_same_clock_different_nominal_or_source_health_cannot_depend_on_list_order",
+          "start": 358,
+          "end": 368,
+          "sha256": "f1a548a20824afe33c8c16ed689b62308b3731cc89f1dcde5031246b14d666d5",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_bad_note_flow_is_local_and_does_not_hide_a_fresh_bond",
+          "start": 371,
+          "end": 380,
+          "sha256": "6c77436e47fb25e910c5320e6d5746864062e318a5ec59022e794d224b92e41d",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_debt_execution.py::test_later_residual_conflict_cannot_be_hidden_by_an_older_archived_schedule",
+          "start": 383,
+          "end": 398,
+          "sha256": "c9ef29ca117f80d501fb619069f15257669d3a903a8c0b37b1c23f85b8ccf67d",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        }
+      ],
+      "native_successor_suites": [
+        "tests/test_rc6_native_fixed_income_paper_model.py",
+        "tests/test_rc6_iol_fi_sale_frozen_cost_20261226.py",
+        "tests/test_rc6_fixed_income_event_ledger.py",
+        "tests/test_rc6_iol_family_reference.py"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_shadow_fund_execution.py",
+      "blob": "637a66534efa356153da6c3331dccaa88f09a22d",
+      "sha256": "f27a668b443ce2550bc7081a0f7815d48ef9e9075190b3f8da36386d09f91261",
+      "test_functions": [
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_named_five_day_archive_and_all_exact_classes_use_original_currency_and_receipt_clocks",
+          "start": 41,
+          "end": 69,
+          "sha256": "e672e66fb0d7a40bc714d67fabfea83780fd85e9dd92b0c4686e27ad15de3e06",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_dated_iol_redemption_applies_to_next_decision_in_the_symbol_currency",
+          "start": 72,
+          "end": 90,
+          "sha256": "cf9f0b87869ed53337eb4d094f620e1444d5ca42df9c9c569013e9ffbdf9c571",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_unmatured_replay_and_no_invented_freshness",
+          "start": 93,
+          "end": 103,
+          "sha256": "8f1555c4cd94383c6a9ee4411a7860117f0d89c432ab3ebf31220a05969d5418",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_variable_amount_quantities_cash_and_fee_conservation",
+          "start": 106,
+          "end": 118,
+          "sha256": "626abd5e7a2ca18ac7eeb0d73d6e93d30024355975b0e5a0fe863e1574ba8be0",
+          "state": "MIGRATED_NATIVE",
+          "successor": "tests/test_rc6_native_fund_wire_authority.py::test_variable_amount_quantities_cash_and_fee_conservation"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_forward_one_sleeve_reserves_cash_and_only_uses_later_session_valuations",
+          "start": 121,
+          "end": 146,
+          "sha256": "56464ddfd8cef0f29376da3fe41935a7af059f69457c81a0c98a1886d2929983",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_unknown_stale_future_duplicate_revision_and_wrong_source_block_new_cash",
+          "start": 149,
+          "end": 169,
+          "sha256": "12f0a4e61b4c129e0f394ce03da4d95aff7a37ae53e94ac17a90417998d684b4",
+          "state": "FACTUAL_PART_MIGRATED_HYPOTHETICAL_PART_RETIRED",
+          "successor": "tests/test_rc6_native_fund_wire_authority.py::test_daily_nav_capture_conflicts_and_wrong_source_remain_factual_fail_closed"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_scheduled_fund_daily_history_requires_same_gateway_asset_and_own_calendar",
+          "start": 172,
+          "end": 202,
+          "sha256": "a1e5c0870e1e4317fa142f62256c6b534c59112e10ee31f36d3daf39cddfd9f4",
+          "state": "MIGRATED_NATIVE",
+          "successor": "tests/test_rc6_native_fund_wire_authority.py::test_scheduled_fund_daily_history_requires_same_gateway_asset_and_own_calendar"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_collector_caches_actual_nav_receipt_and_does_not_reissue_it_between_ticks",
+          "start": 205,
+          "end": 233,
+          "sha256": "1e75eba5a1f0f2ebb94771f39613f8824aa74dfd867fda5a060d4c8d02b5be10",
+          "state": "FACTUAL_PART_MIGRATED_HYPOTHETICAL_PART_RETIRED",
+          "successor": "tests/test_rc6_native_fund_wire_authority.py::test_collector_caches_actual_nav_receipt_and_does_not_reissue_it_between_ticks"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_worker_journal_restarts_and_preserves_fci_cash_across_losing_cycles",
+          "start": 236,
+          "end": 258,
+          "sha256": "1b6ad8b47c96dcb0caa9f88f58b3ab875d124d801ce200ebca67829200312ec0",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_conditional_class_scenarios_keep_separate_ids_and_settle_after_holidays",
+          "start": 261,
+          "end": 277,
+          "sha256": "c8e5f45cb8135bdb8439940bfe131421cb885f351d6170f5051f8c3cb4105d1f",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_published_daily_nav_crosses_weekend_and_two_holidays_without_same_day_request",
+          "start": 280,
+          "end": 291,
+          "sha256": "62df34be83d8a170b08c1ad10f67c2c068d75472ccbc4d25b22607fe3736ff69",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_native_symbol_daily_scenario_survives_optional_class_outage_and_restarts",
+          "start": 294,
+          "end": 325,
+          "sha256": "88d9c66e6efd7aa3eb988eb899a0ffd15edf54bcfa01dea491bec4eef1b2082d",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_intraday_quote_or_failed_read_cannot_substitute_for_daily_nav_or_disappear_other_classes",
+          "start": 328,
+          "end": 346,
+          "sha256": "e096eabf2f0e824aa0d3e625634aadbce8483a59ad875a5c62a5e2d66d0c9d75",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_changed_native_description_or_currency_cannot_inherit_frozen_class_fee_and_allocation",
+          "start": 349,
+          "end": 359,
+          "sha256": "5b368f671d81d6847f1000597fc71550466b604adb82dbb13b0e8ce4f1d66fbd",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_unlisted_but_exact_native_fund_does_not_require_a_guess_about_its_class_or_name",
+          "start": 362,
+          "end": 374,
+          "sha256": "0c174eabc675fe908ac7a55222f3348748028a95a1d5f276d8d73bbda7d47d22",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_negative_master_for_unlisted_symbol_is_visible_without_inventing_native_identity",
+          "start": 377,
+          "end": 389,
+          "sha256": "02dd10091c35d8f2c9904ac362b9fc1bc04601f133b69fae4216a780ec821e81",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_later_identity_conflict_preserves_daily_mark_and_stops_new_reservation",
+          "start": 392,
+          "end": 408,
+          "sha256": "91facf13df6b13cea8ffadf63a868cd472e9233efc33151f1baf1b4566d1547e",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_fund_execution.py::test_iol_only_archive_remains_usable_when_class_file_is_unavailable",
+          "start": 411,
+          "end": 425,
+          "sha256": "756d9255e567953910caea631e6b3e8c357eaf54f0c35d2ca8bd3c8856927e10",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        }
+      ],
+      "native_successor_suites": [
+        "tests/test_rc6_fund_native_paper.py",
+        "tests/test_rc6_iol_native_fund_history.py",
+        "tests/test_rc6_fund_nav_reference.py",
+        "tests/test_rc6_304_fund_ledger.py"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_shadow_repo_execution.py",
+      "blob": "130ab91fdbf4931dc7a17db5aaf6e78b02f01c09",
+      "sha256": "de16d94136e1140012ed2b405a1302d8548fa71abcc009164407fdab17475c02",
+      "test_functions": [
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_collector_native_terms_to_funded_placement_then_journal_maturity",
+          "start": 38,
+          "end": 84,
+          "sha256": "d96c702d4818b4ae187229f1545a60d5b950a81ed12ea143100eabef1c59a815",
+          "state": "FACTUAL_PART_MIGRATED_HYPOTHETICAL_PART_RETIRED",
+          "successor": "tests/test_rc6_native_repo_wire_authority.py::test_collector_native_terms_preserve_reference_only_book"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_unqualified_native_input_never_opens",
+          "start": 87,
+          "end": 112,
+          "sha256": "918fbaa638311f0a52f9cb945ce6a2044d4a48f3260fec35edd49ec9647aa921",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_ambiguity_in_tenor_or_native_id",
+          "start": 115,
+          "end": 119,
+          "sha256": "eed65db9db01799fc59b52af205da2edd8782c75adf7346d7db6e284874293cd",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_one_allocation_per_currency_and_interest_in_native_currency",
+          "start": 120,
+          "end": 143,
+          "sha256": "0e7e82a3a5e4952799eecfba7c9fe127dcedff836032bae1ac51f2a18b965b14",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_colocadora_clock_does_not_wait_for_eod_sweep",
+          "start": 146,
+          "end": 150,
+          "sha256": "452d896f4f470a4f3799cf38ebb20d7d50c87fc853b9965baa0a7309b0e80c49",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_tariff_not_exposed_early_even_for_a_known_book",
+          "start": 153,
+          "end": 156,
+          "sha256": "fdd3d31ef936b4f377edc1e1d231f3416b14a62d027f1b97dd4bf74b79186f12",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_archived_iol_minimum_replay_discloses_unobserved_depth_and_preserves_native_file",
+          "start": 159,
+          "end": 168,
+          "sha256": "773c15e5c03d3f52dc303b9aadd7a478e4dbb4a10b8791de8be9567d91674a03",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_december_panel_is_available_only_after_capture_and_remains_open_until_due",
+          "start": 171,
+          "end": 187,
+          "sha256": "dd4fe7e8b46ec0474d499129df6ed99e362baaec917685c73f80ffb1bc2be43e",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_invalid_restored_contract_cannot_free_the_sleeve_or_issue_credit",
+          "start": 190,
+          "end": 199,
+          "sha256": "7efabe4fbe83e1afa2beb9c4318082ff82d69a75025f037c10b4851edb2950f0",
+          "state": "RETIRED_HYPOTHETICAL_EXECUTABLE"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_repo_rejection_is_explained_without_granting_entry",
+          "start": 202,
+          "end": 216,
+          "sha256": "23d4bb94526a010ed0dfea2a735caf9941db0359c42715e37ebd5b058e2865e1",
+          "state": "MIGRATED_NATIVE",
+          "successor": "tests/test_rc6_native_repo_wire_authority.py::test_repo_rejection_is_explained_without_granting_entry"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_conflicting_native_echo_and_unranked_single_level_remain_reference_only",
+          "start": 219,
+          "end": 230,
+          "sha256": "df0c3e949da757a0dc8264fa41b72ce9895323478e91c9fecd3e2815112d5c71",
+          "state": "FACTUAL_PART_MIGRATED_HYPOTHETICAL_PART_RETIRED",
+          "successor": "tests/test_rc6_native_repo_wire_authority.py::test_conflicting_native_echo_and_unranked_single_level_remain_reference_only"
+        },
+        {
+          "node": "tests/test_rc6_shadow_repo_execution.py::test_explicit_provider_currency_conflict_does_not_relabel_a_repo_or_hide_other_terms",
+          "start": 233,
+          "end": 248,
+          "sha256": "fa7e5bfa78ec0c69dd21950147f8afe306ecea0bbd474a794fe2e69bd6867d6f",
+          "state": "MIGRATED_NATIVE",
+          "successor": "tests/test_rc6_native_repo_wire_authority.py::test_explicit_provider_currency_conflict_does_not_relabel_a_repo_or_hide_other_terms"
+        }
+      ],
+      "native_successor_suites": [
+        "tests/test_rc6_native_caucion_paper_model.py",
+        "tests/test_rc6_iol_caucion_book_runtime.py",
+        "tests/test_rc6_caucion_fee_authority_review.py",
+        "tests/test_caucion_ledger_v17.py"
+      ]
+    }
+  ],
+  "lesson": "Retire hypothetical execution owner contracts but extract factual archive, identity, provider wire, fee and source-clock assertions. Current native ledger tests exercise fills and settlements independently. Partial migration is explicitly distinguished from full migration; no old historical hypothetical value promoted to factual evidence."
+}

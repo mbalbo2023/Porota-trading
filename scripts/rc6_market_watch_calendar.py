@@ -1,11 +1,18 @@
 """BYMA observation day shared by the GitHub runner and its cadence watchdog."""
 from datetime import date
 
-from rc6_a669_ppi_day_slot_guard import (
-    BYMA_OFFICIAL_CALENDAR_SOURCE, CALENDAR_AUDIT_MAX_AGE_DAYS, CALENDAR_GIT_BLOB,
-    LIMITED_NO_SETTLEMENT_REASONS, PRODUCT_CALENDAR_ROOT, _load_product_module,
-    pinned_engine_ok,
-)
+if __package__:
+    from scripts.rc6_a669_ppi_day_slot_guard import (
+        BYMA_OFFICIAL_CALENDAR_SOURCE, CALENDAR_AUDIT_MAX_AGE_DAYS, CALENDAR_GIT_BLOB,
+        LIMITED_NO_SETTLEMENT_REASONS, PRODUCT_CALENDAR_ROOT, _load_product_module,
+        pinned_engine_ok,
+    )
+else:  # Historical direct-script invocation.
+    from rc6_a669_ppi_day_slot_guard import (
+        BYMA_OFFICIAL_CALENDAR_SOURCE, CALENDAR_AUDIT_MAX_AGE_DAYS, CALENDAR_GIT_BLOB,
+        LIMITED_NO_SETTLEMENT_REASONS, PRODUCT_CALENDAR_ROOT, _load_product_module,
+        pinned_engine_ok,
+    )
 
 # The December 2026 dates and footnotes at BYMA_OFFICIAL_CALENDAR_SOURCE
 # were checked on 05-Dec against this exact product blob.

@@ -99,7 +99,7 @@ def test_only_a_declared_index_filter_runs_and_remains_observational(
         index = connection.execute("""SELECT declared,discovery_status FROM catalog_family_coverage
             WHERE instrument_type='INDICES'""").fetchone()
         if declared_index:
-            assert rows["INDICES"] == ("OBSERVED_SHADOW", "INDEX_REFERENCE_ONLY", "")
+            assert rows["INDICES"] == ("OBSERVED_REFERENCE", "INDEX_REFERENCE_ONLY", "")
             assert tuple(index) == (1, "INSTRUMENTS_OBSERVED")
         else:
             assert "INDICES" not in rows

@@ -86,13 +86,13 @@ def badge(value, *, reason=None):
     text = UNKNOWN if value is None or value == "" else str(value)
     if unknown_value(text):
         if reason is None and text == "NO_VERIFICADO_AWAITING_RECONCILIATION":
-            reason = "La generación SHADOW espera una reconciliación comprometida."
+            reason = "No hay una reconciliación verificada."
         return unverified(reason or "El productor del estado no publicó un resultado para este corte.",
                           value=text, status=True)
     key = text.upper()
     labels = {"CATALOG_ELIGIBLE": "Apta en catálogo", "CATALOG_BLOCKED": "Sin aptitud de catálogo",
               "CATALOG_PENDING": "Evaluación pendiente", "CATALOG_AMBIGUOUS": "Identidad ambigua",
-              "SHADOW_RECOMMENDATION": "Medición SHADOW", "PAPER_OPERATIONAL_CAPACITY": "Capacidad de observación PAPER",
+              "PAPER_OPERATIONAL_CAPACITY": "Capacidad de observación PAPER",
               "PAPER_OPERATIONAL_SELECTION": "Selección operativa PAPER", "BUY_CANDIDATE": "Señal BUY · sin resultado final",
               "OBSERVATION_ONLY": "Observación de señal", "OBSERVATION_PAIR_UNVERIFIED": "Observación sin par confirmado",
               "ECONOMICS_UNAVAILABLE": "Cálculo no disponible",
@@ -100,7 +100,7 @@ def badge(value, *, reason=None):
               "OPENED_SIMULATED": "Apertura PAPER", "OBSERVING_IOL": "Observando IOL",
               "WAITING_WINDOW": "En espera de ventana", "WAITING_MARKET": "En espera de rueda",
               "PAPER_SELECTION_DATASET_UNVERIFIED": "Base PAPER sin acreditar",
-              "SHADOW_PARKED_NOT_DUE": "SHADOW en espera · trabajo no debido", "PARKED_NOT_DUE": "En espera · no corresponde"}
+              "PARKED_NOT_DUE": "En espera · no corresponde"}
     if key == "HOT":
         tone, icon = "hot", "◆"
     elif key in {"WARM", "AMARILLO"}:
@@ -131,10 +131,9 @@ def fields(spec):
 RESULT_KEYS = {"net_pnl", "gross_pnl", "unrealized_pnl", "realized_pnl", "daily_pnl",
                "expectancy", "avg_win", "avg_loss"}
 PAGE_REASONS = {
-                "NO_TRADING_SESSION": "No hay rueda operativa auditada hoy. El worker SHADOW está en espera; no se renovaron datos ni aprendizaje.",
-                "POSTCLOSE_NOT_DUE": "Aún no corresponde el trabajo postcierre de SHADOW. Sin renovación de datos ni aprendizaje.",
+                "NO_TRADING_SESSION": "No hay rueda operativa auditada hoy; el recibo no acredita renovación de datos.",
+                "POSTCLOSE_NOT_DUE": "Aún no corresponde el trabajo de cierre; no se acredita renovación de datos.",
                 "DAILY_BATCH_COMPLETE": "El lote diario se cerró; el worker espera sin renovar datos históricos ni iniciar otra corrida.",
-                "SHADOW_PARKED_RECEIPT_UNVERIFIED": "No se acredita un recibo de espera SHADOW reciente del release instalado.",
                 "PAPER_SELECTION_NOT_PUBLISHED": "El selector operativo PAPER todavía no publicó un recibo.",
                 "PAPER_SELECTION_RELEASE_MISMATCH": "El recibo PAPER corresponde a otro SHA o árbol.",
                 "PAPER_SELECTION_DATASET_MISMATCH": "El recibo PAPER corresponde a otra base de datos.",
@@ -147,7 +146,6 @@ PAGE_REASONS = {
                 "PAPER_SELECTION_SAFETY_UNVERIFIED": "El recibo no acredita las restricciones PAPER/0 y sólo observación.",
                 "PAPER_SELECTION_UNVERIFIED": "No se acredita el recibo del selector operativo PAPER.",
                 "PAPER_POSITION_SOURCE_UNVERIFIED": "El ledger no acredita el origen PRODUCTION_PAPER de sus posiciones.",
-                "SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá el worker y su hora de publicación.",
                 "LIVE_SELECTION_NOT_PUBLISHED": "El selector de rueda aún no publicó una selección.",
                 "LIVE_SELECTION_RELEASE_MISMATCH": "El SHA o el árbol de la selección difiere del release instalado.",
                 "LIVE_SELECTION_STALE": "La selección de rueda superó su vigencia de 120 s.",
@@ -158,8 +156,6 @@ PAGE_REASONS = {
                 "LIVE_SELECTION_PLAN_UNAVAILABLE": "El selector no dispone de un plan de observación válido.",
                 "LIVE_SELECTION_PHASE_NOT_OPEN": "La selección pertenece a otro tramo de la rueda.",
                 "LIVE_FAMILY_ROUTING_NOT_PUBLISHED": "El formato del corte no publicó la evaluación de familias.",
-                "COMMITTED_GENERATION_NOT_PUBLISHED": "El worker SHADOW aún no publicó una generación comprometida.",
-                "COMMITTED_GENERATION_REJECTED": "La lectura rechazó la generación SHADOW por integridad o publicación incompleta.",
                 "DATASET_NOT_PUBLISHED": "La fuente no publicó el conjunto de datos requerido.",
                 "DATASET_SCHEMA_OR_READ_ERROR": "El esquema o la lectura de la fuente impidieron consultar los registros.",
                 "CATALOG_READ_ERROR": "Falló la lectura del catálogo para resolver la identidad exacta.",
@@ -184,7 +180,7 @@ DISPLAY_REASONS = {
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "La ventana de negocios fue insuficiente",
     "DEPTH_NO_VERIFICADO": "El libro no acredita profundidad utilizable",
     "MONEDA_NO_VERIFICADA": "El registro del importe no acredita moneda",
-    "NO_VERIFICADO_AWAITING_RECONCILIATION": "El worker SHADOW aún no comprometió la reconciliación",
+    "NO_VERIFICADO_AWAITING_RECONCILIATION": "Falta una reconciliación verificada",
     "NO_VERIFICADO_OOS": "Falta publicar la evaluación fuera de muestra",
 }
 
@@ -254,9 +250,7 @@ def value_html(row, field):
     value = lookup(row, field.key)
     if field.key == "close_analysis" and isinstance(value, dict):
         amounts = {"costos totales", "mejor bid observado", "margen al mejor bid antes del costo de venta",
-                   "mejor neto SHADOW del lote hasta la intención", "neto SHADOW al retroceso",
-                   "diferencia del retroceso frente al neto realizado", "neto SHADOW al primer libro posterior",
-                   "diferencia del primer libro posterior frente al neto realizado", "neto de salida inmediata",
+                   "neto de salida inmediata",
                    "neto medio modelado al continuar", "riesgo de salto descontado", "ventaja de continuar tras estrés",
                    "neto modelado al continuar", "neto bajo estrés"}
         items = []
@@ -398,11 +392,9 @@ def value_html(row, field):
                               "receipt_to_exit_ms|Recepción a evaluación (ms)|number")
             if value.get("threshold_price") is not None:
                 columns += fields("threshold_price|Umbral de precio observado|money")
-        shadow = fields("exit_clock.first_clock|Primer reloj de salida;exit_clock.first_deadline|Primer vencimiento|datetime;"
-                        "exit_clock.intent_at|Primera detección|datetime;exit_clock.intent_minus_deadline_s|Diferencia al vencimiento (s)|number;"
-                        "shadow_path.marks|Marcas SHADOW|count;shadow_path.mfe|Mejor bid observado SHADOW;"
-                        "shadow_path.mae|Peor bid observado SHADOW;shadow_path.first_full_lot_cross|Primer cruce con tamaño suficiente")
-        columns += tuple(field for field in shadow if lookup(value, field.key) is not None)
+        clocks = fields("exit_clock.first_clock|Primer reloj de salida;exit_clock.first_deadline|Primer vencimiento|datetime;"
+                        "exit_clock.intent_at|Primera detección|datetime;exit_clock.intent_minus_deadline_s|Diferencia al vencimiento (s)|number")
+        columns += tuple(field for field in clocks if lookup(value, field.key) is not None)
         return definition_list(value, columns)
     if "series_limit" in row and field.key in {"currency", "settlement", "market", "price_basis", "adjustment_basis"}:
         from .annual import series_label
@@ -639,5 +631,5 @@ def timeline(events, title="Promociones / demociones / descartes en vivo", *, ve
         return f"<li>{when}<b>{symbol}</b>{state}<p>{reason}</p></li>"
     items = "".join(event(row) for row in events[:5])
     empty = ("<li class='muted'>Sin eventos en este scope (0).</li>" if verified_empty else
-             "<li class='muted'>Falta una generación SHADOW comprometida con la secuencia de eventos.</li>")
+             "<li class='muted'>Falta una publicación verificada de la secuencia de eventos.</li>")
     return f"<section class='panel'><h2>{e(title)}</h2><ol class='timeline'>{items or empty}</ol></section>"

@@ -164,7 +164,7 @@ def visor_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "50000000")
     monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
     monkeypatch.setenv("PAPER_AI_GATE_MODE", "OFF")
-    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW")
+    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "REPORT_ONLY")
     store = PaperStore(location)
     with store.connect() as db:
         db.execute("INSERT INTO paper_exit_reader_state VALUES (1,?,'READY','fixture')", (at[0].isoformat(),))
@@ -319,3 +319,34 @@ def test_canonical_paper_entry_mark_and_exit_use_the_current_sequenced_book(viso
             item[0] for item in db.execute("SELECT schema_version FROM decision_evidence_snapshots")
         }
         assert "RC6_FUTURE_ATOMIC_A3_VISOR_QUOTE_V1" in receipts
+
+
+def test_native_quote_clock_uses_shared_contract_without_transport_or_mode_manager(monkeypatch):
+    import builtins
+    import be_paper_engine as paper
+    import rc6_futures_visor as visor
+    import rc6_a3_book_contract as book
+    from rc6_market_quote_contract import Quote, D
+    from rc6_runtime_default_contract import PAPER_DEFAULTS
+    from porota_mode_manager import PAPER_DEFAULTS as legacy_defaults
+
+    assert paper.Quote is Quote and paper.D is D
+    assert visor.book_clock_error is book.book_clock_error
+    assert visor.snapshot_identity_valid is book.snapshot_identity_valid
+    assert visor.CONTRACTS is book.CONTRACTS
+    assert legacy_defaults is PAPER_DEFAULTS
+    feed = VisorFuturesFeed(book_seconds=120, trade_seconds=900)
+    feed.start_session(instant("17:11:00"))
+    feed.record(frame(281258, "17:11:01"), instant("17:11:02"))
+    q = feed.active_quotes(instant("17:11:03"))["DLR/ENE27"]
+    assert type(q) is Quote
+    real_import = builtins.__import__
+    def without_worker(name, *args, **kwargs):
+        if name in {"be_paper_engine", "rc6_futures_visor", "porota_mode_manager"}:
+            raise AssertionError("pure quote proof loaded runtime authority")
+        return real_import(name, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "__import__", without_worker)
+        assert q.time_error(instant("17:11:03"), require_trade=True) == ""
+        damaged = replace(q, a3_book_evidence={**q.a3_book_evidence, "anchor_sequence": 0})
+        assert damaged.time_error(instant("17:11:03"), require_trade=True) == "A3_VISOR_BOOK_PROOF_UNVERIFIED"

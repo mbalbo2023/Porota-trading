@@ -32,7 +32,17 @@ ownership vigente, ejecutarla por su workflow: no crear una rama o un PR para
 disparar una inspección, pausa o despliegue. Un job histórico en HOLD no está
 disponible; no circunvalarlo mediante otro ref o SSH.
 Las ramas aíslan cambios de código; los frentes paralelos se integran en un
-único candidato y se retiran después de conservar sus commits.
+único candidato. Integrar no autoriza borrar una rama. Antes de proponer su
+archivo, comprobar SHA exacto y ancla retenida, protección, PR abiertos y
+cerrados, Actions/artefactos, ownership y referencias. Preservar ramas REVIEW,
+con evidencia única o de un owner activo; no retirar por edad o nombre.
+El clasificador [read-only de ramas](../scripts/rc6_branch_hygiene_readonly.py)
+requiere el snapshot de heads y PR abiertos congruente con el SHA exacto de
+main, un DAG local completo y búsqueda literal conservadora en los árboles
+de main y candidato. Sus resultados son lotes de revisión, no permisos de
+borrado; `DELETE_SAFE=0` incluso para ancestría comprobada y ninguna referencia
+textual encontrada. Verificar consumidores externos y custodia antes de toda
+decisión, y volver a comprobar el SHA del ref antes de ejecutarla.
 
 ## 2. Cambiar y comprobar
 
@@ -64,7 +74,7 @@ desde commits/refs anteriores ni acredita una revocación de credenciales.
 | Workflow | Responsabilidad | Evidencia |
 |---|---|---|
 | [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml) | Clasificar impacto; construir una vez; probar código y comportamiento funcional en la misma imagen; empaquetar | SHA, imagen/digest, manifest, resultados y artefacto inmutable |
-| [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml) | Verificar el paquete admitido; comprobar precondiciones; promover; validar runtime y limpiar lo propio | Run, identidad instalada, salud, PAPER/0 medido, limpieza o retención justificada |
+| [Promote V2](../.github/workflows/porota-deploy-v2-promote-production.yml) | Verificar el paquete admitido; comprobar precondiciones; promover; validar runtime y limpiar lo propio | Run, identidad instalada, salud, PAPER/0 medido, limpieza o retención justificada |
 
 Los frentes de desarrollo se integran en el candidato vigente. Antes de generar
 el release, revisar su diff, pruebas y dependencias y fijar el SHA final.
@@ -159,7 +169,7 @@ como sonda ni reutilizar una respuesta vencida como READY.
 El transporte local AF_UNIX autentica el PID real del peer, el nacimiento del
 proceso y la generación del propietario; tanto éxito como rechazo requieren un
 recibo de identidad válido. Una denegación no autoriza ni modifica el registro.
-Mantener el aislamiento PAPER/SHADOW y la prohibición de órdenes reales.
+Mantener PAPER autónomo y la prohibición de órdenes reales.
 
 Conservar identidad de cinco campos y relojes causales por contrato; no elegir
 identidades ambiguas ni confundir histórico/stale con READY. Registrar el
@@ -202,13 +212,18 @@ cambiar de chat. No acumular nuevos runbooks ni duplicar ese estado en archivos.
 
 ## 9. Aprendizaje de cierre PAPER
 
-El cierre de decisiones publica los criterios SHADOW sobre el input congelado
-de cada variante. `BASELINE_CONSERVATIVE_V1` identifica la referencia factual
-histórica. `SHADOW_CONSERVATIVE_V1` es la hipótesis independiente derivada del
-perfil agresivo: aplica los recíprocos de sus factores de puntaje y spread
-(1,25 y 0,8) y cambia el delta de confirmaciones de −1 a +1. El recibo conserva
-la huella del input, la política, sus umbrales efectivos y su fundamento. La
-evaluación de criterios conserva las compuertas de seguridad del corte.
+El único productor de contrafácticos admite una rueda por día hábil
+auditado, después del cierre BYMA, A3 y US, dentro de la ventana canónica.
+Durante la rueda se registran exclusivamente hechos, configuración nativa,
+zona horaria y huellas del input PAPER; ningún cálculo hipotético se ejecuta.
+El contrato de captura v2 preserva linaje y hashes de política/evaluador.
+La comparación v4 se publica en el almacén de cierre, no en el ledger ni
+en un informe vivo. Los resultados monetarios leen las comparaciones ya
+persistidas y los lotes PAPER reconciliados. No sintetizan un fill, no
+recalculan criterios y no consultan parámetros de hoy para una decisión
+anterior. Las hipótesis de umbral conservan las compuertas de seguridad.
+Sin cierre autenticado, el Dashboard informa NO_VERIFICADO. Las versiones
+anteriores permanecen como evidencia histórica, sin crédito operativo.
 
 Rendimiento real lee el corte mensual de ARS que publica ese mismo cierre. El
 retorno exige marcas de patrimonio válidas de ambos extremos y la base de

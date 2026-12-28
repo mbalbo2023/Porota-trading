@@ -1,4 +1,4 @@
-"""RC6 fixed-income nominal-unit contract (offline/shadow only).
+"""RC6 fixed-income nominal-unit contract (offline evidence only).
 
 It never infers nominal conventions from a ticker. A bond/ON/letra becomes
 mathematically measurable only with explicit evidence for quote basis,
@@ -48,5 +48,3 @@ def evaluate(e:NominalEvidence)->dict:
             'paper_simulation_enabled':True,'real_money_authorized':False}
 def evidence_from_iol_asset(*,symbol,family,market,currency,settlement,units_per_lot,observed_at,source_reference=''):
     return NominalEvidence(symbol,family,market,currency,settlement,None,units_per_lot,None,'IOL_ASSET_INFO',observed_at,source_reference)
-def assert_shadow_only():
-    assert NominalContract.__dataclass_fields__['paper_execution_authorized'].default is False

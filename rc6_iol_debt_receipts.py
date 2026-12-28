@@ -67,7 +67,7 @@ def dated_reference(key, raw, captured_at):
 
 def _check_quote_recovery(key, gap, raw, item):
     """A payment cannot supply a price. Require an independently complete new capture."""
-    from rc6_shadow_runtime import debt_execution as debt
+    import rc6_fixed_income_paper_contract as debt
 
     prior = debt._coverage(debt.ADAPTIVE_FILE, debt.ADAPTIVE_SHA256).get(key)
     if not prior or prior != {**gap, "schedule_sha256": debt.ADAPTIVE_SHA256}:

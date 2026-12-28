@@ -3,14 +3,16 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
+import math
 import os
 from pathlib import Path
 import time
 
-from scripts.porota_rootless_host import DB_RELATIVE, database_snapshot, decode, require
+from scripts.porota_rootless_host import DB_RELATIVE, ROLES, database_snapshot, decode, require
 
 
 SCHEMA = "porota.rc6.installed-runtime-metrics.v1"
+ROLE_RESOURCE_SCOPE = "BOUNDED_ROLE_RESOURCE_SNAPSHOT"
 CONTAINER_PROBE = r'''
 from collections import Counter
 from contextlib import closing
@@ -28,11 +30,8 @@ from bl_candle_engine import fingerprint
 from cg_paper_workspace import artifact_root
 from co_market_sessions_hf6 import TZ
 from rc6_scheduler_snapshot import instant
-from rc6_shadow_runtime.persistence import EvidenceFiles
-from rc6_shadow_runtime.timing import (PUBLICATION_COORDINATES, PUBLICATION_HISTORY_FILE,
-    PUBLICATION_HISTORY_LIMIT, PUBLICATION_HISTORY_SCHEMA)
 from scripts.porota_rootless_host import (
-    SHADOW_ISOLATED_ENV, controller_roles, observe_iol_owner, observe_shadow_process, observe_shadow_parked, read_controller_health,
+    controller_roles, observe_iol_owner, read_controller_health,
 )
 
 HOT = Path('/app/data/paper_v17/observer_v17.db')
@@ -158,13 +157,12 @@ def worker_pulse(value, checked_at):
 
 def controller_metrics(sha, tree):
     path = artifact_root(HOT) / 'runtime-health.json'
-    isolated = os.getenv(SHADOW_ISOLATED_ENV) == '1'
-    report = read_controller_health(path, provider='IOL_REST', shadow_isolated=isolated)
+    report = read_controller_health(path, provider='IOL_REST', paper_only=True)
     if not report or report.get('source_sha') != sha or report.get('candidate_tree_sha') != tree or report.get('market_provider') != 'IOL_REST':
         return {'state': 'NO_VERIFICADO', 'reason': 'CONTROLLER_RECEIPT_MISSING_OR_RELEASE_MISMATCH'}
     children = report['children']
     workers = {}
-    for role in controller_roles('IOL_REST', shadow_isolated=isolated):
+    for role in controller_roles('IOL_REST', paper_only=True):
         row = children.get(role, {})
         workers[role] = {'state': state(row.get('state')), 'pid_alive': row.get('alive') is True,
                          'started_at': timestamp(row.get('started_at')), 'pid': count(row.get('pid'))}
@@ -172,54 +170,6 @@ def controller_metrics(sha, tree):
     return {'state': 'OBSERVED', 'roles_match': report.get('roles_match') is True,
             'controller_age_s': stamp, 'fresh_within_120s': stamp is not None and 0 <= stamp <= 120,
             'recorded_at': timestamp(report.get('recorded_at')), 'workers': workers}
-
-def publication_window(files, worker, status, sha, tree):
-    unavailable = {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_GENERATION_EVIDENCE_UNAVAILABLE'}
-    try:
-        history = files.read(PUBLICATION_HISTORY_FILE)
-        pointer = files.read('CURRENT.json')
-    except (OSError, ValueError, AttributeError):
-        return unavailable
-    started, now = instant(worker.get('started_at')), datetime.now(timezone.utc)
-    if (not isinstance(history, dict) or not isinstance(pointer, dict) or not isinstance(status, dict)
-            or started is None or worker.get('pid_alive') is not True or not worker.get('pid')
-            or history.get('schema') != PUBLICATION_HISTORY_SCHEMA or history.get('worker_pid') != worker['pid']
-            or history.get('source_sha') != sha or history.get('source_tree') != tree):
-        return unavailable
-    samples = history.get('observations')
-    if not isinstance(samples, list) or not 1 <= len(samples) <= PUBLICATION_HISTORY_LIMIT:
-        return unavailable
-    latest = samples[-1]
-    if (not isinstance(latest, dict) or any(pointer.get(key) != latest.get(key) for key in PUBLICATION_COORDINATES)
-            or type(latest.get('sequence')) is not int or status.get('as_of') != latest.get('source_as_of')
-            or status.get('status') != 'SHADOW_OBSERVING' or type(status.get('real_orders_sent')) is not int
-            or status['real_orders_sent'] != 0 or status.get('real_routes') != 'NOT_CALLED'):
-        return unavailable
-    day = now.astimezone(TZ).date()
-    durations = []
-    previous_sequence = 0
-    for row in samples:
-        if not isinstance(row, dict):
-            return unavailable
-        observed, published = instant(row.get('source_as_of')), instant(row.get('publish_completed_at'))
-        sequence, seconds = row.get('sequence'), row.get('total_seconds')
-        if (observed is None or published is None or not started <= observed <= published <= now
-                or type(sequence) is not int or sequence <= previous_sequence
-                or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0):
-            return unavailable
-        if observed.astimezone(TZ).date() == day and row.get('phase') == 'OPEN':
-            durations.append(seconds)
-        previous_sequence = sequence
-    durations.sort()
-    p95 = None
-    if len(durations) > 1:
-        rank = .95 * (len(durations) - 1)
-        index = int(rank)
-        p95 = round(durations[index] + (rank - index) * (durations[index + 1] - durations[index]), 6)
-    return {'state': 'OBSERVED', 'worker_started_at': worker['started_at'], 'worker_pid': worker['pid'],
-            'last_generation': latest, 'session_date_ar': day.isoformat(), 'open_cycle_samples': len(durations),
-            'open_cycle_p95_seconds': p95,
-            'open_cycle_p95_state': 'OBSERVED' if p95 is not None else 'NO_VERIFICADO'}
 
 def paper_selection_metrics(root, worker, sha, tree, *, now=None, database=None):
     """A PAPER selection is not a SHADOW publication or a native decision."""
@@ -264,81 +214,6 @@ def paper_selection_metrics(root, worker, sha, tree, *, now=None, database=None)
              'selection_authority': 'OBSERVATION_PRIORITY_ONLY', 'entry_authority': False,
             'timing_current': read_paper_selector_timing(root, as_of=now, selection=cut,
                 expected_source_identity=source_id, worker=worker)}
-
-def shadow_metrics(worker, sha, tree):
-    root = artifact_root(HOT) / 'dynamic-shadow'
-    from rc6_shadow_runtime.learning_clock import workload_reason
-    from rc6_shadow_runtime.daily_work import parked_expected, read_prior_safety
-    now = datetime.now(timezone.utc)
-    phase = workload_reason(now)
-    try:
-        expected = parked_expected(root, now)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_PARKED_CUSTODY_UNVERIFIED',
-                'learning_validated': False, 'source_freshness_renewed': False}
-    if expected is not None:
-        # Separate verified liveness from historical analytical publication.
-        # Reading stale CURRENT/status here would falsely renew a prior cut.
-        parked = observe_shadow_parked(root, worker, sha, tree, at=now)
-        verified = parked.get('state') == 'PARKED_NOT_DUE'
-        return {'state': 'PARKED_NOT_DUE' if verified else 'NO_VERIFICADO',
-                'parked': parked, 'learning_validated': False, 'source_freshness_renewed': False,
-                'prior_safety': read_prior_safety(root, now),
-                'idle': {'state': 'NOT_DUE', 'reason': expected},
-                'status': {'state': 'NOT_DUE', 'reason': expected},
-                'publication_window': {'state': 'NOT_DUE', 'reason': expected,
-                                       'open_cycle_samples': 0, 'open_cycle_p95_seconds': None,
-                                       'open_cycle_p95_state': 'NOT_DUE'},
-                'cold_queue': cold_queue(EvidenceFiles(root, payload_limit=131072), {})}
-    if phase not in {'OPEN_CAPTURE_ONLY', 'POSTCLOSE_ELIGIBLE'}:
-        return {'state': 'NO_VERIFICADO', 'reason': phase,
-                'learning_validated': False, 'source_freshness_renewed': False}
-    files = EvidenceFiles(root, payload_limit=131072)
-    result = {}
-    status = None
-    for name in ('idle', 'status'):
-        try:
-            row = files.read(name + '.json')
-        except (OSError, ValueError, AttributeError):
-            result[name] = {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_RECEIPT_READ_OR_DIGEST_UNVERIFIED'}
-            continue
-        if row is None:
-            result[name] = {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_RECEIPT_ABSENT'}
-            continue
-        if isinstance(row, dict) and row.get('real_routes') == 'NOT_CALLED' and type(row.get('real_orders_sent')) is int and row['real_orders_sent'] == 0:
-            clock = row.get('heartbeat_at') if name == 'idle' else row.get('as_of')
-            observed, started = instant(clock), instant(worker.get('started_at'))
-            current = bool(worker.get('pid_alive') and observed and started
-                           and started <= observed <= datetime.now(timezone.utc))
-            receipt = {'state': state(row.get('state') or row.get('status')) if current else 'NO_VERIFICADO',
-                       'at': timestamp(clock), 'age_s': age(clock), 'after_worker_start': current}
-            if not current:
-                receipt['reason'] = 'SHADOW_RECEIPT_NOT_FROM_CURRENT_WORKER'
-            timing = row.get('generation_timing')
-            if current and name == 'status':
-                status = row
-            if current and isinstance(timing, dict) and name == 'status':
-                receipt['compute_seconds'] = {key: timing[key] for key in ('poll_seconds', 'tick_seconds', 'tick_cpu_seconds')
-                                              if type(timing.get(key)) in (int, float) and math.isfinite(timing[key]) and timing[key] >= 0}
-            result[name] = receipt
-        else:
-            result[name] = {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_RECEIPT_SAFETY_CONTRACT_UNVERIFIED'}
-    result['publication_window'] = publication_window(files, worker, status, sha, tree)
-    result['cold_queue'] = cold_queue(files, result['publication_window'].get('last_generation', {}))
-    return result
-
-def cold_queue(files, generation):
-    from rc6_shadow_runtime.cold_audit import Directory
-
-    try:
-        with Directory(files) as directory:
-            queue = directory.read('queue.json')
-    except (OSError, ValueError):
-        queue = None
-    if not isinstance(queue, dict) or queue.get('state') not in {'PENDING', 'COMPLETE', 'FAILED'}:
-        return {'state': 'NO_VERIFICADO'}
-    matches = generation.get('cold_snapshot_id') is not None and generation['cold_snapshot_id'] == queue.get('snapshot_id')
-    return {'state': 'OBSERVED', 'queue_state': queue['state'], 'matches_current_generation': matches}
 
 def quote_provenance(value):
     if value in SOURCES:
@@ -446,7 +321,7 @@ def cold_metrics():
 
 def main():
     role, = sys.argv[1:]
-    assert role in ('observer', 'dashboard', 'shadow') and os.getenv('POROTA_RC6_MARKET_PROVIDER') == 'IOL_REST'
+    assert role in ('observer', 'dashboard') and os.getenv('POROTA_RC6_MARKET_PROVIDER') == 'IOL_REST'
     sha, tree = os.getenv('POROTA_BUILD_SHA'), os.getenv('POROTA_CANDIDATE_TREE_SHA')
     started_at, sample_start = datetime.now(timezone.utc), time.monotonic()
     first = cgroup()
@@ -465,12 +340,6 @@ def main():
         selector = controller.get('workers', {}).get('paper_operational_selector', {}) if controller.get('fresh_within_120s') else {}
         result['paper_operational_selection'] = paper_selection_metrics(
             artifact_root(HOT) / 'paper-operational-selection', selector, sha, tree, database=HOT)
-        if os.getenv(SHADOW_ISOLATED_ENV) != '1':
-            worker = controller.get('workers', {}).get('dynamic_shadow', {}) if controller.get('fresh_within_120s') else {}
-            result['dynamic_shadow'] = shadow_metrics(worker, sha, tree)
-    elif role == 'shadow':
-        worker = observe_shadow_process()
-        result.update({'worker': worker, 'dynamic_shadow': shadow_metrics(worker, sha, tree)})
     time.sleep(max(0.0, sample_start + 1 - time.monotonic()))
     last = cgroup()
     result['cgroup'] = last
@@ -516,9 +385,6 @@ def _host_capacity(manager):
 def _container_metrics(manager, current, role):
     started = time.perf_counter()
     try:
-        if role == "shadow":
-            state = manager.check_role(current, role)["State"]
-            require(state.get("Running") is True and not state.get("OOMKilled"), "SHADOW_PROCESS_STOPPED")
         raw = manager.docker.call("container", "exec", current["roles"][role], "timeout", "--kill-after=1s",
                                   "9s", "python", "-B", "-c", CONTAINER_PROBE, role, timeout=11)
         result = decode(raw)
@@ -527,19 +393,49 @@ def _container_metrics(manager, current, role):
                 "METRICS_CONTAINER_RELEASE_MISMATCH")
     except (RuntimeError, OSError, ValueError, TypeError):
         return {"state": "NO_VERIFICADO", "reason": "INSTALLED_CONTAINER_METRICS_UNAVAILABLE"}
-    return {"state": "OBSERVED", "container_id": current["roles"][role],
-            "container_exec_ms": round((time.perf_counter() - started) * 1000, 3), **result}
+    return {**result, "state": "OBSERVED", "container_id": current["roles"][role],
+            "container_exec_ms": round((time.perf_counter() - started) * 1000, 3)}
+
+
+def _numeric(value):
+    return type(value) is int or type(value) is float and math.isfinite(value)
+
+
+def role_resource_metrics_complete(containers, current):
+    """Verify bounded CPU/memory evidence for each exact installed PAPER role."""
+    roles = current.get("roles")
+    if (not isinstance(roles, dict) or set(roles) != set(ROLES)
+            or not isinstance(containers, dict) or set(containers) != set(ROLES)
+            or not all(current.get(key) for key in ("source_sha", "source_tree"))):
+        return False
+    for role in ROLES:
+        cid = roles[role]
+        proof = containers[role]
+        if (not isinstance(cid, str) or not cid or not isinstance(proof, dict)
+                or proof.get("state") != "OBSERVED" or proof.get("role") != role
+                or proof.get("container_id") != cid
+                or any(proof.get(key) != current[key] for key in ("source_sha", "source_tree"))):
+            return False
+        cgroup, window = proof.get("cgroup"), proof.get("sample_window")
+        if (not isinstance(cgroup, dict) or cgroup.get("state") != "OBSERVED"
+                or type(cgroup.get("memory_current")) is not int or cgroup["memory_current"] < 0
+                or not isinstance(window, dict) or window.get("state") != "OBSERVED"
+                or not _numeric(window.get("duration_s")) or window["duration_s"] <= 0
+                or not _numeric(window.get("cpu_cores_mean")) or window["cpu_cores_mean"] < 0):
+            return False
+    return len(set(roles.values())) == len(ROLES)
 
 
 def observe_runtime_metrics(manager, current):
     """Use the caller's verified rootless manager and shared release lock."""
     from rc6_backup_policy import backups_suspended
-    from scripts.porota_rootless_host import runtime_roles
+    from scripts.porota_rootless_host import runtime_roles, paper_only_runtime
 
     require(current.get("state") == "VALIDADO_RUNTIME" and current.get("market_provider") == "IOL_REST",
             "INSTALLED_IOL_RELEASE_REQUIRED")
     before = database_snapshot(manager.root / DB_RELATIVE)
     require(before == current.get("database"), "METRICS_DATABASE_IDENTITY_CHANGED")
+    require(paper_only_runtime(current), "PAPER_ONLY_RUNTIME_REQUIRED")
     roles = runtime_roles(current)
     with ThreadPoolExecutor(max_workers=len(roles)) as executor:
         probes = {role: executor.submit(_container_metrics, manager, current, role) for role in roles}
@@ -548,15 +444,12 @@ def observe_runtime_metrics(manager, current):
     after = database_snapshot(manager.root / DB_RELATIVE)
     require(after == before, "METRICS_DATABASE_IDENTITY_CHANGED")
     observer = containers["observer"]
-    if "shadow" in containers:
-        # Preserve the diagnostic field used by older readers. The actual
-        # worker identity and resource sample belong to the SHADOW container.
-        observer["dynamic_shadow"] = containers["shadow"].get("dynamic_shadow", {
-            "state": "NO_VERIFICADO", "reason": "SHADOW_CONTAINER_METRICS_UNAVAILABLE"})
     hot = observer.get("hot", {})
     require(hot.get("real_orders_sent") in (None, 0), "METRICS_REAL_ORDER_OBSERVED")
-    return {"schema": SCHEMA, "state": "OBSERVED" if observer["state"] == "OBSERVED" else "NO_VERIFICADO",
-            "reason": observer.get("reason"),
+    complete = role_resource_metrics_complete(containers, current)
+    return {"schema": SCHEMA, "state": "OBSERVED" if complete else "NO_VERIFICADO",
+            "reason": None if complete else "INSTALLED_ROLE_RESOURCE_METRICS_INCOMPLETE",
+            "scope": ROLE_RESOURCE_SCOPE, "operational_window_state": "NO_VERIFICADO",
             **{key: current[key] for key in ("source_sha", "source_tree", "image_id", "attempt")},
             "observed_at": datetime.now(timezone.utc).isoformat(), "provider_traffic_generated": 0,
             "read_only": True, "real_orders_sent": after["real_orders_sent"], "host_capacity": capacity,

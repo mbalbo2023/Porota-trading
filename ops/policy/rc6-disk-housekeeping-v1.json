@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "POROTA_TRADING_RC6",
-  "mode": "PAPER_SHADOW_ONLY",
+  "mode": "PAPER_ONLY",
   "disk": {
     "green_free_bytes": 7516192768,
     "auto_cleanup_below_bytes": 7516192768,
@@ -11,7 +11,7 @@
     "min_inode_free_percent": 10
   },
   "deploy": {
-    "canonical_workflow": ".github/workflows/porota-deploy-v2-promote.yml",
+    "canonical_workflow": ".github/workflows/porota-deploy-v2-promote-production.yml",
     "pretransfer_guard_required": true,
     "pretransfer_formula": {
       "image_tar_multiplier": 1,

@@ -9,14 +9,12 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
-import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_a726_postfailure_deep_ro as d
+from scripts import rc6_a726_postfailure_deep_ro as d
 
 
 R1 = "a" * 40

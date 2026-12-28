@@ -1,4 +1,4 @@
-"""Read-only SHADOW assessment of measured PPI capacity.
+"""Historical read-only assessment of measured PPI capacity.
 
 Benchmark hashes and review labels describe local evidence; they cannot prove
 provider-wide OPEN capacity or identify any other actual shared-account user.
@@ -14,8 +14,7 @@ import json
 import os
 from pathlib import Path
 
-from .capacity import safe_capacity
-from .common import digest, identity, number, stamp
+from .common import digest, number, stamp
 
 SCHEMA = "RC6_PPI_CAPACITY_RECOMMENDATION_V1"
 POLICY_SCHEMA = "RC6_DYNAMIC_CAPACITY_POLICY_V1"
@@ -82,7 +81,8 @@ def _sealed(payload, field="recommendation_digest"):
 
 
 def build_recommendation(report, *, policy=None, as_of=None):
-    """Create an immutable recommendation; never generate approval/config."""
+    """Historical offline recommendation; never generate approval/config."""
+    from .capacity import safe_capacity
     policy = validate_policy(policy or DEFAULT_POLICY)
     at = stamp(as_of or report.get("generated_at") or datetime.now(timezone.utc))
     result = {"schema": SCHEMA, "version": policy["version"], "status": "NO_VERIFICADO",
@@ -133,7 +133,7 @@ def resolve_capacity_policy(policy, recommendation=None, report=None, approval=N
         if policy["mode"] == "OFF":
             return result | {"status": "OFF_BASELINE"}
         if policy["mode"] == "SHADOW":
-            return result | {"status": "SHADOW_BASELINE", "reason_codes": ["EXPLICIT_APPROVAL_REQUIRED"]}
+            return result | {"mode": "OFF", "reason_codes": ["CAPACITY_RETIRED_MODE"]}
         if not recommendation or not report or not approval:
             raise ValueError("CAPACITY_APPROVAL_OR_EVIDENCE_MISSING")
         if recommendation.get("schema") != SCHEMA or not _sealed(recommendation):
@@ -191,7 +191,7 @@ class RuntimeCapacityController:
         self.database = Path(database) if database is not None else None
         self.environ = os.environ if environ is None else environ
         self.inputs = dict(policy=policy, report=report, recommendation=recommendation, approval=approval)
-        self.shadow = shadow
+        # Historical caller arguments are intentionally not a runtime input.
 
     @property
     def input_paths(self):
@@ -203,8 +203,8 @@ class RuntimeCapacityController:
     def protected_paths(self):
         paths = self.input_paths
         if self.database is not None:
-            from cg_paper_workspace import artifact_root
-            paths += [artifact_root(self.database) / "ppi-budget/global.sqlite"]
+            from rc6_workspace_identity_contract import artifact_root_for_path
+            paths += [artifact_root_for_path(self.database) / "ppi-budget/global.sqlite"]
         return paths
 
     @staticmethod
@@ -223,32 +223,19 @@ class RuntimeCapacityController:
             policy = deepcopy(policy)
             # Runtime feature configuration is explicit. No benchmark can edit it.
             policy["mode"] = self.environ.get("POROTA_DYNAMIC_CAPACITY_MODE", policy["mode"]).upper()
-            if policy["mode"] in {"OFF", "SHADOW"}:
+            if policy["mode"] == "OFF":
                 return self._fingerprinted(resolve_capacity_policy(policy, as_of=as_of))
-            values = {}
-            for key in ("report", "recommendation", "approval"):
-                value = self.inputs[key]
-                if value is None:
-                    path = self.environ.get("POROTA_CAPACITY_" + key.upper() + "_PATH")
-                    value = read_json(path) if path else None
-                values[key] = value
-            resolved = resolve_capacity_policy(policy, **values, as_of=as_of)
-            resolved["approval_digest"] = (values.get("approval") or {}).get("approval_digest")
-            if resolved["status"] == "APPROVED_DYNAMIC" and self.database is not None:
-                from rc6_ppi_global_budget import supervisable_position_count, exit_capacity_contract
-                # The EXIT reader inherits one absolute round deadline; a
-                # contended ledger snapshot must not outlive that bound.
-                opened = supervisable_position_count(self.database, deadline=deadline)
-                if opened is None:
-                    resolved.update(status="BASELINE_FAIL_CLOSED", production_limits_modified=False,
-                        reason_codes=["CAPACITY_OPENED_LEDGER_UNVERIFIED"])
-                else:
-                    exit_contract = exit_capacity_contract(resolved, opened_count=opened)
-                    resolved["exit_capacity"] = exit_contract
-                    if exit_contract["status"] != "READY":
-                        resolved.update(status="ACTIVATION_BLOCKED_EXIT_CAPACITY",
-                            production_limits_modified=False, reason_codes=exit_contract["reason_codes"])
-            return self._fingerprinted(resolved)
+            # Runtime must not open recommendation, approval or benchmark
+            # reports. Even a self-consistent local chain is not authority.
+            valid = validate_policy(policy)
+            state = self._fail_closed("CAPACITY_PROVENANCE_UNVERIFIED" if valid["mode"] == "APPROVED"
+                                      else "CAPACITY_RETIRED_MODE")
+            # Retain an attempted approved mode as a rejection coordinate:
+            # cold budget creation must fail closed, not bypass the arbiter.
+            if valid["mode"] == "APPROVED":
+                state["mode"] = "APPROVED"
+            state["configuration_fingerprint"] = runtime_policy_fingerprint(valid)
+            return self._fingerprinted(state)
         except (OSError, ValueError, KeyError, TypeError):
             return self._fail_closed("CAPACITY_INPUT_UNAVAILABLE_OR_INVALID")
 
@@ -258,81 +245,15 @@ class RuntimeCapacityController:
             "baseline_limits": deepcopy(DEFAULT_POLICY["baseline_limits"]),
             "production_limits_modified": False, "real_orders_sent": 0, "real_routes": "NOT_CALLED"})
 
-    def shadow_report(self):
-        if self.shadow is not None:
-            return self.shadow
-        path = self.environ.get("POROTA_CAPACITY_SHADOW_PATH")
-        if not path and self.database is not None:
-            from cg_paper_workspace import artifact_root
-            path = artifact_root(self.database) / "dynamic-shadow/latest.json.gz"
-        value = read_json(path, compressed=str(path).endswith(".gz"), limit=64 * 1024**2) if path else {}
-        if "payload" in value:
-            if value.get("digest") != digest(value["payload"]):
-                raise ValueError("CAPACITY_SHADOW_DIGEST_INVALID")
-            value = value["payload"]
-        return value
-
-    def validated_report(self, as_of=None, *, expected_fingerprint=None):
-        """Return the exact raw report pinned by a current approved state."""
-        before = self.state(as_of)
-        if (before["status"] != "APPROVED_DYNAMIC"
-                or expected_fingerprint and before["fingerprint"] != expected_fingerprint):
-            raise ValueError("CAPACITY_APPROVED_STATE_CHANGED")
-        value = self.inputs["report"]
-        if value is None:
-            value = read_json(self.environ["POROTA_CAPACITY_REPORT_PATH"])
-        expected = before["engine_profiles"]["SCALPING"]["capacity"]["evidence_digest"]
-        if (value.get("evidence_digest") != expected
-                or value.get("evidence_digest") != digest({k: v for k, v in value.items() if k != "evidence_digest"})
-                or self.state(as_of)["fingerprint"] != before["fingerprint"]):
-            raise ValueError("CAPACITY_APPROVED_REPORT_CHANGED")
-        return value
-
     def selection(self, engine, baseline, *, as_of=None, opened=(), shadow=None):
-        """Select exact full identities; this contains no signal/fill callback."""
-        at = stamp(as_of or datetime.now(timezone.utc))
-        state = self.state(at)
-        fallback = {"status": state["status"], "dynamic": False, "selected": list(baseline),
-            "limit": state["baseline_limits"][engine], "entry_identities": [],
-            "reason_codes": state["reason_codes"], "policy_state": state}
-        if state["status"] != "APPROVED_DYNAMIC":
-            return fallback
-        try:
-            report = shadow if shadow is not None else self.shadow_report()
-            profile = state["engine_profiles"][engine]
-            spec, cap = profile["profile"], profile["capacity"]
-            if (report.get("mode") != "SHADOW" or report.get("real_orders_sent") != 0
-                    or report.get("real_routes") != "NOT_CALLED"
-                    or not 0 <= (at - stamp(report["as_of"])).total_seconds() <= spec["hot_seconds"]
-                    or report.get("capacity_policy", {}).get("configuration_fingerprint") != state["configuration_fingerprint"]):
-                raise ValueError("CAPACITY_SHADOW_STATE_STALE_OR_INCOMPATIBLE")
-            plan = report["engines"][engine]
-            if (plan["capacity"].get("evidence_digest") != cap["evidence_digest"]
-                    or plan["capacity"].get("configuration_fingerprint") != cap["configuration_fingerprint"]
-                    or not plan.get("preopen_digest") or report.get("phase") != "OPEN"):
-                raise ValueError("CAPACITY_SHADOW_CONTRACT_MISMATCH")
-            rows = {tuple(r["identity"]): r for r in plan["telemetry"]}
-            opened = list(dict.fromkeys(map(tuple, opened)))
-            selected = list(dict.fromkeys(opened + list(map(tuple, plan["selected"]))))
-            # The planner retains opened priority on overflow. Actual sends
-            # still obey the arbiter; overflow never grants unmeasured traffic.
-            if any(len(k) != 5 or k not in rows for k in selected):
-                raise ValueError("CAPACITY_DYNAMIC_IDENTITY_INVALID")
-            selected = sorted(selected, key=lambda k: (k not in opened,
-                {"HOT": 0, "WARM": 1, "DISCOVERY": 2}.get(rows[k]["state"], 3),
-                -float(rows[k].get("tradeability_score") or 0), k))
-            selected = opened + [k for k in selected if k not in opened][:max(0, cap["safe_limit"] - len(opened))]
-            entry = [k for k in selected if rows[k]["state"] == "HOT"
-                and rows[k].get("signal_result") == "SAMPLES_READY"
-                and rows[k].get("pipeline", {}).get("TRADEABLE") is True]
-            return fallback | {"status": "APPROVED_DYNAMIC", "dynamic": True, "selected": selected,
-                "limit": cap["safe_limit"], "cadence_seconds": spec["hot_seconds"],
-                "entry_identities": entry, "rows": rows, "reason_codes": [],
-                "opened_priority": opened,
-                "deep_priority_authority": "STRATEGY_TRADEABILITY_CAPACITY", "family_quota": False}
-        except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
-            return fallback | {"status": "BASELINE_FAIL_CLOSED", "reason_codes": [
-                str(error) if str(error).startswith("CAPACITY_") else "CAPACITY_SHADOW_INPUT_INVALID"]}
+        """Historical compatibility projection: never reads or selects an experimental report."""
+        state = self.state(as_of)
+        # A synthetic or corrupt state cannot revive this retired feature.
+        if state.get("status") == "APPROVED_DYNAMIC":
+            state = self._fail_closed("CAPACITY_RETIRED_MODE")
+        return {"status": state["status"], "dynamic": False, "selected": list(baseline),
+                "limit": state["baseline_limits"][engine], "entry_identities": [],
+                "reason_codes": state["reason_codes"], "policy_state": state}
 
 
 def capacity_controller_from_environment(database=None):

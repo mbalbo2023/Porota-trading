@@ -222,7 +222,9 @@ def test_inyeccion_del_banner_es_idempotente(monkeypatch):
     assert second.count("id='porota-canonical-nav'") == 1
     assert ">Trading<" in second
     assert ">Scalping<" in second
-    assert ">Validación<" in second
+    assert ">Validación<" not in second
+    assert "href='/validacion'" not in second
+    assert second.count("href='/sistema'") == 1
     assert "Aprendizaje" in second
     assert "← Volver" not in second
     assert "↑ Ir al principio" in second
@@ -311,7 +313,9 @@ def test_portada_y_logs_tienen_documento_moderno_sin_menu_repetido(tmp_path, mon
         assert page.count("id='porota-paper-mode'") == 1
         assert page.count("href='/trading'") == 1
         assert page.count("href='/scalping'") == 1
-        assert page.count("href='/validacion'") == 1
+        assert page.count("href='/validacion'") == 0
+        assert page.count("href='/aprendizaje'") == 1
+        assert page.count("href='/sistema'") == 1
         assert "porota-paper-theme" in page
     assert "Gestión de logs" in bg_paper_dashboard.logs_page()
 

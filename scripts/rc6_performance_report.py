@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Export bounded evidence report without opening the trading database."""
+"""Export a bounded historical archive view to a new file, never runtime status."""
 import argparse
 import os
+import tempfile
 import sys
 from pathlib import Path
 
@@ -15,13 +16,28 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    if args.evidence.resolve() == args.out.resolve():
-        raise ValueError("REPORT_CANNOT_OVERWRITE_EVIDENCE")
+    if args.out.exists() or args.out.is_symlink():
+        raise ValueError("REPORT_OUTPUT_MUST_BE_NEW")
+    base, output = args.evidence.resolve(), args.out.resolve()
+    if output.parent == base.parent:
+        reserved = {base.name + suffix for suffix in ("-wal", "-shm", "-journal",
+                    ".segments.json", ".segments.lock", ".latest.json")}
+        if output.name in reserved or output.name.startswith(base.name + ".segment."):
+            raise ValueError("REPORT_CANNOT_OVERWRITE_ARCHIVE_COORDINATES")
     report = evidence_report(args.evidence)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    temporary = args.out.with_name(args.out.name+".tmp")
-    temporary.write_text(canonical(report)+"\n")
-    os.replace(temporary, args.out)
+    # Publish only to a new pathname; no archive, prior export, or concurrent
+    # output can be overwritten. The historical ledger is never modified.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                     dir=args.out.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(canonical(report)+"\n")
+            file.flush()
+            os.fsync(file.fileno())
+            os.link(temporary, args.out)
+        finally:
+            temporary.unlink(missing_ok=True)
     print(canonical({"mode": report["mode"], "selection": report["selection"],
                      "economic_edge_validated": False}))
 

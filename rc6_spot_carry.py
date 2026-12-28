@@ -10,10 +10,74 @@ import os
 
 import ak_byma_calendar as calendar
 from bs_instrument_contracts import aware_datetime, decimal_value
-from rc6_spot_horizon import TZ, _net_bid_mark
+from zoneinfo import ZoneInfo
+from rc6_performance.costs import smaller_leg_rebate
+
+TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 
 KEY = ("paper_id", "symbol", "asset_class", "market", "currency", "settlement", "opened_at", "entry_price")
 POLICY = "RISK_CHECKED_NEXT_SESSION"
+GAP_INPUT_SCHEMA = "rc6.carry-gap-inputs.v1"
+MAX_GAP_INPUTS = 512
+MAX_GAP_DECIMAL_DIGITS = 128
+MAX_GAP_DECIMAL_EXPONENT = 128
+
+
+def _freeze_gap_inputs(scenarios):
+    """Bounded copy of the net values already needed by the PAPER rule.
+
+    Never drop a PAPER scenario or evaluate an alternative decision here.
+    If the evidence budget is exceeded, keep the actual decision unchanged.
+    """
+    inputs = dict(schema=GAP_INPUT_SCHEMA, observed_sessions=len(scenarios))
+    if len(scenarios) > MAX_GAP_INPUTS or any(
+            not net.is_finite() or len(net.as_tuple().digits) > MAX_GAP_DECIMAL_DIGITS
+            or abs(net.as_tuple().exponent) > MAX_GAP_DECIMAL_EXPONENT for net in scenarios):
+        return dict(inputs, reason="CARRY_GAP_INPUT_BUDGET_EXCEEDED")
+    return dict(inputs, scenario_nets=[str(net) for net in scenarios])
+
+
+def _net_bid_mark(db, broker, p, q, at, *, intraday=True):
+    """Value one full, still unsold lot with the ledger's actual cost policy."""
+    import au_fee_schedule
+    from cc_spot_liquidity import available
+
+    qty = decimal_value(p["quantity"], "quantity", positive=True)
+    if Decimal(p.get("original_quantity", qty)) != qty or db.execute(
+            "SELECT 1 FROM paper_spot_sales WHERE paper_id=? LIMIT 1", (p["paper_id"],)).fetchone():
+        raise ValueError("PARTIAL_SALE")
+    depth = available(db, q, "SELL_SIMULATED", broker.participation)
+    if depth < qty:
+        raise ValueError("INSUFFICIENT_FULL_LOT_DEPTH")
+    factor = broker._position_multiplier(p)
+    step = decimal_value(json.loads(p["features_json"]).get("contract_quantity_step", 1),
+                         "quantity_step", positive=True)
+    if qty % step or (q.contract and (q.contract.quantity_step != step or
+            q.contract.cash_multiplier != factor or q.contract.key != (
+                q.symbol, q.asset_class, q.market, q.currency, q.settlement))):
+        raise ValueError("INCOMPATIBLE_CONTRACT")
+    grid = q.contract if q.contract and q.contract.price_tick is not None else broker._position_spot_grid(p)
+    sell = broker._spot_fill_price(q.bid, side="SELL", contract=grid, at=at)
+    entry = decimal_value(p["entry_price"], "entry", positive=True)
+    buy_notional, sell_notional = entry * qty * factor, sell * qty * factor
+    opened = aware_datetime(p["opened_at"])
+    same_day = intraday and opened.astimezone(TZ).date() == aware_datetime(at).astimezone(TZ).date()
+    terms = broker._position_versioned_cost_terms(p, connection=db)
+    if terms:
+        policy, eligible = terms
+        fee, _ = policy.sale_cost(buy_notional=buy_notional, sell_notional=sell_notional,
+                                  buy_quantity=qty, sell_quantity=qty, bought_at=opened,
+                                  decision_at=at, intraday_eligible=eligible and same_day)
+    else:
+        fee = broker._cost(sell * factor, qty, p["asset_class"], currency=p["currency"])
+        if (broker.intraday_fee_rebate and same_day and p["market"] == "BYMA"
+                and p["asset_class"] in au_fee_schedule.FAMILIAS_CON_BONIFICACION_INTRADIARIA):
+            full = broker._leg_rate(p["asset_class"], currency=p["currency"])
+            low = broker._leg_rate(p["asset_class"], currency=p["currency"], rebated=True)
+            fee = max(Decimal(0), fee - smaller_leg_rebate(buy_notional, sell_notional, full, low, rounded=True))
+    net = sell_notional - buy_notional - decimal_value(p["entry_cost"], "entry_fee", nonnegative=True) - fee
+    return {"available_depth": str(depth), "quantity": str(qty), "sell_mark": str(sell),
+            "exit_cost": str(fee), "net_mark": str(net), "bid_return": str((q.bid - entry) / entry)}
 
 
 def _next_day(day):
@@ -283,18 +347,7 @@ def _risk(db, broker, p, q, at, receipt, gaps):
     receipt.update(reference_net=reference["net_mark"], immediate_exit_net=same_day["net_mark"],
                    mark=reference, modeled_gap_net_mean=str(mean), gap_downside=str(stress),
                    net_advantage_after_stress=str(advantage), bid=str(q.bid), book_at=q.book_at)
-    sensitivity = {"mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
-                   "flat_gap_minus_immediate": str(Decimal(reference["net_mark"]) - Decimal(same_day["net_mark"])),
-                   "observed_sessions": len(scenarios), "decision": "NO_VERIFICADO"}
-    if len(scenarios) >= 2:
-        # Omitting the best session minimizes the mean and retains the
-        # largest observed downside. Do not promote this test to PAPER.
-        lower_mean = (sum(scenarios) - max(scenarios)) / (len(scenarios) - 1)
-        lower_edge = lower_mean - Decimal(same_day["net_mark"]) - stress
-        sensitivity.update(leave_one_session_out_min_net=str(lower_mean),
-                           leave_one_session_out_min_advantage=str(lower_edge),
-                           decision="CARRY" if min(lower_mean, lower_edge) > 0 else "EXIT")
-    receipt["gap_sensitivity"] = sensitivity
+    receipt["gap_inputs"] = _freeze_gap_inputs(scenarios)
     if advantage <= 0 or mean <= 0:
         raise ValueError("CARRY_NET_AFTER_GAP_INSUFFICIENT")
     _reserve(db, broker, p, q, at, receipt, reference, min(scenarios))

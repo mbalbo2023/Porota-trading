@@ -344,6 +344,7 @@ class ProductRootlessContextTests(TestCase):
         "source_sha": self.source_sha, "source_tree": self.tree_sha,
         "image_id": self.image, "daemon_id": "private-daemon-1",
         "attempt": "43758003307-1", "roles": self.cids,
+        "runtime_topology": "PAPER_ONLY_V1", "market_provider": "IOL_REST",
         "health": {"orders_guard": "BLOCKED"}, "private": "never-print-secret"}
     self.write_current()
     self.calls = []
@@ -391,7 +392,8 @@ class ProductRootlessContextTests(TestCase):
             "HostConfig": {"ReadonlyRootfs": True, "Privileged": False,
                 "CapDrop": ["ALL"], "CapAdd": [], "SecurityOpt": ["no-new-privileges:true"],
                 "NetworkMode": "porota-rc6-private", "PidMode": "",
-                "Memory": 1024 ** 3, "NanoCpus": 10 ** 9, "PidsLimit": 256,
+                "Memory": 0, "NanoCpus": 0, "CpuQuota": 0, "Init": True,
+                "CpuShares": {"observer": 1024, "dashboard": 512}[role], "PidsLimit": 256,
                 "Tmpfs": {"/tmp": "rw,noexec,nosuid,size=128m",
                           "/home/botuser/.cache": "rw,noexec,nosuid,size=64m",
                           "/home/botuser/.config": "rw,noexec,nosuid,size=16m"},
@@ -401,8 +403,8 @@ class ProductRootlessContextTests(TestCase):
                          "Source": "/opt/porota-trading/data", "RW": True},
                         {"Type": "bind", "Destination": "/app/operator",
                          "Source": str(self.home / ".config/porota-rc6/operator"), "RW": False}]
-                      + ([{"Type": "bind", "Destination": "/run/secrets/ppi_production.json",
-                           "Source": "/opt/porota-trading/.secrets/ppi_production.json", "RW": False}]
+                      + ([{"Type": "bind", "Destination": "/run/secrets/rc6_iol_rest.env",
+                           "Source": str(self.state / "attempts" / self.current["attempt"] / "iol-rest.env"), "RW": False}]
                          if role == "observer" else []) +
                       [{"Type": "tmpfs", "Destination": destination, "RW": True}
                        for destination in ("/tmp", "/home/botuser/.cache", "/home/botuser/.config")],
@@ -416,21 +418,11 @@ class ProductRootlessContextTests(TestCase):
                                "PAPER_V17_DB_PATH=/app/data/paper_v17/observer_v17.db",
                                "DASHBOARD_OPERATION_MODE=PRODUCTION_PAPER",
                                "EXECUTION_MODE=SIMULATION", "REAL_ORDER_CAPABILITY=BLOCKED",
-                               "TOKEN=never-print-secret"]}}]
-        if self.current.get("shadow_isolated") is True:
-            item = payload[0]
-            config = item["Config"]
-            config["Env"].append("POROTA_RC6_MARKET_PROVIDER=IOL_REST")
-            item["HostConfig"].update(Init=True, Memory=0, NanoCpus=0, CpuQuota=0,
-                                      CpuShares={"observer": 1024, "dashboard": 512, "shadow": 256}[role])
-            if role == "observer":
-                config["Env"].extend(("POROTA_RC6_SHADOW_ISOLATED=1",
-                                      "POROTA_IOL_REST_CONFIG=/run/secrets/rc6_iol_rest.env"))
-                item["Mounts"][2].update(Destination="/run/secrets/rc6_iol_rest.env",
-                    Source=str(self.state / "attempts" / self.current["attempt"] / "iol-rest.env"))
-            elif role == "shadow":
-                config["Cmd"] = ["python", "bv_paper_runtime.py", "--dynamic-shadow-worker"]
-                item["HostConfig"]["NetworkMode"] = "none"
+                               "TOKEN=never-print-secret", "POROTA_RC6_MARKET_PROVIDER=IOL_REST",
+                               "POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT=/app/data/evidence/ppi_history_exact_v1",
+                               "POROTA_ARCHIVE_HISTORY_STORAGE_MODE=EXTERNAL_EXACT_V1"]}}]
+        if role == "observer":
+            payload[0]["Config"]["Env"].append("POROTA_IOL_REST_CONFIG=/run/secrets/rc6_iol_rest.env")
     else:
         self.fail("Unexpected or mutating Docker command: " + repr(command))
     return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="never-print-secret")
@@ -520,29 +512,39 @@ class ProductRootlessContextTests(TestCase):
         self.context()
     self.assertEqual(self.calls, [])
 
- def test_isolated_iol_release_requires_and_checks_shadow(self):
-    self.current.update(shadow_isolated=True, market_provider="IOL_REST")
-    self.write_current()
-    with self.assertRaisesRegex(ValueError, "ROOTLESS_CURRENT_RELEASE_UNVERIFIED"):
-        self.context()
-    self.assertEqual(self.calls, [])
-
-    self.cids["shadow"] = "3" * 64
+ def test_retired_topology_is_never_current_dashboard_authority(self):
+    original = dict(self.current)
+    for changes in ({"runtime_topology": None}, {"shadow_isolated": False},
+                    {"shadow_isolated": True}, {"market_provider": "PPI"},
+                    {"roles": {**self.cids, "shadow": "3" * 64}}):
+        with self.subTest(changes=changes):
+            self.current = {**original, **changes}
+            self.write_current()
+            with self.assertRaisesRegex(ValueError, "ROOTLESS_CURRENT_RELEASE_UNVERIFIED"):
+                self.context()
+            self.assertEqual(self.calls, [])
+    self.current = original
     self.write_current()
     self.assertEqual(self.context().roles, self.cids)
-    self.assertEqual([call[5] for call in self.calls[1:]], list(self.cids.values()))
 
+ def test_retired_role_command_or_environment_never_validates_current_receipt(self):
     original = self.run_command
-    def shadow_network_enabled(command, **kwargs):
-        response = original(command, **kwargs)
-        if tuple(command)[3:6] == ("container", "inspect", self.cids["shadow"]):
-            rows = json.loads(response.stdout)
-            rows[0]["HostConfig"]["NetworkMode"] = "bridge"
-            response.stdout = json.dumps(rows)
-        return response
-    with patch.object(self, "run_command", side_effect=shadow_network_enabled):
-        with self.assertRaisesRegex(ValueError, "ROOTLESS_ROLE_ISOLATION_CHANGED"):
-            self.context()
+    for old in ("--dynamic-shadow-worker", "POROTA_RC6_SHADOW_ISOLATED=0",
+                "POROTA_SHADOW_DEFERRED_LEARNING=0", "POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE=0"):
+        self.calls.clear()
+        def tampered(command, **kwargs):
+            response = original(command, **kwargs)
+            if tuple(command)[3:5] == ("container", "inspect") and command[5] == self.cids["observer"]:
+                rows = json.loads(response.stdout)
+                if old.startswith("--"):
+                    rows[0]["Config"]["Cmd"].append(old)
+                else:
+                    rows[0]["Config"]["Env"].append(old)
+                response.stdout = json.dumps(rows)
+            return response
+        with self.subTest(old=old), patch.object(self, "run_command", side_effect=tampered):
+            with self.assertRaisesRegex(ValueError, "ROOTLESS_ROLE_IDENTITY_CHANGED"):
+                self.context()
 
  def test_private_socket_must_be_owner_owned_without_world_access(self):
     for mode, owner in ((0o666, 1000), (0o660, 1001)):
@@ -578,7 +580,7 @@ class ProductRootlessContextTests(TestCase):
     original = self.run_command
     for change in ("ReadonlyRootfs", "Privileged", "CapDrop", "CapAdd",
                    "SecurityOpt", "NetworkMode", "PidMode", "Memory",
-                   "NanoCpus", "PidsLimit", "Mounts", "PortBindings"):
+                   "NanoCpus", "CpuShares", "Init", "PidsLimit", "Mounts", "PortBindings"):
         self.calls.clear()
         def tampered(command, **kwargs):
             response = original(command, **kwargs)
@@ -594,12 +596,14 @@ class ProductRootlessContextTests(TestCase):
                 if change == "SecurityOpt": host["SecurityOpt"] = []
                 if change == "NetworkMode": host["NetworkMode"] = "host"
                 if change == "PidMode": host["PidMode"] = "host"
-                if change == "Memory": host["Memory"] = 0
-                if change == "NanoCpus": host["NanoCpus"] = 0
+                if change == "Memory": host["Memory"] = 1024**3
+                if change == "NanoCpus": host["NanoCpus"] = 10**9
+                if change == "CpuShares": host["CpuShares"] = 100
+                if change == "Init": host["Init"] = False
                 if change == "PidsLimit": host["PidsLimit"] = 0
                 if change == "Mounts" and role == "observer":
                     next(m for m in row["Mounts"]
-                         if m["Destination"] == "/run/secrets/ppi_production.json")["RW"] = True
+                         if m["Destination"] == "/run/secrets/rc6_iol_rest.env")["RW"] = True
                 if change == "PortBindings" and role == "dashboard":
                     host["PortBindings"]["8000/tcp"][0]["HostIp"] = "0.0.0.0"
                 response.stdout = json.dumps(payload)
@@ -653,7 +657,8 @@ class ProductRootlessContextTests(TestCase):
     original = self.run_command
     for injected in (("UNRELATED_FLAG=one", "UNRELATED_FLAG=two"),
                      ("invalid-lowercase=value",), ("ENV_WITHOUT_EQUALS",),
-                     ("CONTROL=hidden\x00byte",)):
+                     ("CONTROL=hidden\x00byte",), ("PPI_TOKEN=retired",), ("IOL_USERNAME=untrusted",),
+                     ("POROTA_ARCHIVE_HISTORY_OTHER=unknown",)):
         self.calls.clear()
         def tampered(command, **kwargs):
             response = original(command, **kwargs)

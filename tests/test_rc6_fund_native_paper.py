@@ -139,7 +139,7 @@ def test_nav_attempt_duplicate_success_does_not_displace_symbols_from_a_full_tic
     store = PaperStore(str(tmp_path / "paper.db"))
     lifecycle.FamilyPaperExecutor(store)
     monkeypatch.setattr(operator, "OPERATOR_DIR_RUNTIME", tmp_path / "missing")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     at = datetime.fromisoformat("2026-12-12T12:00:00.123456-03:00")
     assets, histories, reads = {}, {}, {}
     for i in range(64):
@@ -177,7 +177,7 @@ def native(tmp_path, monkeypatch):
     monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "1000000")
     monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.001")
     store = PaperStore(str(tmp_path / "native-paper.db"))
@@ -1572,7 +1572,7 @@ def test_treasury_explains_native_window_without_placing_a_subscription(tmp_path
     monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     monkeypatch.setattr(lifecycle, "_now", at.isoformat)
     monkeypatch.setattr("be_paper_engine.now_iso", at.isoformat)
     ref = dict(schema="rc6-iol-family-reference-v1", source="IOL_REST",

@@ -129,12 +129,12 @@ def _contract_block(key, record, now, parents, underlying, debt_input, *, option
         from rc6_ppi_option_contract_policy import PPI_OPTION_UNDERLYING_SETTLEMENT
         parent = iol_underlying_identity(underlying, parents.get(underlying, ()))
         if not parent or parent[4] != PPI_OPTION_UNDERLYING_SETTLEMENT:
-            return ("OPTION_UNDERLYING_T1_SHADOW_ONLY" if parent else "OPTION_PARENT_UNVERIFIED",
+            return ("OPTION_UNDERLYING_T1_NO_ENTRY_AUTHORITY" if parent else "OPTION_PARENT_UNVERIFIED",
                     "IMMEDIATE_UNDERLYING_CONTRACT")
     if key[1] in {"BONOS", "LETRAS", "OBLIGACIONES"}:
         from rc6_fixed_income_paper_model import nominal_terms
         if key[3] in {"USD_MEP", "USD_CCL", "USD"}:
-            return "FI_SHADOW_NATIVE_QUOTE_ONLY", "FLOWS_AND_COSTS_IN_CONTRACT_CURRENCY"
+            return "FI_MODEL_NATIVE_QUOTE_ONLY", "FLOWS_AND_COSTS_IN_CONTRACT_CURRENCY"
         if debt_input is None:
             return "FI_MODEL_REFERENCE_UNAVAILABLE", "ISSUER_TERMS"
         try:

@@ -343,15 +343,12 @@ def test_dlr_exit_veto_never_scores_optional_signal(runtime_receipts, monkeypatc
     with store.connect() as db:
         db.execute("UPDATE paper_exit_reader_state SET state='DEGRADED'")
     monkeypatch.setattr(broker, "_future_score", lambda *a, **kw: pytest.fail("optional score under EXIT veto"))
-    import rc6_exit_signal_shadow
-    monkeypatch.setattr(rc6_exit_signal_shadow, "observe", lambda *a, **kw: pytest.fail("inline learning"))
     broker.on_quote(quote)
     with store.connect() as db:
         row = db.execute("SELECT action,reason,features_json FROM paper_decisions").fetchone()
         assert tuple(row[:2]) == ("HOLD", "EXIT_READER_UNAVAILABLE")
         data = json.loads(row[2])
-        assert data["exit_signal_shadow"]["state"] == "NO_VERIFICADO"
-        assert "signal" not in data["exit_signal_shadow"]
+        assert "exit_signal_shadow" not in data and "candidate" not in data
         assert data["exit_admission"]["reader_state"] == "DEGRADED"
         assert not db.execute("SELECT 1 FROM paper_future_positions").fetchone()
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0

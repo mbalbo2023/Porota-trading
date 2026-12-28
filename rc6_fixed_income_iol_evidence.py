@@ -164,7 +164,7 @@ def iol_book_contract_units(book, contract):
     if "units_per_lot" in asset:
         observed = _observed_units(asset["units_per_lot"])
         if contract is None or observed * contract.cash_multiplier != 1:
-            raise ValueError("FI_SHADOW_LOT_MISMATCH")
+            raise ValueError("FI_MODEL_LOT_MISMATCH")
 
 
 def iol_quote_book_fields(quote, identity, *, consumer):

@@ -1,6 +1,6 @@
 """Regressions use novel instruments and dates. Never use a price allowlist."""
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from itertools import permutations
 import sqlite3
 
@@ -259,8 +259,11 @@ def test_nyse_reports_session_in_new_york_even_when_art_has_changed_day():
     assert eod._valid_capture(c, target, str(DAY), at)
     with pytest.raises(ValueError):
         eod.market_capture(asset, dict(raw, bars=[dict(row, date=str(at.date()))]), DAY, received_at=at)
-    with pytest.raises(ValueError):
-        eod.latest_complete_session(at.replace(year=2027, month=1, day=2), "NYSE")
+    # 2027 US regular equities now have an independently reviewed calendar.
+    # The previous US business day can be in the already audited 2026 year.
+    assert eod.latest_complete_session(at.replace(year=2027, month=1, day=2), "NYSE") == date(2026, 12, 31)
+    with pytest.raises(ValueError, match="IOL_EOD_CALENDAR_UNVERIFIED"):
+        eod.latest_complete_session(at.replace(year=2028, month=1, day=2), "NYSE")
 
 
 @pytest.mark.parametrize("where", ["row", "response"])

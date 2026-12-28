@@ -7,7 +7,6 @@ import pytest
 
 import be_paper_engine as engine
 import bf_production_paper_observer as scanner
-import iol_shadow_decision_input_rc6 as shadow_input
 import rc6_paper_admission_gate as admission
 
 from be_paper_engine import PaperBroker, PaperStore, Quote
@@ -57,13 +56,10 @@ def test_paused_broker_retains_one_causal_hold_and_rearm_can_evaluate_same_minut
     orig = engine._decision_evidence_payload
 
     def counted(*args, **kwargs):
-        calls.append(kwargs["include_iol"])
+        calls.append(1)
         return orig(*args, **kwargs)
 
     monkeypatch.setattr(engine, "_decision_evidence_payload", counted)
-    shadow_calls = []
-    monkeypatch.setattr(shadow_input, "read_for_decision",
-                        lambda symbol: shadow_calls.append(symbol) or {})
     store = PaperStore(str(tmp_path / "paper.db"))
     broker = PaperBroker(store, clock_fn=lambda: AT + timedelta(seconds=3))
     q = quote()
@@ -77,7 +73,7 @@ def test_paused_broker_retains_one_causal_hold_and_rearm_can_evaluate_same_minut
     broker.on_quote(q, **options(), scanner_receipt=duplicate)
     assert first["decision_state"] == "RECORDED"
     assert duplicate["decision_state"] == "NO_NEW_DECISION"
-    assert calls == [False] and shadow_calls == []
+    assert calls == [1]
     with store.connect() as db:
         rows = db.execute("SELECT payload_json FROM decision_evidence_snapshots").fetchall()
         assert len(rows) == 1
@@ -86,7 +82,7 @@ def test_paused_broker_retains_one_causal_hold_and_rearm_can_evaluate_same_minut
         assert evidence["decision"]["reason"] == PAUSE
         assert evidence["quote_used"]["observed_at"] == q.observed_at
         assert evidence["inputs_used"]["entry_gate_trace"]["first_veto"] == PAUSE
-        assert evidence["inputs_used"]["iol"]["state"] == "NOT_CAPTURED"
+        assert "iol" not in evidence["inputs_used"]
         assert evidence["signal_at"] is None
         assert not db.execute("SELECT * FROM paper_fills").fetchall()
     monkeypatch.setattr(admission, "operator_pause_reason", lambda _: "")
@@ -98,7 +94,7 @@ def test_paused_broker_retains_one_causal_hold_and_rearm_can_evaluate_same_minut
     assert signal_calls == [q]
     assert resumed["decision_state"] == "RECORDED"
     assert resumed["decision_key"] != first["decision_key"]
-    assert shadow_calls == [q.symbol]
+    assert calls == [1, 1]
 
 
 def test_paused_quote_still_runs_exit_first(tmp_path, monkeypatch):

@@ -65,7 +65,7 @@ def _synthetic_broker(tmp_path, monkeypatch, stamp, *, effective_runtime=True,
     store.add_quote(quote)
     broker = PaperBroker(
         store, clock_fn=lambda: stamp, session_policy=session_policy,
-        require_supervisor=False, ai_mode="OFF", economics_mode="SHADOW",
+        require_supervisor=False, ai_mode="OFF", economics_mode="REPORT_ONLY",
         admission_guard=gate.paper_admission_guard)
     # A local stand-in for the T-10 receipt.  No real operational GO or PPI data.
     monkeypatch.setattr(gate, "admission_status", lambda: (True, ""))

@@ -1,4 +1,4 @@
-"""Global ledger inventory, sector blocks and SHADOW allocation have distinct meaning."""
+"""Global ledger inventory, sector blocks and selector allocation have distinct meaning."""
 import os
 import sqlite3
 import tempfile
@@ -11,7 +11,7 @@ from unittest.mock import patch
 from rc6_trader_dashboard.capacity import (current_position_capacity, sector_capacity_context,
     _position_capacity_panel, _sector_capacity_panel)
 from rc6_trader_dashboard.components import table
-from rc6_trader_dashboard.datasets import selection_count, shadow_rows
+from rc6_trader_dashboard.datasets import selection_count, selection_rows
 from rc6_trader_dashboard.projection import Store
 from rc6_trader_dashboard.view_common import capacity_columns, CAPACITY_DETAIL
 
@@ -144,6 +144,53 @@ class CurrentCapacityTests(TestCase):
             self.assertEqual(row["limit"], 2)
             self.assertNotIn("total_blocks", row)
 
+    def test_retired_sector_authority_from_producer_never_becomes_current_limit(self):
+        with Store(self.path, now=AT) as store:
+            p = self.projection(store)
+            # A stale/alternate producer returning the retired value must not
+            # be accepted by this independent display boundary.
+            with patch("ck_policy_gate_hf6.active_policies", return_value={
+                    "sector_concentration": "SHADOW", "sector_limit": 2}):
+                row = sector_capacity_context(p)
+                self.assertNotIn("authority", row)
+                self.assertNotIn("limit", row)
+                self.assertEqual(row["total_blocks"], 56)
+                self.assertEqual(row["blocks"], {"SOBERANO_ARGENTINA": 56})
+                panel = _sector_capacity_panel(p)
+                self.assertIn("Sin configuración sectorial acreditada", panel)
+                self.assertNotIn("Autoridad de la política: SHADOW", panel)
+                self.assertIn("SOBERANO ARGENTINA: 56", panel)
+            self.assertEqual(store.connection.total_changes, 0)
+
+    def test_retired_sector_configuration_does_not_suppress_factual_history(self):
+        with Store(self.path, now=AT) as store:
+            p = self.projection(store)
+            with patch.dict(os.environ, {"PAPER_SECTOR_CONCENTRATION_POLICY": "SHADOW"}):
+                # The real policy parser rejects this retired value. Its
+                # current-config failure cannot erase the independent SQL fact.
+                row = sector_capacity_context(p)
+                self.assertNotIn("authority", row)
+                self.assertNotIn("limit", row)
+                self.assertEqual(row["total_blocks"], 56)
+                self.assertEqual(row["blocks"], {"SOBERANO_ARGENTINA": 56})
+                self.assertIn("SOBERANO ARGENTINA: 56", _sector_capacity_panel(p))
+            self.assertEqual(store.connection.total_changes, 0)
+
+    def test_current_sector_authorities_and_off_preserve_existing_display(self):
+        with Store(self.path, now=AT) as store:
+            p = self.projection(store)
+            for authority in ("BINDING", "OBSERVATION_ONLY", "ALERT_ONLY", "OFF"):
+                with self.subTest(authority=authority), patch.dict(
+                        os.environ, {"PAPER_SECTOR_CONCENTRATION_POLICY": authority}):
+                    row = sector_capacity_context(p)
+                    self.assertEqual(row["total_blocks"], 56)
+                    if authority == "OFF":
+                        self.assertNotIn("authority", row)
+                        self.assertNotIn("limit", row)
+                    else:
+                        self.assertEqual((row["authority"], row["limit"]), (authority, 2))
+            self.assertEqual(store.connection.total_changes, 0)
+
     def test_verified_zero_is_separate_from_missing(self):
         with sqlite3.connect(self.path) as c:
             c.execute("DELETE FROM paper_positions")
@@ -164,7 +211,7 @@ class CurrentCapacityTests(TestCase):
         report = {"as_of":AT.isoformat(), "engines":{"EQUITY_SPOT":plan, "SCALPING":plan}}
         p = SimpleNamespace(market_provider="IOL_REST", now=AT, offset=0,
             paper_selection={"state":"PAPER_OPERATIONAL_SELECTION", "report":report})
-        page=shadow_rows(p, "capacity")
+        page=selection_rows(p, "capacity")
         self.assertEqual([(row["safe_capacity"],row["selection_count"]) for row in page.rows],[(1,0),(1,0)])
         columns = capacity_columns(p)
         self.assertEqual([col.key for col in columns[:3]], ["engine", "safe_capacity", "selection_count"])

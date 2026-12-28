@@ -41,13 +41,13 @@ Si corrige un incidente: ERROR → RCA → FIX → GUARD → TEST/CI/PREFLIGHT �
 EVIDENCIA; enlazar la causa demostrada, la regresión permanente y su resultado
 exacto. Con causa o prueba pendiente, declarar NO_VERIFICADO y el próximo paso.
 
-Se mantienen PAPER/SHADOW ONLY, PRODUCTION_PAPER / SIMULATION, bloqueo de órdenes
+Se mantienen PAPER ONLY, PRODUCTION_PAPER / SIMULATION, bloqueo de órdenes
 reales y FIX-FORWARD. PPI y PPI Watch están retirados del alcance operativo;
 no reactivar rutas/credenciales legacy. IOL REST es fuente operativa; preservar
 nomenclatura histórica como compatibilidad, no como autoridad. Toda acción
 sobre el host exige DEPLOY_OWNER exclusivo y el flujo autorizado. Los valores
 observados de runtime requieren evidencia actual; esta plantilla no los certifica.
 Mercado cerrado no veta deploy técnico 24×7, pero identidad contenedor/controlador,
-manifest, PAPER/0 y health siguen bloqueantes. Current/Book frescos de la próxima
-rueda: registrar instrumento, owner, plazo y Acción de QA; no promover a READY
-por ausencia de datos. `NO_VERIFICADO` no es cierre ni licencia para inventar PASS.
+manifest, PAPER/0 y health siguen bloqueantes. Cotización/libro nativos de IOL
+disponibles para la próxima rueda: registrar instrumento, owner, plazo y Acción
+de QA; no promover a READY por ausencia de datos ni reactivar Current/Book PPI. `NO_VERIFICADO` no es cierre ni licencia para inventar PASS.

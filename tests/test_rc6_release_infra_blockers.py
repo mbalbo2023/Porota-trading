@@ -1,7 +1,7 @@
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-DEPLOY = (REPO / ".github" / "workflows" / "porota-deploy-v2-promote.yml").read_text(encoding="utf-8")
+DEPLOY = (REPO / ".github" / "workflows" / "porota-deploy-v2-promote-production.yml").read_text(encoding="utf-8")
 
 
 def test_provisional_runtime_provenance_is_written_before_long_validation():

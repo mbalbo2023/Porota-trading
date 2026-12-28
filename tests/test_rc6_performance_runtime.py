@@ -7,10 +7,9 @@ import pytest
 
 from be_paper_engine import D, PaperBroker, PaperStore, Quote
 from rc6_performance import lineage
-from rc6_performance.capture import BoundedCapture, EvidenceStore
 from rc6_performance.costs import ledger_leg_cost, price_sensitivity_fees, smaller_leg_rebate
 from rc6_performance.metrics import decision_funnel
-from rc6_performance.report import evidence_report
+from rc6_performance.costs import realized_round_trip_cost
 from rc6_performance.scanner import sampling_plan
 
 AT = datetime(2026, 9, 1, 14, tzinfo=timezone.utc)
@@ -38,9 +37,6 @@ def test_native_decision_precedes_intent_and_committed_fill(tmp_path, monkeypatc
     monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
     monkeypatch.setenv("PAPER_HISTORICAL_CANDLE_SHADOW", "OFF")
     store = PaperStore(str(tmp_path/"paper.db"))
-    evidence = EvidenceStore(tmp_path/"evidence.db")
-    capture = BoundedCapture(store.path, evidence)
-    capture.read_batch()
     tick = [AT + timedelta(seconds=1)]
     def clock():
         tick[0] += timedelta(microseconds=100)
@@ -79,11 +75,12 @@ def test_native_decision_precedes_intent_and_committed_fill(tmp_path, monkeypatc
     position = store.open_positions()[0]
     tick[0] = AT + timedelta(minutes=1)
     assert broker._close(position, quote("110", tick[0]), "TEST")
-    capture.read_batch()
-    joined = evidence_report(evidence.path)["funnel"]["lineage"][0]
-    assert joined["exit_pnl_status"] == "LEDGER_RECONCILED"
-    assert joined["closed_at"] and joined["first_exit_fill_at"]
-    assert joined["realized_pnl"]["currency"] == "ARS"
+    closed, = store.recent_closed()
+    with store.connect() as db:
+        fills = [dict(fill) for fill in db.execute("SELECT * FROM paper_fills WHERE paper_id=? ORDER BY id", (closed["paper_id"],))]
+    realized = realized_round_trip_cost(closed, fills)
+    assert realized["reconciled"] and realized["currency"] == "ARS"
+    assert closed["closed_at"] and any(f["side"] == "SELL_SIMULATED" and f["filled_at"] for f in fills)
 
 
 def test_event_time_simulation_never_fabricates_native_clock(tmp_path):

@@ -1,0 +1,331 @@
+{
+  "schema": "RC6_PERFORMANCE_RETIREMENT_SOURCE_CUSTODY_V1",
+  "source_commit": "01393f965031fcc9a2ad9479382a5a1b97bae50a",
+  "base_collection_count": 124,
+  "retired_nodeid_count": 63,
+  "retained_nodeid_count": 61,
+  "new_reader_nodeid_count": 5,
+  "new_reader_nodeids": [
+    "tests/test_rc6_performance_report.py::test_archive_cli_creates_only_new_report_and_never_overwrites_archive",
+    "tests/test_rc6_performance_report.py::test_archive_cli_does_not_create_reserved_sidecars",
+    "tests/test_rc6_performance_report.py::test_immutable_snapshot_inner_digest_cannot_be_replaced_with_valid_outer_hash",
+    "tests/test_rc6_performance_report.py::test_reader_rejects_native_or_arbitrary_tables_not_archive",
+    "tests/test_rc6_performance_report.py::test_recorded_scanner_provenance_stays_historical_and_cursor_gap_fails_closed"
+  ],
+  "source_files": [
+    {
+      "path": "rc6_performance/__init__.py",
+      "source_git_blob": "c8daa8b238889b495f3508175f5f5e2ede43a816",
+      "source_sha256": "757583db2cda67974f105c406fedb016b279fb7589e3c207bd09ca765899ce04",
+      "runtime_successor": "READ_ONLY_OR_COUNTERFACTUAL_V2"
+    },
+    {
+      "path": "rc6_performance/capture.py",
+      "source_git_blob": "77b9f873013ecf5cc43c97f716e00d5627fefc27",
+      "source_sha256": "eb9b5ebeb0c5518f7f19ff7c056d2900c187ec8a0273c2cc61963de11a48bfbd",
+      "runtime_successor": "NONE"
+    },
+    {
+      "path": "rc6_performance/segments.py",
+      "source_git_blob": "86737bc57b4678615ef1d3c1bb89e9ed56a8dc3c",
+      "source_sha256": "052573a7cc4e9b02f961153ece1d8bcb7bdc7c230fc50a4ab28b14ccb14f4c3c",
+      "runtime_successor": "READ_ONLY_OR_COUNTERFACTUAL_V2"
+    },
+    {
+      "path": "rc6_performance/report.py",
+      "source_git_blob": "4a19f58cb189237e61fda1184efc3a9fb06ba665",
+      "source_sha256": "a584da9a829d14152f3adb73f70d9756c2ce17c527968055bc9d26e339098803",
+      "runtime_successor": "READ_ONLY_OR_COUNTERFACTUAL_V2"
+    },
+    {
+      "path": "rc6_performance/replay.py",
+      "source_git_blob": "b028a41352e764759f0899ef8c4e2c073fa687b1",
+      "source_sha256": "31e025261f20f35a84ed43fb8b432eec821781bb74e0385d8b11c11eb08dfaea",
+      "runtime_successor": "READ_ONLY_OR_COUNTERFACTUAL_V2"
+    },
+    {
+      "path": "scripts/rc6_performance_report.py",
+      "source_git_blob": "c6178d9042932d2483c6241eb3569376da0d3284",
+      "source_sha256": "5b6487153253dd640e6a323b09c69af620fd0c78ec7e5f01e0cdbea7d5e55d32",
+      "runtime_successor": "READ_ONLY_OR_COUNTERFACTUAL_V2"
+    },
+    {
+      "path": "scripts/rc6_market_watch_readonly.py",
+      "source_git_blob": "001ceea56d5988f001f250da6450fee830e3f60d",
+      "source_sha256": "8ef633d27eafb946f5243d2940915344f1a835d44b0795bad97284b66e4392e9",
+      "runtime_successor": "READ_ONLY_OR_COUNTERFACTUAL_V2"
+    }
+  ],
+  "removed_test_nodes": [
+    {
+      "path": "tests/test_rc6_299_performance_capture.py",
+      "source_git_blob": "39d1216442c4338e433aa3662735148ffa0d9d72",
+      "source_sha256": "1aaf93bece575c905f7212a0d0dab3f00143b8ed5159d4ad0e492df0daace814",
+      "status": "FILE_REMOVED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_299_performance_capture.py::TestCaptureContinuity::test_busy_evidence_writer_preserves_cursor_and_names_the_stage",
+        "tests/test_rc6_299_performance_capture.py::TestCaptureContinuity::test_no_false_empty_success_when_read_clock_expires",
+        "tests/test_rc6_299_performance_capture.py::TestCaptureContinuity::test_only_a_transient_publish_lock_gets_one_extra_attempt_on_a_normal_poll",
+        "tests/test_rc6_299_performance_capture.py::TestCaptureContinuity::test_sqlite_interruption_is_attributed_to_the_actual_progress_callback"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_301_cycle_evidence.py",
+      "source_git_blob": "7851ac7c1279bac7fd74f2df61b4b8ff01ac4f9c",
+      "source_sha256": "7da15aac979bde92382adedc6f7b0b97d6cb352795b1c5544855945c0c49bf3b",
+      "status": "FILE_REMOVED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_301_cycle_evidence.py::TestCycleEvidence::test_cursor_gap_cannot_reuse_an_older_status_or_import_history",
+        "tests/test_rc6_301_cycle_evidence.py::TestCycleEvidence::test_large_negative_replaces_positive_with_exact_provenance",
+        "tests/test_rc6_301_cycle_evidence.py::TestCycleEvidence::test_malformed_or_still_oversize_is_not_a_green_cycle",
+        "tests/test_rc6_301_cycle_evidence.py::TestCycleEvidence::test_projection_does_not_raise_the_byte_cap_or_skip_a_batch_boundary",
+        "tests/test_rc6_301_cycle_evidence.py::TestCycleEvidence::test_same_number_on_another_source_and_initial_tail_are_not_evidence"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_302_capture_window.py",
+      "source_git_blob": "f3f7df9f93e96d037c87be66d1e863773a91216a",
+      "source_sha256": "407d804cbc757e333898c7b01290f8db4b936fa83664eac9fc693f30869c11a3",
+      "status": "FILE_REMOVED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_302_capture_window.py::test_database_replacement_cannot_inherit_a_cursor_or_schema",
+        "tests/test_rc6_302_capture_window.py::test_no_double_count_on_failed_report_and_no_leak_across_publications",
+        "tests/test_rc6_302_capture_window.py::test_partial_poll_seals_only_complete_rows_and_exposes_stage",
+        "tests/test_rc6_302_capture_window.py::test_repeated_interruptions_are_counted_once_per_poll_and_reported_after_recovery",
+        "tests/test_rc6_302_capture_window.py::test_schema_change_is_detected_and_guard_is_checked_even_on_empty_polls"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_304_scanner_provenance.py",
+      "source_git_blob": "46f601d986baa7f2484281729019b02ddd8bedb7",
+      "source_sha256": "17380b55213f8510632f45c4bfba9ea795f9fa0c5455b4183bf8b9b1453f1c2e",
+      "status": "FILE_REMOVED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_304_scanner_provenance.py::test_future_reversed_or_naive_clock_is_not_current[projected-2026-12-16T15:59:55Z]",
+        "tests/test_rc6_304_scanner_provenance.py::test_future_reversed_or_naive_clock_is_not_current[projected-2026-12-16T16:00:01]",
+        "tests/test_rc6_304_scanner_provenance.py::test_future_reversed_or_naive_clock_is_not_current[projected-2026-12-16T16:00:11Z]",
+        "tests/test_rc6_304_scanner_provenance.py::test_future_reversed_or_naive_clock_is_not_current[raw-2026-12-16T15:59:55Z]",
+        "tests/test_rc6_304_scanner_provenance.py::test_future_reversed_or_naive_clock_is_not_current[raw-2026-12-16T16:00:01]",
+        "tests/test_rc6_304_scanner_provenance.py::test_future_reversed_or_naive_clock_is_not_current[raw-2026-12-16T16:00:11Z]",
+        "tests/test_rc6_304_scanner_provenance.py::test_old_projection_without_release_is_explicitly_unverified[projected]",
+        "tests/test_rc6_304_scanner_provenance.py::test_old_projection_without_release_is_explicitly_unverified[raw]",
+        "tests/test_rc6_304_scanner_provenance.py::test_publication_uses_the_scanner_session_in_argentina[projected-2026-12-17T02:59:59+00:00-FEASIBLE]",
+        "tests/test_rc6_304_scanner_provenance.py::test_publication_uses_the_scanner_session_in_argentina[projected-2026-12-17T03:00:00+00:00-NO_VERIFICADO]",
+        "tests/test_rc6_304_scanner_provenance.py::test_publication_uses_the_scanner_session_in_argentina[raw-2026-12-17T02:59:59+00:00-FEASIBLE]",
+        "tests/test_rc6_304_scanner_provenance.py::test_publication_uses_the_scanner_session_in_argentina[raw-2026-12-17T03:00:00+00:00-NO_VERIFICADO]",
+        "tests/test_rc6_304_scanner_provenance.py::test_publisher_cannot_claim_another_release[projected-POROTA_BUILD_SHA]",
+        "tests/test_rc6_304_scanner_provenance.py::test_publisher_cannot_claim_another_release[projected-POROTA_CANDIDATE_TREE_SHA]",
+        "tests/test_rc6_304_scanner_provenance.py::test_publisher_cannot_claim_another_release[raw-POROTA_BUILD_SHA]",
+        "tests/test_rc6_304_scanner_provenance.py::test_publisher_cannot_claim_another_release[raw-POROTA_CANDIDATE_TREE_SHA]"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_305_capture_clock.py",
+      "source_git_blob": "e562a11b3ccc7fa79fb845a3118232eb4e001fb7",
+      "source_sha256": "9741b217c2a7bacc28bbed0480e31f154e6f2c67b9780b87b8f4670b76dac107",
+      "status": "FILE_REMOVED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_305_capture_clock.py::test_cursor_cost_reduces_remaining_budget_and_final_row_is_committed_once",
+        "tests/test_rc6_305_capture_clock.py::test_late_manifest_never_opens_source_or_advances_evidence",
+        "tests/test_rc6_305_capture_clock.py::test_short_statements_share_deadline_even_when_final_query_is_empty[CONNECT-SOURCE_OPEN]",
+        "tests/test_rc6_305_capture_clock.py::test_short_statements_share_deadline_even_when_final_query_is_empty[decision_evidence_snapshots-SOURCE_DECISION_EVIDENCE_SNAPSHOTS]",
+        "tests/test_rc6_305_capture_clock.py::test_short_statements_share_deadline_even_when_final_query_is_empty[observer_state-SOURCE_SAFETY]",
+        "tests/test_rc6_305_capture_clock.py::test_short_statements_share_deadline_even_when_final_query_is_empty[schema_version-SOURCE_CATALOG]",
+        "tests/test_rc6_305_capture_clock.py::test_worker_publication_charges_cursor_expiry_once_on_normal_cadence"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_native_operational_funnel.py",
+      "source_git_blob": "4b5da1b96c35fb38fc3fb313c0f5d93702f1aa62",
+      "source_sha256": "d813dbdc962264a84f6494c9c97b53cf48be5437b1016fc9d76566ec5a5d7fd6",
+      "status": "MIXED_FILE_RETAINED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_native_operational_funnel.py::test_native_capture_cursor_digest_failure_readonly_and_recovery",
+        "tests/test_rc6_native_operational_funnel.py::test_native_capture_reports_oversize_without_fabricating_a_decision"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_performance_capture.py",
+      "source_git_blob": "54b00059819912c41fb773aaf190ec906651008a",
+      "source_sha256": "c5f1a206b0bbe58753ffd8abbdad13ab5160ba18a6161b899339779d16133999",
+      "status": "MIXED_FILE_RETAINED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_performance_capture.py::test_capture_is_read_only_incremental_atomic_and_does_not_backfill",
+        "tests/test_rc6_performance_capture.py::test_capture_storage_quota_is_explicit",
+        "tests/test_rc6_performance_capture.py::test_existing_128m_evidence_remains_writable_under_bounded_default_quota",
+        "tests/test_rc6_performance_capture.py::test_exit_probe_tracks_commit_and_final_fill_and_does_not_rewrite",
+        "tests/test_rc6_performance_capture.py::test_managed_capture_protects_disk_before_an_active_segment_is_full",
+        "tests/test_rc6_performance_capture.py::test_performance_worker_refreshes_report_even_when_capture_is_at_capacity",
+        "tests/test_rc6_performance_capture.py::test_read_only_capture_survives_real_wal_writer_without_waiting_twenty_seconds",
+        "tests/test_rc6_performance_capture.py::test_report_capture_starts_at_tail_then_records_only_report_inputs",
+        "tests/test_rc6_performance_capture.py::test_source_paper_state_and_separate_database_are_required",
+        "tests/test_rc6_performance_capture.py::test_tampered_immutable_snapshot_does_not_advance_checkpoint"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_performance_report.py",
+      "source_git_blob": "e9fa2b2dffa60ca870892153c1a7ab4da28c58c3",
+      "source_sha256": "1d9ebabe8e961d1a62b14d1abf74634714bb830f42f5d0b2b3fb06bc15b297a1",
+      "status": "MIXED_FILE_RETAINED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_performance_report.py::test_telemetry_lock_is_bounded_and_drop_is_explicit",
+        "tests/test_rc6_performance_report.py::test_worker_byte_budget_fallback_discloses_the_failed_publication",
+        "tests/test_rc6_performance_report.py::test_worker_summary_fits_the_reader_and_keeps_a_detailed_archive"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_performance_segments.py",
+      "source_git_blob": "3292c1b20eb590150d5cce26f1c9f40032486d0b",
+      "source_sha256": "8aed59945cd9eabcb6e68a7287f0591ffbf94d668fcf66e9f4090ccf5b2c2e62",
+      "status": "MIXED_FILE_RETAINED",
+      "retired_base_nodeids": [
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_atomic_manifest_failure_keeps_previous_evidence_readable",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_disk_low_water_alarms_without_evidence_purge",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_full_128_shards_cannot_publish_invalid_129th",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_late_unguarded_legacy_capture_is_detected_not_double_counted",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_product_default_retains_256_mib_capacity_from_pr_1160",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_report_still_refreshes_when_capture_is_at_capacity",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_rollover_between_source_read_and_capture_commit_keeps_cursor",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_rollover_keeps_original_wal_cursors_and_reports_all_events",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_rollover_refuses_successor_name_outside_manifest_budget",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_stale_target_connection_cannot_commit_capture_cursor",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_tiny_quota_stays_fail_closed_without_creating_empty_shards"
+      ],
+      "retirement_reason": "Retired performance capture writer, worker publication or rollover contract has no runtime successor",
+      "successor_boundary": "tests/test_rc6_performance_retirement.py"
+    }
+  ],
+  "updated_test_files": [
+    {
+      "path": "tests/test_rc6_exit_replay_metrics.py",
+      "source_git_blob": "173b31ea73a1c81c662979257ec4d7ce756360da",
+      "source_sha256": "fd2c8ece73815c03af39844c892acc65f1ba60f036b8a8d7492c7f2f35413233",
+      "retained_base_nodeids": [
+        "tests/test_rc6_exit_replay_metrics.py::test_break_even_once_armed_survives_pullback_and_trailing_uses_only_observed_high",
+        "tests/test_rc6_exit_replay_metrics.py::test_eod_precedes_stop_and_target_and_never_executes_overnight",
+        "tests/test_rc6_exit_replay_metrics.py::test_exit_latencies_separate_phases_and_unknown_final_fill",
+        "tests/test_rc6_exit_replay_metrics.py::test_factual_and_candidate_are_deterministic_and_do_not_promote",
+        "tests/test_rc6_exit_replay_metrics.py::test_max_hold_detects_without_quote_and_future_book_cannot_execute",
+        "tests/test_rc6_exit_replay_metrics.py::test_missing_lineage_is_exposed_without_quote_time_becoming_decision_time",
+        "tests/test_rc6_exit_replay_metrics.py::test_same_entry_stop_partial_fills_and_repeated_book_budget"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_native_operational_funnel.py",
+      "source_git_blob": "4b5da1b96c35fb38fc3fb313c0f5d93702f1aa62",
+      "source_sha256": "d813dbdc962264a84f6494c9c97b53cf48be5437b1016fc9d76566ec5a5d7fd6",
+      "retained_base_nodeids": [
+        "tests/test_rc6_native_operational_funnel.py::test_closed_native_spot_fill_reconciliation_and_currency_separation",
+        "tests/test_rc6_native_operational_funnel.py::test_native_decisions_preserve_identity_lineage_and_distinct_receipts",
+        "tests/test_rc6_native_operational_funnel.py::test_native_future_cash_variation_reconciles_once_and_contract_tamper_fails"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_performance_capture.py",
+      "source_git_blob": "54b00059819912c41fb773aaf190ec906651008a",
+      "source_sha256": "c5f1a206b0bbe58753ffd8abbdad13ab5160ba18a6161b899339779d16133999",
+      "retained_base_nodeids": [
+        "tests/test_rc6_performance_capture.py::test_diagnostic_failure_cannot_block_exit_or_fake_fill"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_performance_report.py",
+      "source_git_blob": "e9fa2b2dffa60ca870892153c1a7ab4da28c58c3",
+      "source_sha256": "1d9ebabe8e961d1a62b14d1abf74634714bb830f42f5d0b2b3fb06bc15b297a1",
+      "retained_base_nodeids": [
+        "tests/test_rc6_performance_report.py::test_evidence_hash_mismatch_blocks_report",
+        "tests/test_rc6_performance_report.py::test_evidence_pipeline_has_immutable_rejections_without_inventing_clocks",
+        "tests/test_rc6_performance_report.py::test_financial_pipeline_reconciles_complete_trades_and_not_missing_entries"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_performance_runtime.py",
+      "source_git_blob": "294967c86b191cd6f8fcde5bc16deb7b1b42078f",
+      "source_sha256": "edb273d7b8fda4ce030b8d52f53e35725c2075abadd3f3800d981c4e8216f940",
+      "retained_base_nodeids": [
+        "tests/test_rc6_performance_runtime.py::test_active_basket_survives_json_checkpoint_restart_and_rotates_samples",
+        "tests/test_rc6_performance_runtime.py::test_budget_and_configuration_change_invalidates_old_basket",
+        "tests/test_rc6_performance_runtime.py::test_environment_inputs_are_hashed_and_not_disclosed",
+        "tests/test_rc6_performance_runtime.py::test_event_time_simulation_never_fabricates_native_clock",
+        "tests/test_rc6_performance_runtime.py::test_expected_smaller_leg_cost_matches_ledger_rate_sensitivity[100]",
+        "tests/test_rc6_performance_runtime.py::test_expected_smaller_leg_cost_matches_ledger_rate_sensitivity[105]",
+        "tests/test_rc6_performance_runtime.py::test_expected_smaller_leg_cost_matches_ledger_rate_sensitivity[99]",
+        "tests/test_rc6_performance_runtime.py::test_factual_cost_rounding_matches_existing_authority[ACCIONES]",
+        "tests/test_rc6_performance_runtime.py::test_factual_cost_rounding_matches_existing_authority[BONOS]",
+        "tests/test_rc6_performance_runtime.py::test_factual_cost_rounding_matches_existing_authority[CEDEARS]",
+        "tests/test_rc6_performance_runtime.py::test_factual_cost_rounding_matches_existing_authority[ETFS]",
+        "tests/test_rc6_performance_runtime.py::test_factual_cost_rounding_matches_existing_authority[LETRAS]",
+        "tests/test_rc6_performance_runtime.py::test_factual_cost_rounding_matches_existing_authority[OBLIGACIONES]",
+        "tests/test_rc6_performance_runtime.py::test_factual_cost_rounding_matches_existing_authority[OPCIONES]",
+        "tests/test_rc6_performance_runtime.py::test_frozen_source_rejects_stale_manifest_and_undeclared_source",
+        "tests/test_rc6_performance_runtime.py::test_historical_scanner_becomes_feasible_without_deleting_catalog",
+        "tests/test_rc6_performance_runtime.py::test_native_decision_precedes_intent_and_committed_fill",
+        "tests/test_rc6_performance_runtime.py::test_native_hold_keeps_the_typed_reason_in_the_written_decision",
+        "tests/test_rc6_performance_runtime.py::test_no_opening_authority_when_focus_sampling_budget_is_impossible",
+        "tests/test_rc6_performance_runtime.py::test_pre_signal_rejection_preserves_missing_signal_and_native_reason",
+        "tests/test_rc6_performance_runtime.py::test_resolved_fingerprint_stable_across_stores_and_sensitive_to_constructor",
+        "tests/test_rc6_performance_runtime.py::test_sampling_gate_cannot_block_existing_exit"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_performance_segments.py",
+      "source_git_blob": "3292c1b20eb590150d5cce26f1c9f40032486d0b",
+      "source_sha256": "8aed59945cd9eabcb6e68a7287f0591ffbf94d668fcf66e9f4090ccf5b2c2e62",
+      "retained_base_nodeids": [
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_cross_segment_duplicate_capture_key_fails_closed",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_late_old_shard_probe_and_committed_wal_remain_visible",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_manifest_inode_swap_after_read_is_rejected",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_manifest_requires_single_regular_inode_and_stable_fd",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_manifest_shard_budget_and_name_budget",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_manifest_size_budget_and_json_depth_fail_closed",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_manifest_switch_during_report_is_rejected",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_manifest_symlink_swap_between_lstat_and_open_is_rejected",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_missing_manifest_listed_segment_is_never_silently_skipped",
+        "tests/test_rc6_performance_segments.py::EvidenceSegmentTests::test_missing_or_ambiguous_manifest_shards_fail_closed"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_ppi_gateway_family_ready.py",
+      "source_git_blob": "e138113dd8e6bdf0ad9af86cc6a17f74aa64fb3c",
+      "source_sha256": "1f5d0edbf71ed7416763c928c04061862567e4a6381c7ec35f00c2bf46fa63b5",
+      "retained_base_nodeids": [
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_discovery_resumes_same_key_after_provider_pause[PPI_DIRECT_PROVIDER_429_BREAKER-0]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_discovery_resumes_same_key_after_provider_pause[PPI_NATIVE_HTTP_429-1]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[ACCIONES]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[BONOS]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[CAUCIONES]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[CEDEARS]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[ETFS]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[FCI]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[FUTUROS]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[GGAL_SPOT_CLOCKS_OUTSIDE_CACHE]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[GGAL_STALE_CURRENT_DOES_NOT_REQUEST_BOOK]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[LETRAS]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[MERV_TEST_FEE_CYCLE]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[OBLIGACIONES]",
+        "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine[OPCIONES]"
+      ]
+    }
+  ],
+  "new_guard_nodeids": [
+    "tests/test_rc6_performance_retirement.py::test_retired_performance_writer_cannot_be_imported_or_published",
+    "tests/test_rc6_performance_retirement.py::test_retired_test_source_receipts_are_exact_and_not_hidden_exclusions",
+    "tests/test_rc6_performance_retirement.py::test_legacy_monitor_cannot_present_archive_v2_as_current_publication"
+  ]
+}

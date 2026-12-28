@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from rc6_dynamic_universe.common import digest
-from rc6_dynamic_universe.live import run_shadow
+from rc6_dynamic_universe.live import plan_observations
 from rc6_dynamic_universe.tradeability import freeze_preopen, freeze_preopen_owned
 from tests.test_rc6_dynamic_tradeability import ranking, instrument, FROZEN, OPEN
 from tests.test_rc6_dynamic_orchestrator import plan
@@ -66,4 +66,4 @@ def test_same_preopen_causal_validation_applies_to_both_ownership_modes(changes)
 @pytest.mark.parametrize('kwargs',[{'owned_frozen':True},{'owned_frozen':1,'frozen_only':True}])
 def test_owned_mode_is_restricted_to_private_build_not_the_live_planner(kwargs):
     with pytest.raises(ValueError,match='OWNED_FREEZE_PRIVATE_BUILD_ONLY'):
-        run_shadow({},**kwargs)
+        plan_observations({},**kwargs)

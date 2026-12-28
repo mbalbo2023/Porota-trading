@@ -1,14 +1,14 @@
 """PAPER-owned observation selection publication, not admission or execution.
 
 This adapter receives the current in-memory calculation from the operational
-worker. It never opens an old SHADOW report, never promotes a persisted plan
+worker. It never promotes a historical publication or a persisted plan
 and never calls a provider or broker.
 """
 import re
 import sqlite3
 from contextlib import closing
 
-from cg_paper_workspace import artifact_root
+from rc6_workspace_identity_contract import artifact_root_for_path
 from rc6_dynamic_universe.common import digest, stamp
 
 DIRECTORY = "paper-operational-selection"
@@ -23,7 +23,7 @@ PAYLOAD_LIMIT = 4 * 1024**2
 
 
 def root(database):
-    path = artifact_root(database) / DIRECTORY
+    path = artifact_root_for_path(database) / DIRECTORY
     if any(member.is_symlink() for member in (path, *path.parents)):
         raise ValueError("PAPER_SELECTION_ROOT_ALIAS")
     return path
@@ -31,14 +31,13 @@ def root(database):
 
 def ledger_source_identity(database):
     """Canonical current PAPER identity, read-only with bounded lock wait."""
-    from cg_paper_workspace import checked_path, identity_from_connection
+    from rc6_workspace_identity_contract import checked_path, identity_from_connection, exact_paper_ledger_zero
     path = checked_path(database)
     before = path.stat()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        row = db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if row is None or tuple(row) != ("PRODUCTION_PAPER", 0):
+        if not exact_paper_ledger_zero(db):
             raise ValueError("PAPER_SELECTION_LEDGER_SAFETY_INVALID")
         dataset = identity_from_connection(db)["dataset_id"]
     after = checked_path(path).stat()
@@ -76,23 +75,23 @@ def _keys(values):
 
 def operational_report(computed):
     """Bind the transient mathematical plan to its actual PAPER producer."""
-    if (not isinstance(computed, dict) or computed.get("mode") != "SHADOW"
+    if (not isinstance(computed, dict) or computed.get("mode") != "OBSERVE_ONLY"
             or not _safe(computed) or computed.get("entry_authority", False) is not False
             or not _hex(computed.get("source_identity")) or not _hex(computed.get("runtime_configuration"))
             or computed.get("phase") not in {"OPEN", "PREOPEN", "CLOSED"}):
         raise ValueError("PAPER_SELECTION_CORE_SAFETY_INVALID")
     stamp(computed["as_of"])
     status = computed.get("status")
-    if status not in {"SHADOW_OBSERVING", "PREOPEN_SNAPSHOT_REQUIRED_DURING_SESSION"}:
+    if status not in {"OBSERVATION_PLAN_READY", "PREOPEN_SNAPSHOT_REQUIRED_DURING_SESSION"}:
         raise ValueError("PAPER_SELECTION_CORE_STATE_INVALID")
     out = {**computed, "schema": REPORT_SCHEMA, "mode": "PRODUCTION_PAPER",
-           "status": READY if status == "SHADOW_OBSERVING" else status,
+           "status": READY if status == "OBSERVATION_PLAN_READY" else status,
            "selection_authority": AUTHORITY, "entry_authority": False}
     plans = computed.get("engines")
-    if not isinstance(plans, dict) or (status == "SHADOW_OBSERVING"
+    if not isinstance(plans, dict) or (status == "OBSERVATION_PLAN_READY"
             and set(plans) != {"EQUITY_SPOT", "SCALPING"}):
         raise ValueError("PAPER_SELECTION_ENGINE_SET_INVALID")
-    if status != "SHADOW_OBSERVING" and plans:
+    if status != "OBSERVATION_PLAN_READY" and plans:
         raise ValueError("PAPER_SELECTION_UNAVAILABLE_HAS_PLAN")
     out["engines"] = {}
     for name, plan in plans.items():
@@ -105,13 +104,13 @@ def operational_report(computed):
         if _keys([row.get("identity") for row in rows]) != selected | opened:
             raise ValueError("PAPER_SELECTION_TELEMETRY_INVALID")
         cap = dict(plan["capacity"])
-        if cap.get("status") == "SHADOW_RECOMMENDATION":
-            cap["status"] = CAPACITY_READY
-        if cap.get("mode") == "SHADOW":
-            cap["mode"] = "PRODUCTION_PAPER"
+        if (cap.get("status") not in {CAPACITY_READY, "NO_VERIFICADO"}
+                or cap.get("mode") != "PRODUCTION_PAPER"):
+            raise ValueError("PAPER_SELECTION_CAPACITY_NATIVE_REQUIRED")
         out["engines"][name] = {**plan, "capacity": cap}
-    if out.get("capacity_open_status") == "SHADOW_RECOMMENDATION":
-        out["capacity_open_status"] = CAPACITY_READY
+    if "capacity_open_status" in out and out["capacity_open_status"] not in {CAPACITY_READY, "NO_VERIFICADO"}:
+        raise ValueError("PAPER_SELECTION_CAPACITY_NATIVE_REQUIRED")
+
     return out
 
 

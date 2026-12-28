@@ -17,9 +17,9 @@ def yahoo_requested_in_paper(monkeypatch):
     # Environment MODE is deliberately untrusted; the release stays PAPER.
     monkeypatch.setenv("MODE", "RESEARCH")
     monkeypatch.setenv("TECHNICAL_DATA_SOURCE_CEDEARS", "yahoo")
-    monkeypatch.setenv("YFINANCE_SHADOW_ONLY", "false")
+    monkeypatch.setenv("YFINANCE_RESEARCH_ONLY", "false")
     monkeypatch.setattr(technical, "TECHNICAL_DATA_SOURCE_CEDEARS", "yahoo")
-    monkeypatch.setattr(technical, "YFINANCE_SHADOW_ONLY", False)
+    monkeypatch.setattr(technical, "YFINANCE_RESEARCH_ONLY", False)
     attempts = []
 
     def offline_fetch(*args):
@@ -72,7 +72,7 @@ def test_paper_fetch_denies_yahoo_before_cache_or_transport(monkeypatch, cached)
     assert _version.MODE == "PRODUCTION_PAPER"
     monkeypatch.setenv("MODE", "RESEARCH")
     monkeypatch.setattr(technical, "TECHNICAL_DATA_SOURCE_CEDEARS", "yahoo")
-    monkeypatch.setattr(technical, "YFINANCE_SHADOW_ONLY", False)
+    monkeypatch.setattr(technical, "YFINANCE_RESEARCH_ONLY", False)
     attempts = []
 
     def offline_ticker(symbol):
@@ -87,3 +87,14 @@ def test_paper_fetch_denies_yahoo_before_cache_or_transport(monkeypatch, cached)
     } if cached else {})
     assert technical._fetch_bars(*key) is None
     assert attempts == []
+
+
+@pytest.mark.parametrize("value,expected", [(None, True), ("true", True),
+                        ("", True), ("invalid", True), ("0", True),
+                        ("false", False)])
+def test_yahoo_research_isolation_defaults_fail_closed(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("YFINANCE_RESEARCH_ONLY", raising=False)
+    else:
+        monkeypatch.setenv("YFINANCE_RESEARCH_ONLY", value)
+    assert technical.yahoo_research_only() is expected

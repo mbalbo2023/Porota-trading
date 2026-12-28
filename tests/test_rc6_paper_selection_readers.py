@@ -7,8 +7,8 @@ import importlib.util
 
 import pytest
 from rc6_trader_dashboard.projection import Projection
-from rc6_trader_dashboard.datasets import OPERATIONAL_KINDS, selection_rows, shadow_rows
-from rc6_shadow_runtime.selection_measurements import FIELDS
+from rc6_trader_dashboard.datasets import OPERATIONAL_KINDS, selection_rows
+from rc6_paper_selection_measurements import FIELDS
 import rc6_paper_selection_reader as reader
 
 
@@ -42,10 +42,10 @@ def test_operational_no_shadow_fallback(reason):
     assert p.counts()["SIGNAL"] is None
     assert p.paper_selection_worker()["as_of"] is None
     for kind in OPERATIONAL_KINDS:
-        for page in (selection_rows(p, kind), shadow_rows(p, kind)):
-            assert page.state == "NO_VERIFICADO"
-            assert page.reason == reason
-            assert page.total is None
+        page = selection_rows(p, kind)
+        assert page.state == "NO_VERIFICADO"
+        assert page.reason == reason
+        assert page.total is None
 
 
 def test_verified_observation_not_native_decision():

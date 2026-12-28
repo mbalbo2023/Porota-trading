@@ -154,7 +154,7 @@ def _exercise_regular_fi_path(
                 witness.witness_first_later_book(decision)
                 signed = read_witness(store, decision)
                 assert signed["payload"]["book2"]["asset"]["units_per_lot"] == 1
-                with pytest.raises(ValueError, match="FI_SHADOW_LOT_MISMATCH"):
+                with pytest.raises(ValueError, match="FI_MODEL_LOT_MISMATCH"):
                     actual_sale(store, broker, paper_id=position["paper_id"],
                                 applied_at=http.now.isoformat(), witness=signed)
                 with store.connect() as db:
@@ -244,15 +244,15 @@ def test_requalification_cannot_replace_contract_pause_or_identity(
 
 
 @pytest.mark.parametrize(("mutation", "reason"), [
-    ("missing_flow", "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED"),
-    ("future_flow", "FI_SHADOW_TERMS_NOT_KNOWN"),
+    ("missing_flow", "FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED"),
+    ("future_flow", "FI_MODEL_TERMS_NOT_KNOWN"),
     ("nominal_conflict", "FI_MODEL_NOMINAL_CONTRACT_CONFLICT"),
     ("insufficient_cash", "CASH"),
 ])
 def test_normal_scanner_read_scope_is_not_permission_to_bypass_nominal_inputs_or_cash(
         tmp_path, tmp_path_factory, monkeypatch, model_env, mutation, reason):
     from dataclasses import replace
-    from tests.test_rc6_letter_shadow_dispatch import letter_record
+    from tests.fixtures.rc6_paper_market_fixtures import letter_record
 
     record = letter_record()
     spec = contract("S29E7", "LETRAS")
@@ -262,7 +262,7 @@ def test_normal_scanner_read_scope_is_not_permission_to_bypass_nominal_inputs_or
         record["fixed_income_analytics"]["flows"]["received_at"] = (AT + timedelta(days=1)).isoformat()
     elif mutation == "nominal_conflict":
         spec = replace(spec, cash_multiplier=Decimal(".1"))
-    Path(os.environ["POROTA_IOL_SHADOW_ROOT"]).joinpath("iol_family_reference_latest.json").write_text(
+    Path(os.environ["POROTA_IOL_OBSERVATION_ROOT"]).joinpath("iol_family_reference_latest.json").write_text(
              json.dumps({"source": "IOL_REST", "records": [record]}))
     store = PaperStore(str(tmp_path / "source-hold.db"))
     seed_catalog(store, spec)
@@ -376,7 +376,7 @@ def test_native_unit_is_hash_bound_and_old_absent_receipt_retains_explicit_model
     with pytest.raises(ValueError, match="FI_IOL_GATEWAY_BOOK_RECEIPT_UNVERIFIED"):
         iol_native_book_fields(receipt, spec.key)
     receipt["receipt_sha256"] = _sha({k: v for k, v in receipt.items() if k != "receipt_sha256"})
-    with pytest.raises(ValueError, match="FI_SHADOW_LOT_MISMATCH"):
+    with pytest.raises(ValueError, match="FI_MODEL_LOT_MISMATCH"):
         iol_book_contract_units(receipt, spec)
     receipt["asset"].pop("units_per_lot")
     receipt["receipt_sha256"] = _sha({k: v for k, v in receipt.items() if k != "receipt_sha256"})

@@ -27,10 +27,10 @@ import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-import iol_shadow_collector_rc6 as windows
+import iol_market_collector_rc6 as windows
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly
 from rc6_iol_market_gateway import IOLGatewayReferenceClient
-from scripts import rc6_iol_shadow_collect as collector
+from scripts import rc6_iol_observation_collect as collector
 from scripts import rc6_source_cycle_dispatch as dispatch
 
 
@@ -81,7 +81,7 @@ class BymaLateSourceTest(unittest.TestCase):
 
     def eligible(self, *, scope="OPERATIONAL", env=None):
         with patch.object(collector, "DEFAULT_DB", str(self.db)), patch.dict(
-                os.environ, {"POROTA_IOL_SHADOW_UNIVERSE": "",
+                os.environ, {"POROTA_IOL_OBSERVATION_UNIVERSE": "",
                              "POROTA_IOL_EVIDENCE_UNIVERSE": "", **(env or {})}, clear=False), patch.object(
                              collector, "DEFAULT_ROOT", self.market):
             return collector._late_verified_universe_with_source(local(2, 17), scope)
@@ -130,7 +130,7 @@ class BymaLateSourceTest(unittest.TestCase):
         self.insert("AMBIG", "ACCIONES", currency="USD")
         self.assertEqual(self.eligible(),
                          (["AAA", "AAPL", "CALL1"], "IOL_NATIVE_EXACT_BYMA_T1_LATE_SESSION"))
-        self.assertEqual(self.eligible(env={"POROTA_IOL_SHADOW_UNIVERSE": "AAA,CI,DLR"}),
+        self.assertEqual(self.eligible(env={"POROTA_IOL_OBSERVATION_UNIVERSE": "AAA,CI,DLR"}),
                          (["AAA"], "IOL_NATIVE_EXACT_BYMA_T1_LATE_SESSION"))
         self.assertEqual(self.eligible(scope="AUDIT_ALL", env={
             "POROTA_IOL_EVIDENCE_UNIVERSE": "CALL1,BOND,DLR"}),
@@ -142,7 +142,7 @@ class BymaLateSourceTest(unittest.TestCase):
             output = StringIO()
             with redirect_stdout(output):
                 self.assertEqual(collector.main(local(2, 17)), 0)
-            self.assertIn("IOL_SHADOW_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1", output.getvalue())
+            self.assertIn("IOL_OBSERVATION_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1", output.getvalue())
             self.assertEqual(list(self.market.iterdir()), [])
 
     def test_verified_late_main_uses_only_t1_and_no_refresh_client(self):
@@ -159,14 +159,12 @@ class BymaLateSourceTest(unittest.TestCase):
 
         with patch.object(collector, "DEFAULT_DB", str(self.db)), patch.object(
                 collector, "DEFAULT_ROOT", self.market), patch.dict(os.environ, {
-                    "POROTA_IOL_SHADOW_UNIVERSE": "", "POROTA_IOL_SHADOW_SCOPE": "OPERATIONAL"}), patch.object(
+                    "POROTA_IOL_OBSERVATION_UNIVERSE": "", "POROTA_IOL_OBSERVATION_SCOPE": "OPERATIONAL"}), patch.object(
                 collector, "_rotation", return_value=(["AAA"], 0, {})), patch.object(
                 collector, "_commit_rotation", return_value={"seen": ["AAA"]}), patch.object(
-                collector, "_primary_snapshot", return_value=({}, {})), patch.object(
                 collector, "run_batch", side_effect=no_network_batch), patch.object(
                 collector, "_publish_progress", return_value={
                     "symbols": [], "progress": {"ready": 1, "completed": 1}}), patch.object(
-                collector, "consolidate", return_value={"decision_effect": "OBSERVE_ONLY"}), patch.object(
                 collector.family_reference, "collect", side_effect=AssertionError("family calls not allowed")), patch.object(
                 IOLGatewayReferenceClient, "owner_status", return_value={"authenticated": True}):
             output = StringIO()
@@ -203,17 +201,17 @@ class BymaLateSourceTest(unittest.TestCase):
 
         def runner(command, **kwargs):
             calls.append(Path(command[1]).name)
-            target = self.market / "iol_shadow_latest.json"
+            target = self.market / "iol_observation_latest.json"
             temp = target.with_suffix(".new")
             temp.write_text("{}", encoding="utf-8")
             os.replace(temp, target)
-            return SimpleNamespace(returncode=0, stdout="IOL_SHADOW_COLLECTION=COMPLETE READY=1\n")
+            return SimpleNamespace(returncode=0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE READY=1\n")
 
         result = dispatch.run_cycle(now=local(2, 17), db=self.db,
                                     market_root=self.market, lock=self.root / "lock", runner=runner)
         self.assertEqual(result["status"], "COMPLETE")
         self.assertEqual(result["stages"], {"iol": "OK"})
-        self.assertEqual(calls, ["rc6_iol_shadow_collect.py"])
+        self.assertEqual(calls, ["rc6_iol_observation_collect.py"])
         self.assertEqual(result["reason"], "COM19031_EXACT_LATE_T1_OBSERVE_ONLY")
         self.assertFalse((self.market / "rc6_public_sources_latest.json").exists())
 
@@ -223,7 +221,7 @@ class BymaLateSourceTest(unittest.TestCase):
         def not_due(command, **kwargs):
             calls.append(Path(command[1]).name)
             return SimpleNamespace(returncode=0,
-                stdout="IOL_SHADOW_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 SOURCE=EMPTY\n")
+                stdout="IOL_OBSERVATION_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 SOURCE=EMPTY\n")
 
         before = dispatch.run_cycle(now=local(30, 17, month=10), db=self.db,
                                     market_root=self.market, lock=self.root / "lock", runner=not_due)
@@ -233,11 +231,11 @@ class BymaLateSourceTest(unittest.TestCase):
                                    market_root=self.market, lock=self.root / "lock", runner=not_due)
         self.assertEqual(after["status"], "NOT_DUE")
         self.assertEqual(after["stages"], {"iol": "NOT_DUE_LATE_EXACT_CONTRACT"})
-        self.assertEqual(calls, ["rc6_iol_shadow_collect.py"])
+        self.assertEqual(calls, ["rc6_iol_observation_collect.py"])
 
     def test_timer_extended_only_as_checked_source_window(self):
         timer = (Path(__file__).resolve().parents[1] /
-                 "systemd/porota-iol-shadow-collector-rc6.timer").read_text(encoding="utf-8")
+                 "systemd/porota-iol-observation-rc6.timer").read_text(encoding="utf-8")
         self.assertIn("17:*:00 America/Argentina/Buenos_Aires", timer)
         self.assertTrue(dispatch.phase_status(local(2, 17), "late_source")[0])
         self.assertFalse(dispatch.phase_status(local(30, 17, month=10), "late_source")[0])

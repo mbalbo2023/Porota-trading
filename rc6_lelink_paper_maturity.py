@@ -2,7 +2,7 @@
 from datetime import date, datetime
 
 from bs_instrument_contracts import aware_datetime, decimal_value
-from rc6_lelink_terms_shadow import (
+from rc6_lelink_issuer_terms import (
     A3500FixingEvidence, ARGENTINA_TZ, BCRA_BANK_CALENDAR, BusinessCalendarEvidence,
     ISSUER_SERIES, MATURITY_DATE, RC55_ART1, maturity_amortization,
 )

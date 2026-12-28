@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from .common import identity, number, stamp
 from .costs import expected_round_trip_cost
-from .shadow import usable_book
+from .book_validation import usable_book
 
 
 @dataclass(frozen=True)
@@ -134,7 +134,9 @@ class ExitReplay:
         return self.result()
 
     def result(self):
-        return {"mode": "SHADOW", "policy": self.policy.name, "real_order_routes": [],
+        return {"schema": "rc6.exit-counterfactual.v2", "mode": "PAPER_COUNTERFACTUAL",
+                "evidence_scope": "HYPOTHETICAL_EXIT_ONLY", "decision_effect": "NONE",
+                "entry_authority": False, "policy": self.policy.name, "real_order_routes": [],
                 "state": "CLOSED" if not self.remaining else "EXIT_PENDING" if self.reason else "OPEN",
                 "reason": self.reason, "condition_detected_at": self.detected_at,
                 "remaining": self.remaining, "fills": list(self.fills),

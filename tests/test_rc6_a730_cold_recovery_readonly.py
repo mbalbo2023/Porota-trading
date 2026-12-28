@@ -8,12 +8,10 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
-import sys
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_a730_cold_recovery_readonly as d
+from scripts import rc6_a730_cold_recovery_readonly as d
 
 
 R1, R2, CAND = "a" * 40, "b" * 40, "c" * 40

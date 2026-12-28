@@ -1,9 +1,9 @@
-"""PAPER v1 frozen issuer checks, independent of the SHADOW runtime.
+"""PAPER v1 frozen issuer checks, independent of the retired experiment.
 
 The dated references and fail-closed calculations are those approved by
 FI_NATIVE_INTRADAY_*_PAPER_V1 (product 9c450798). Their canonical bytes and
-historical receipt/error vocabulary are unchanged. No SHADOW module,
-worker or decision is needed. Changing these assumptions requires a new
+historical source bytes stay unchanged; new model blockers use native reasons. No experimental
+module, worker or decision is needed. Changing these assumptions requires a new
 reviewed PAPER model version and historical compatibility evidence.
 """
 from __future__ import annotations
@@ -18,9 +18,9 @@ from pathlib import Path
 from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import TZ
 
-ISSUER_FILE = (Path(__file__).parent / "rc6_shadow_runtime").joinpath("debt_issuer_terms_20261212.json")
+ISSUER_FILE = (Path(__file__).parent / "reference_data/financial").joinpath("debt_issuer_terms_20261212.json")
 ISSUER_SHA256 = "9d5a33b1b39041be4f57a00bb35c6439b1b4f1077bdb7b54eff79cfb17831c8e"
-DEC15_FILE = (Path(__file__).parent / "rc6_shadow_runtime").joinpath("debt_issuer_terms_20261215.json")
+DEC15_FILE = (Path(__file__).parent / "reference_data/financial").joinpath("debt_issuer_terms_20261215.json")
 DEC15_SHA256 = "18e71e64678c3fe8bfca737607068cc89513add437bf521c2dfef0af93c3a514"
 _TREASURY_KEYS = frozenset((symbol, "LETRAS", "BYMA", "ARS", "A-24HS") for symbol in ("S26F7", "S29E7"))
 
@@ -31,11 +31,11 @@ def _registry():
     for path, pin in ((ISSUER_FILE, ISSUER_SHA256), (DEC15_FILE, DEC15_SHA256)):
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != pin:
-            raise ValueError("FI_SHADOW_ISSUER_REFERENCE_DIGEST")
+            raise ValueError("FI_MODEL_ISSUER_REFERENCE_DIGEST")
         for row in json.loads(raw)["instruments"]:
             key = tuple(row["identity"])
             if len(key) != 5 or key in terms:
-                raise ValueError("FI_SHADOW_ISSUER_IDENTITY_CONFLICT")
+                raise ValueError("FI_MODEL_ISSUER_IDENTITY_CONFLICT")
             terms[key] = {**row, "issuer_digest": pin}
     return terms
 
@@ -49,6 +49,19 @@ def _known(key, at):
 
 
 
+def single_payment(key, at):
+    """Independent Treasury capitalization per original VN for dated fixed-rate LECAPs."""
+    if tuple(key) not in _TREASURY_KEYS:
+        return None
+    ref = _known(key, at)
+    if not ref:
+        return None
+    days = _days_30_360(date.fromisoformat(ref["issue_date"]), date.fromisoformat(ref["maturity"]))
+    payment = _expected(ref)[0][1]
+    return {**ref, "sources": list(ref["sources"]), "identity": list(key),
+            "days_30_360": days, "final_per_vn": payment, "entry_authority": False}
+
+
 class IssuerConflict(ValueError):
     """An independent inconsistency blocks this identity, including model admission."""
 
@@ -58,7 +71,7 @@ class IssuerConflict(ValueError):
         self.comparison = {"expected": str(expected), "observed": str(actual),
                            "payment_date": payment_date}
         reason = "DAY_COUNT_UNVERIFIED" if kind == "DAY_COUNT" else kind + "_CONFLICT"
-        super().__init__("FI_SHADOW_ISSUER_" + reason)
+        super().__init__("FI_MODEL_ISSUER_" + reason)
 
 
 
@@ -101,11 +114,11 @@ def _expected(ref):
             payment = balance * accrued + principal
             balance -= principal
             if balance < 0:
-                raise ValueError("FI_SHADOW_ISSUER_PRINCIPAL_CONFLICT")
+                raise ValueError("FI_MODEL_ISSUER_PRINCIPAL_CONFLICT")
         rows.append((stop.isoformat(), payment))
         start = stop
     if repayments and balance:
-        raise ValueError("FI_SHADOW_ISSUER_PRINCIPAL_CONFLICT")
+        raise ValueError("FI_MODEL_ISSUER_PRINCIPAL_CONFLICT")
     return rows
 
 

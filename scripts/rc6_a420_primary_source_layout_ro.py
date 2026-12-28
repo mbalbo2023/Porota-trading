@@ -39,8 +39,8 @@ FILES = (
     # The scanner is not deployed yet; MISSING means NO_VERIFICADO, never GREEN.
     ("PPI_SCANNER_PRIVATE_RECEIPT", MARKET_ROOT / "rc6_ppi_scanner_primary_latest.json", 2 * 1024 * 1024, False),
 )
-UNIT_NAMES = ("porota-iol-shadow-collector-rc6.timer",
-              "porota-iol-shadow-collector-rc6.service")
+UNIT_NAMES = ("porota-iol-observation-rc6.timer",
+              "porota-iol-observation-rc6.service")
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 SAFE_LOAD = {"loaded", "not-found", "masked", "error"}
 SAFE_ACTIVE = {"active", "inactive", "failed", "activating", "deactivating", "reloading"}
@@ -50,7 +50,7 @@ SAFE_RESULT = {"success", "exit-code", "timeout", "signal", "core-dump",
 # A551 reads *only* an already-produced host export. The public result is a
 # bounded aggregation, never individual tickers, prices, account data or GO.
 FAMILY_SCHEMA = "rc6.a551.existing-family-aggregate-readonly.v1"
-FAMILY_EXPORT_SCHEMA = "rc6-full-universe-instrument-evidence-v1"
+FAMILY_EXPORT_SCHEMA = "rc6-full-universe-instrument-evidence-v2"
 FAMILY_EXPORT = MARKET_ROOT / "rc6_instrument_evidence_latest.json"
 FAMILY_EXPORT_MAX = 48 * 1024 * 1024
 FAMILY_MEMORY_MAX = 256 * 1024 * 1024
@@ -59,14 +59,14 @@ FAMILY_NAMES = tuple(sorted({
     "OPCIONES", "FUTUROS", "CAUCIONES", "FCI",
 }))
 FAMILY_METRICS = (
-    "instrument_count", "paper_shadow_ready", "paper_contract_ready",
+    "instrument_count", "paper_contract_ready",
     "catalog_contract_candidates", "paper_auto_enabled", "pending",
     "pending_specialized_receipt", "blocked", "ingestion_attempted",
     "ppi_fresh", "iol_fresh", "byma_fresh",
 )
 FAMILY_COUNT_KEYS = (
-    "paper_shadow_ready", "paper_contract_ready", "catalog_contract_candidates",
-    "paper_auto_enabled", "ready_paper_shadow", "ready_shadow_partial",
+    "paper_contract_ready", "catalog_contract_candidates",
+    "paper_auto_enabled", "ready_paper_complemented", "observation_partial",
     "ready_paper_partial_source", "pending_evidence", "pending_specialized_receipt",
     "blocked", "ingestion_attempted", "ppi_fresh", "iol_fresh", "byma_fresh",
 )
@@ -78,7 +78,8 @@ FAMILY_METRICS_LEGACY = tuple(name for name in FAMILY_METRICS
 FAMILY_COUNT_KEYS_LEGACY = tuple(name for name in FAMILY_COUNT_KEYS
                                 if name not in {"catalog_contract_candidates",
                                                 "pending_specialized_receipt"})
-FAMILY_VARIANTS = {"PRODUCT_BASELINE", "CANDIDATE_EXTENDED"}
+FAMILY_VARIANTS = {"PRODUCT_BASELINE", "CANDIDATE_EXTENDED",
+                   "HISTORICAL_PRODUCT_BASELINE", "HISTORICAL_CANDIDATE_EXTENDED"}
 FAMILY_REASONS = frozenset({
     "NOT_EXECUTED", "AGGREGATE_MATCHED", "MISSING", "UNSAFE_PATH", "UNSAFE_FILE", "SIZE_LIMIT",
     "UNAVAILABLE_OR_ALIAS", "UNTRUSTED_OWNER", "CHANGED_DURING_READ",
@@ -633,8 +634,8 @@ def _producer_row_metrics(row: object, *, extended: bool) -> tuple[str, dict[str
         raise Rejected("BAD_COUNTER")
     status = row.get("status")
     if status not in {"PENDING_EVIDENCE", "PENDING_SPECIALIZED_VALUATION_RECEIPT",
-                      "BLOCKED_SOURCE_REVIEW", "READY_PAPER_SHADOW",
-                      "READY_PAPER_PARTIAL_SOURCE", "READY_SHADOW_PARTIAL"}:
+                      "BLOCKED_SOURCE_REVIEW", "READY_PAPER_COMPLEMENTED",
+                      "READY_PAPER_PARTIAL_SOURCE", "OBSERVATION_PARTIAL"}:
         raise Rejected("BAD_SHAPE")
     if not extended and status == "PENDING_SPECIALIZED_VALUATION_RECEIPT":
         raise Rejected("BAD_SHAPE")
@@ -644,7 +645,6 @@ def _producer_row_metrics(row: object, *, extended: bool) -> tuple[str, dict[str
         raise Rejected("BAD_COUNTER")
     metrics = {
         "instrument_count": 1,
-        "paper_shadow_ready": int(ready),
         "paper_contract_ready": int(ready),
         "catalog_contract_candidates": int(candidate),
         "paper_auto_enabled": 0,
@@ -659,11 +659,55 @@ def _producer_row_metrics(row: object, *, extended: bool) -> tuple[str, dict[str
     return family, metrics, source["PPI"]["selection_eligible"]
 
 
+def _decode_historical_family_export(data):
+    """Decode a v1 receipt by exact field mapping, never write or promote it."""
+    if (type(data) is not dict or data.get("schema") != "rc6-full-universe-instrument-evidence-v1"
+            or data.get("paper_shadow_only") is not True or "paper_only" in data):
+        raise Rejected("BAD_SCHEMA")
+    def counters(item, *, total):
+        if type(item) is not dict:
+            raise Rejected("BAD_SHAPE")
+        result = dict(item)
+        if ("paper_shadow_ready" not in result or
+                result.pop("paper_shadow_ready") != result.get("paper_contract_ready")):
+            raise Rejected("BAD_COUNTER")
+        if total:
+            for old, new in (("ready_paper_shadow", "ready_paper_complemented"),
+                             ("ready_shadow_partial", "observation_partial")):
+                if old not in result or new in result:
+                    raise Rejected("BAD_SHAPE")
+                result[new] = result.pop(old)
+        return result
+    if type(data.get("families")) is not list or type(data.get("instruments")) is not list:
+        raise Rejected("BAD_SHAPE")
+    result = dict(data)
+    result.pop("paper_shadow_only")
+    result.update(schema=FAMILY_EXPORT_SCHEMA, paper_only=True,
+                  families=[counters(item, total=False) for item in data["families"]],
+                  counts=counters(data.get("counts"), total=True))
+    rows = []
+    for item in data["instruments"]:
+        if type(item) is not dict:
+            raise Rejected("BAD_SHAPE")
+        row = dict(item)
+        status = row.get("status")
+        if status in {"READY_PAPER_COMPLEMENTED", "OBSERVATION_PARTIAL"}:
+            raise Rejected("BAD_SHAPE")
+        row["status"] = {"READY_PAPER_SHADOW": "READY_PAPER_COMPLEMENTED",
+                         "READY_SHADOW_PARTIAL": "OBSERVATION_PARTIAL"}.get(status, status)
+        rows.append(row)
+    result["instruments"] = rows
+    return result
+
+
 def _family_aggregate(data: object, *, now: datetime, digest: str) -> dict[str, object]:
+    historical = type(data) is dict and data.get("schema") == "rc6-full-universe-instrument-evidence-v1"
+    if historical:
+        data = _decode_historical_family_export(data)
     if (type(data) is not dict or data.get("schema") != FAMILY_EXPORT_SCHEMA or
             data.get("decision_effect") != "OBSERVE_ONLY" or
             data.get("real_money_authorized") is not False or
-            data.get("paper_shadow_only") is not True):
+            data.get("paper_only") is not True):
         raise Rejected("BAD_SCHEMA")
     raw_time = data.get("generated_at")
     try:
@@ -692,6 +736,11 @@ def _family_aggregate(data: object, *, now: datetime, digest: str) -> dict[str, 
     else:
         raise Rejected("BAD_SHAPE")
     metrics_version = FAMILY_METRICS if extended else FAMILY_METRICS_LEGACY
+    scanner_fields = ("ppi_scanner_observed", "ppi_scanner_eligible", "ppi_scanner_unavailable")
+    scanner_shape = any(type(item) is dict and set(scanner_fields).intersection(item) for item in summaries)
+    if scanner_shape:
+        metrics_version += scanner_fields
+    active_metrics = FAMILY_METRICS + scanner_fields if scanner_shape else FAMILY_METRICS
     counts_version = FAMILY_COUNT_KEYS if extended else FAMILY_COUNT_KEYS_LEGACY
     catalog, ledger = universe.get("catalog_count"), universe.get("ledger_count")
     if (not _positive_int(catalog, 100_000) or not _positive_int(ledger, 100_000) or
@@ -703,20 +752,26 @@ def _family_aggregate(data: object, *, now: datetime, digest: str) -> dict[str, 
     global_statuses: dict[str, int] = {name: 0 for name in FAMILY_COUNT_KEYS}
     for row in rows:
         family, values, ppi_eligible = _producer_row_metrics(row, extended=extended)
-        bucket = actual.setdefault(family, {name: 0 for name in FAMILY_METRICS})
+        bucket = actual.setdefault(family, {name: 0 for name in active_metrics})
+        if scanner_shape:
+            scanner = row.get("ppi_scanner")
+            if (type(scanner) is not dict or scanner.get("entry_authority") is not False or
+                    any(type(scanner.get(name)) is not bool for name in ("observed", "eligible", "unavailable"))
+                    or int(scanner["observed"]) != int(scanner["eligible"]) + int(scanner["unavailable"])):
+                raise Rejected("BAD_COUNTER")
+            values.update({key: int(scanner[key.removeprefix("ppi_scanner_")]) for key in scanner_fields})
         for key, value in values.items():
             bucket[key] += value
         eligible[family] = eligible.get(family, 0) + int(ppi_eligible)
         status = row["status"]
-        for key, value in (("paper_shadow_ready", values["paper_contract_ready"]),
-                           ("paper_contract_ready", values["paper_contract_ready"]),
+        for key, value in (("paper_contract_ready", values["paper_contract_ready"]),
                            ("catalog_contract_candidates", values["catalog_contract_candidates"]),
                            ("ingestion_attempted", values["ingestion_attempted"]),
                            ("ppi_fresh", values["ppi_fresh"]),
                            ("iol_fresh", values["iol_fresh"]),
                            ("byma_fresh", values["byma_fresh"]),
-                           ("ready_paper_shadow", int(status == "READY_PAPER_SHADOW")),
-                           ("ready_shadow_partial", int(status == "READY_SHADOW_PARTIAL")),
+                           ("ready_paper_complemented", int(status == "READY_PAPER_COMPLEMENTED")),
+                           ("observation_partial", int(status == "OBSERVATION_PARTIAL")),
                            ("ready_paper_partial_source", int(status == "READY_PAPER_PARTIAL_SOURCE")),
                            ("pending_evidence", values["pending"]),
                            ("pending_specialized_receipt", values["pending_specialized_receipt"]),
@@ -731,20 +786,20 @@ def _family_aggregate(data: object, *, now: datetime, digest: str) -> dict[str, 
         name = item["family"]
         if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,39}", name):
             raise Rejected("BAD_SHAPE")
-        values = {k: item.get(k, 0) for k in FAMILY_METRICS}
+        values = {k: item.get(k, 0) for k in active_metrics}
         if any(not _positive_int(v, ledger) for v in values.values()):
             raise Rejected("BAD_COUNTER")
         raw_family[name] = values
     if extended:
         for name in FAMILY_NAMES:
-            actual.setdefault(name, {key: 0 for key in FAMILY_METRICS})
+            actual.setdefault(name, {key: 0 for key in active_metrics})
     if set(raw_family) != set(actual) or any(raw_family[k] != actual[k] for k in actual):
         raise Rejected("BAD_COUNTER")
     if any(not _positive_int(totals.get(k), ledger) or totals[k] != global_statuses[k]
            for k in counts_version):
         raise Rejected("BAD_COUNTER")
     for name in FAMILY_NAMES:
-        actual.setdefault(name, {key: 0 for key in FAMILY_METRICS})
+        actual.setdefault(name, {key: 0 for key in active_metrics})
     exported = []
     for name in FAMILY_NAMES:
         values = actual[name]
@@ -765,7 +820,8 @@ def _family_aggregate(data: object, *, now: datetime, digest: str) -> dict[str, 
                   ledger_complete=universe["ledger_complete"],
                   extra_family_count=sum(values["instrument_count"] for name, values in actual.items()
                                          if name not in FAMILY_NAMES), families=exported,
-                  source_variant="CANDIDATE_EXTENDED" if extended else "PRODUCT_BASELINE",
+                  source_variant=("HISTORICAL_" if historical else "") +
+                                 ("CANDIDATE_EXTENDED" if extended else "PRODUCT_BASELINE"),
                   specialized_receipt_guard_present=extended)
     return result
 
@@ -827,7 +883,7 @@ def sanitize_family_rollup(raw: bytes, *, host_returncode: int) -> dict[str, obj
                 data["source_variant"] not in FAMILY_VARIANTS or
                 type(data["specialized_receipt_guard_present"]) is not bool or
                 data["specialized_receipt_guard_present"] != (
-                    data["source_variant"] == "CANDIDATE_EXTENDED") or
+                    data["source_variant"] in {"CANDIDATE_EXTENDED", "HISTORICAL_CANDIDATE_EXTENDED"}) or
                 not isinstance(data["source_sha256"], str) or
                 not FAMILY_HASH.fullmatch(data["source_sha256"]) or
                 not isinstance(data["generated_at_utc"], str) or
@@ -855,12 +911,12 @@ def sanitize_family_rollup(raw: bytes, *, host_returncode: int) -> dict[str, obj
             if (type(row) is not dict or set(row) != fields or row["family"] != expected or
                     any(not _positive_int(row[field], data["ledger_count"])
                         for field in fields - {"family", "catalog_contract_candidates"}) or
-                    (data["source_variant"] == "CANDIDATE_EXTENDED" and
+                    (data["source_variant"] in {"CANDIDATE_EXTENDED", "HISTORICAL_CANDIDATE_EXTENDED"} and
                      not _positive_int(row["catalog_contract_candidates"], data["ledger_count"])) or
-                    (data["source_variant"] == "PRODUCT_BASELINE" and
+                    (data["source_variant"] in {"PRODUCT_BASELINE", "HISTORICAL_PRODUCT_BASELINE"} and
                      row["catalog_contract_candidates"] is not None) or
                     row["ppi_selection_eligible"] > row["ppi_source_fresh"] or
-                    (data["source_variant"] == "CANDIDATE_EXTENDED" and
+                    (data["source_variant"] in {"CANDIDATE_EXTENDED", "HISTORICAL_CANDIDATE_EXTENDED"} and
                      row["producer_contract_ready"] > row["catalog_contract_candidates"]) or
                     max(row["pending_evidence"], row["pending_specialized_receipt"],
                         row["blocked_source_review"]) > row["instrument_count"]):

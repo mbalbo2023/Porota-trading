@@ -563,23 +563,23 @@ def sanitize(raw: str, expected_r1: str, failed_r2: str,
 
 
 def main() -> int:
-    if "--sanitize" in sys.argv:
-        receipt = sanitize(sys.stdin.read(8193),
-            os.environ.get("RC6_RO_PREVIOUS_SHA", ""),
-            os.environ.get("RC6_RO_FAILED_DEPLOY_SHA", ""),
-            os.environ.get("RC6_RO_FAILED_CANDIDATE_SHA", ""))
-        print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
-        return 0 if receipt["state"] == "DIAGNOSTIC_ONLY" else 2
-    if "--host" not in sys.argv:
+    flags = sys.argv[1:]
+    if "--host" in flags:
+        # Historical observations can still be checked as evidence, but
+        # the old physical host dispatcher is no longer an authority.
+        print(json.dumps({"schema": SCHEMA, "state": "NO_VERIFICADO",
+                          "reason": "RETIRED_HOST_ENTRYPOINT", "read_only": True,
+                          "mutations": 0, "provider_gets": 0, "routes_called": False,
+                          "runtime_validated": False}, sort_keys=True))
         return 2
-    expected = [os.environ.get(name, "") for name in
-        ("RC6_RO_PREVIOUS_SHA", "RC6_RO_FAILED_DEPLOY_SHA",
-         "RC6_RO_FAILED_CANDIDATE_SHA")]
-    if any(not HEX40.fullmatch(value) for value in expected) or len(set(expected)) != 3:
+    if flags != ["--sanitize"]:
         return 2
-    record = observe(*expected)
-    print(json.dumps(record, sort_keys=True, separators=(",", ":")))
-    return 0 if record["state"] == "DIAGNOSTIC_ONLY" else 2
+    receipt = sanitize(sys.stdin.read(8193),
+        os.environ.get("RC6_RO_PREVIOUS_SHA", ""),
+        os.environ.get("RC6_RO_FAILED_DEPLOY_SHA", ""),
+        os.environ.get("RC6_RO_FAILED_CANDIDATE_SHA", ""))
+    print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
+    return 0 if receipt["state"] == "DIAGNOSTIC_ONLY" else 2
 
 
 if __name__ == "__main__":

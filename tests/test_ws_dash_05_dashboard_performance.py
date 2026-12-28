@@ -224,10 +224,6 @@ def test_runtime_surface_metrics_count_real_rows_and_pending_badges():
     assert metrics["literal_pending_badges"] == 1
 
 
-def test_analysis_truth_wrapper_targets_registered_annual_renderer():
-    source = __import__("pathlib").Path("zz_wave8_dashboard_live_rc6.py").read_text(encoding="utf-8")
-    assert "bg.analysis_page" not in source
-    assert "bg.annual_instrument_analysis.render_page=analysis_render_live" in source
 
 
 def test_dashboard_pages_and_observer_api_skip_full_universe_quotes():

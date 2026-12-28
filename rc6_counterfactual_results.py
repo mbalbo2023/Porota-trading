@@ -1,7 +1,7 @@
 """Closed-session profile observations. Reads never load or rescore live signals.
 
-A native receipt is authoritative, even if invalid. Only a missing receipt can
-be reconstructed. The alternative P&L covers the *same* verified closed lots
+The v2 factual capture and the committed comparison are authoritative;
+missing or invalid evidence is excluded. Alternative P&L covers the *same* verified closed lots
 or abstaining from those lots, never a new trade, fill or portfolio replay.
 """
 from __future__ import annotations
@@ -17,11 +17,9 @@ from pathlib import Path
 import sqlite3
 
 from cg_paper_workspace import checked_path, database_path, identity_from_connection
-from rc6_shadow_profiles import (ENTRY_RECEIPT, SIGNAL_BASIS, freeze_at_decision,
-                                 frozen_profiles, policy_parameters, profile_scope_error,
-                                 deferred_status, materialize_deferred)
+from rc6_counterfactual_profiles import SIGNAL_BASIS, policy_parameters, profile_scope_error
 
-RULES = "rc6.entry-profile-results.v1"
+RULES = "rc6.entry-profile-results.v2"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profile_result_cuts(
  id INTEGER PRIMARY KEY, closure_id INTEGER NOT NULL, revision INTEGER NOT NULL,
@@ -49,67 +47,44 @@ def _json(value):
 
 
 def _parameters():
-    from cf_intraday_scalping import INTRADAY_SOURCE_MAX_AGE_SECONDS
     from rc6_counterfactual_close import PROFILE_LABELS
-    return {"rules": RULES, "mode": "SHADOW", "entry_authority": False,
+    return {"rules": RULES, "mode": "POSTCLOSE_COUNTERFACTUAL", "entry_authority": False,
             "profiles": {v: policy_parameters(k) for k, v in PROFILE_LABELS.items()},
-            "scalping_reconstruction": {
-                "version": "SCALPING_HF3_NATIVE_V2", "samples": 15, "window_minutes": 45,
-                "min_net_margin": os.getenv("PAPER_SCALPING_MIN_NET_MARGIN", "0.005"),
-                "max_spread": os.getenv("PAPER_SCALPING_MAX_SPREAD", "0.005"),
-                "score_threshold": os.getenv("PAPER_SCALPING_SCORE_THRESHOLD", "0.68"),
-                "source_max_age_seconds": INTRADAY_SOURCE_MAX_AGE_SECONDS}}
+            "input_policy": "EXACT_FROZEN_PAPER_CAPTURE_AND_COMMITTED_COMPARISONS"}
 
 
-def _signal(raw, at, config):
+def _signal(raw, at, out, closure_id):
+    """Consume the exact persisted comparison; never run the hypothesis twice."""
     from rc6_counterfactual_close import _classify, _validate_decision, PROFILE_LABELS
     from rc6_decision_evidence_report import _safe_json
     payload = _safe_json(raw["payload_json"])
     kind, issue = _classify(payload, raw)
     if issue or kind != "DECISION":
         return None, issue or kind
-    symbol, issue = _validate_decision(payload, raw, at)
+    _, issue = _validate_decision(payload, raw, at)
     if issue or (issue := profile_scope_error(payload)):
         return None, issue
     engine = ENGINES.get((payload.get("runtime") or {}).get("strategy_id"))
     if not engine:
         return None, "NATIVE_STRATEGY_UNVERIFIED"
-    original = payload["inputs_used"]
-    deferred = deferred_status(payload)
-    if deferred is not None:
-        if deferred != "DEFERRED_UNTIL_POSTCLOSE":
-            return None, deferred
-        try:
-            receipt = frozen_profiles(materialize_deferred(payload, at))
-        except (ValueError, TypeError, KeyError):
-            return None, "DEFERRED_PROFILE_INPUT_INVALID"
-        # This is a closed-session reconstruction from an exact frozen manifest.
-        origin = "RECONSTRUCTED"
-    elif ENTRY_RECEIPT in original:
-        origin = "NATIVE"
-        receipt = frozen_profiles(payload)
-        if not receipt:
-            return None, "NATIVE_PROFILE_RECEIPT_INVALID"
-    else:
-        origin = "RECONSTRUCTED"
-        # Keep the originally hashed payload intact for the admission link.
-        copy = dict(payload, inputs_used=dict(original), decision=dict(payload["decision"]))
-        if engine == "SCALPING" and copy["decision"].get("symbol") is None:
-            # _validate_decision already authenticated the five-part key.
-            copy["decision"]["symbol"] = symbol
-        freeze_at_decision(copy, scalping_config=config)
-        receipt = frozen_profiles(copy)
-        if not receipt:
-            return None, "RECONSTRUCTION_INPUT_UNVERIFIED"
-    if receipt.get("comparison_basis") != SIGNAL_BASIS:
+    stored = out.execute("""SELECT inputs_json FROM decision_receipts_v3
+        WHERE closure_id=? AND decision_key=?""", (closure_id,raw["decision_key"])).fetchone()
+    if not stored:
+        return None, "COUNTERFACTUAL_RECEIPT_UNAVAILABLE"
+    receipt = json.loads(stored[0]).get("native_profile")
+    if not isinstance(receipt,dict) or receipt.get("comparison_basis") != SIGNAL_BASIS:
         return None, "SIGNAL_BASIS_UNVERIFIED"
-    profiles = {label: receipt["profiles"][name] for name, label in PROFILE_LABELS.items()}
+    records = {r["profile"]:dict(r) for r in out.execute("""SELECT profile,state,action,reason
+        FROM comparisons WHERE closure_id=? AND decision_key=?""", (closure_id,raw["decision_key"]))}
+    if records.keys() != PROFILE_LABELS.keys():
+        return None, "COUNTERFACTUAL_COMPARISONS_INCOMPLETE"
+    profiles = {label:records[name] for name,label in PROFILE_LABELS.items()}
     for profile in profiles.values():
-        if profile["state"] != "VERIFIED":
+        if profile["state"] != "VERIFIED" or profile["action"] not in ("HOLD","CANDIDATE_OPEN"):
             return None, str(profile.get("reason") or "ENTRY_EVIDENCE_INSUFFICIENT")[:128]
-    if receipt.get("observed_action") not in ("BUY", "BUY_CANDIDATE", "HOLD"):
+    if receipt.get("observed_action") not in ("BUY","BUY_CANDIDATE","HOLD"):
         return None, "OBSERVED_SIGNAL_MISSING"
-    return (payload, receipt, profiles, engine, origin), None
+    return (payload,receipt,profiles,engine,"RECONSTRUCTED"),None
 
 
 def _row(read, out, raw, signal, at, *, strict_interrupt=False):
@@ -199,12 +174,11 @@ def materialize_cut(read, out, cut, at, *, budget):
     while batch := source_rows.fetchmany(BATCH):
         budget.check("PROFILE_RESULTS")
         # Rejected rows were already classified in the hash-verified close.
-        # Avoid loading their payloads again. Scalping without a live profile
-        # is a reconstruction candidate, not a blanket exclusion.
+        # The current result consumes the already evaluated immutable baselines.
         needed = []
         for item in batch:
             if item["kind"] == "DECISION" and item["reason"] in (
-                    "FROZEN_FACTUAL_DECISION", "SCALPING_ENTRY_PROFILE_NOT_APPLICABLE"):
+                    "FROZEN_FACTUAL_DECISION",):
                 needed.append(item)
             else:
                 excluded[item["reason"] or item["kind"]] += 1
@@ -224,7 +198,7 @@ def materialize_cut(read, out, cut, at, *, budget):
                 raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
             try:
                 budget.check("PROFILE_RESULTS")
-                signal, error = _signal(raw, at, params["scalping_reconstruction"])
+                signal, error = _signal(raw, at, out, cut["id"])
                 if error:
                     excluded[error] += 1
                     continue

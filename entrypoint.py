@@ -6,7 +6,7 @@ ventana bursátil y se termina ordenadamente después del resumen de cierre.
 """
 
 # The default historical Docker image command is no longer authorized. The
-# canonical rootless compose names the three explicit IOL PAPER/SHADOW roles.
+# canonical rootless compose names the two explicit IOL PAPER-only roles.
 # Refuse before dotenv, old secret validation or any child process.
 if __name__ == "__main__":
     raise SystemExit("RC6_LEGACY_ENTRYPOINT_DISABLED_USE_DEPLOY_V2")

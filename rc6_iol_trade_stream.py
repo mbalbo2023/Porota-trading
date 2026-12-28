@@ -13,7 +13,6 @@ from types import MappingProxyType
 import time
 
 from bs_instrument_contracts import aware_datetime, decimal_value
-from rc6_iol_depth_shadow import DepthShadow
 from rc6_iol_intraday import FRESH_SECONDS
 from rc6_signal_contracts import SCALPING_TEMPORAL_CONTRACT
 
@@ -471,8 +470,6 @@ class IOLTradeStream:
 
     def _session(self, socket, token, stop, *, pool=None, slot=None):
         active = {}
-        depth = getattr(pool, "depth_shadow", None)
-        book = None
         stream_session = token_hex(32)
 
         def session_open():
@@ -483,9 +480,8 @@ class IOLTradeStream:
             if pool is not None and not session_open():
                 return  # A receive started in-session may finish after the close.
             received = self._clock()
-            if message.get("type") == "B" and depth is not None:
-                depth.record(slot, message, arrived or received)
-                return
+            if message.get("type") == "B":
+                return  # No B subscription or alternate book consumer exists.
             if message.get("type") == "Q" and self._quotes_enabled:
                 sample, field = _best_quote(message, received), "quote_at"
             else:
@@ -587,39 +583,6 @@ class IOLTradeStream:
                         self._set_state("SUBSCRIBED" if active else "SUBSCRIBING", token, active)
                         if pool is not None and active and action == "subscribe":
                             pool._subscription_restored(slot, token)
-                # B has its own ACK. It never participates in the T/Q batch,
-                # never opens a socket and cannot mark a trade subscription bad.
-                if depth is not None and active and session_open():
-                    target = depth.target(slot)
-                    if target != book:
-                        adding = book is None
-                        wire = (target if adding else book)[0]
-                        try:
-                            _send(socket, "subscribe" if adding else "unsubscribe",
-                                  trades=[], quotes=[], order_book=["|".join(wire)])
-                            if not _ack(socket, "Subscribed" if adding else "Unsubscribed",
-                                        record, clock=self._clock, active=session_open):
-                                return
-                        except StreamError as exc:
-                            if not session_open():
-                                return
-                            depth.disable("subscribe" if adding else "unsubscribe")
-                            if exc.code not in (400, 403, 404):
-                                raise
-                            # A rejection of this B request does not revoke T/Q.
-                            # Quarantine the book even if the server keeps sending.
-                            book = None
-                            depth.close(slot)
-                        except (TimeoutError, OSError, ValueError):
-                            # Late ACKs cannot be attributed safely on this socket.
-                            depth.disable()
-                            raise
-                        else:
-                            book = target if adding else None
-                            if adding:
-                                depth.acknowledge(slot, book)
-                            else:
-                                depth.close(slot)
                 sync_at = time.monotonic() + SUBSCRIPTION_SYNC_SECONDS
             if not session_open():
                 break
@@ -665,7 +628,7 @@ class IOLTradeStreamPool:
     """Share a bounded set of sockets between continuous and discovery traffic."""
 
     def __init__(self, bearer, *, clock=None, active=None, connect=None,
-                 max_connections=MAX_CONNECTIONS, open_spacing_seconds=1.0):
+                 max_connections=MAX_CONNECTIONS, open_spacing_seconds=1.0, monotonic_clock=None):
         if (type(max_connections) is not int or not 2 <= max_connections <= MAX_CONNECTIONS
                 or not isfinite(open_spacing_seconds) or open_spacing_seconds <= 0):
             raise ValueError("IOL_STREAM_POOL_INVALID_LIMITS")
@@ -719,12 +682,9 @@ class IOLTradeStreamPool:
         self._trade_cursor = 0
         self._trade_arrivals = OrderedDict()
         self._trade_timings = deque(maxlen=2048)
-        self.depth_shadow = DepthShadow()
-
-    def compare_exit_depth(self, identity, payload, received, *, asset=None):
-        token = self._bearer()
-        if token and token == self._token and self._active():
-            self.depth_shadow.compare(identity, payload, received, asset=asset)
+        self._bearer_clock = monotonic_clock or time.monotonic
+        self._bearer_generation = 0
+        self._bearer_generation_started = self._bearer_clock()
 
     def record_trade_activity(self, key, evidence, arrived, decoded_ms, *, token=None,
                               slot=None, revision=None):
@@ -1207,7 +1167,8 @@ class IOLTradeStreamPool:
             self._token = token
             self._reconnect_started.clear()
             self._reconnect_metrics.clear()
-            self.depth_shadow.reset()
+            self._bearer_generation += 1
+            self._bearer_generation_started = self._bearer_clock()
             with self._activity:
                 self._trade_arrivals.clear()
             self._blocked = ""
@@ -1278,7 +1239,6 @@ class IOLTradeStreamPool:
 
     def _connection_closed(self, slot, token, failure):
         with self._lock:
-            self.depth_shadow.close(slot)
             self._slot_ack.pop(slot, None)
             self._claims.discard(slot)
             self._open.discard(slot)
@@ -1466,7 +1426,9 @@ class IOLTradeStreamPool:
             counts = {"pool_state": state, "degradation_reason": reason, "open_connections": len(self._open),
                       "catalog_transport_keys": len(self._catalog), "continuous_desired": len(self._assigned),
                       "continuous_subscribed": len(continuous), "rotating_desired": overflow,
-                      "rotating_subscribed": len(rotating)}
+                      "rotating_subscribed": len(rotating),
+                      "bearer_generation": self._bearer_generation,
+                      "bearer_generation_ms": max(0, round((self._bearer_clock() - self._bearer_generation_started)*1000))}
             counts.update(self._reconnect_metrics)
             frames = [stream._frame_counts() for stream in self._streams]
             counts["accepted_trade_frames_total"] = sum(trade for trade, _ in frames)

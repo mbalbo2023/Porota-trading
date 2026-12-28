@@ -262,6 +262,20 @@ class A504ClassifyTests(unittest.TestCase):
 
 
 class A504MetadataTests(unittest.TestCase):
+    def test_retired_unit_is_rejected_before_local_transport(self):
+        # Exact dated unit identities are rejection-only.  They cannot
+        # authorize systemctl, D-Bus, journalctl, or a native alias.
+        retired = "porota-iol-shadow-collector-rc6"
+        with patch.object(a504, "_run") as runner:
+            for probe in (a504.inspect_systemd, a504._typed_timer_last_trigger,
+                          a504._typed_timer_wake_system):
+                with self.subTest(probe=probe.__name__), self.assertRaisesRegex(
+                        ValueError, "^UNKNOWN_UNIT$"):
+                    probe(retired)
+            with self.assertRaisesRegex(ValueError, "^UNKNOWN_UNIT$"):
+                a504.journal_invocations(retired + ".service", art())
+            runner.assert_not_called()
+
     @staticmethod
     def _source_state(**changes):
         # Actual deployed producer contract, not an invented IOL-only clock.
@@ -338,13 +352,13 @@ class A504MetadataTests(unittest.TestCase):
                     self.assertEqual(kwargs["timeout"], 3)
                     return subprocess.CompletedProcess(args, 0, raw, "")
                 self.assertEqual(a504._typed_timer_wake_system(
-                    "porota-iol-shadow-collector-rc6", runner=runner), code)
+                    "porota-iol-observation-rc6", runner=runner), code)
         with self.assertRaises(ValueError):
             a504._typed_timer_wake_system("untrusted.timer", runner=lambda *_a, **_k: None)
         def denied(args, **kwargs):
             return subprocess.CompletedProcess(args, 1, "b true\n", "denied")
         self.assertEqual(a504._typed_timer_wake_system(
-            "porota-iol-shadow-collector-rc6", runner=denied), "UNKNOWN")
+            "porota-iol-observation-rc6", runner=denied), "UNKNOWN")
 
     def test_a591_oneshot_typed_duration_buckets_with_stable_invocation(self):
         base = a504.SOURCE_UNIT
@@ -520,8 +534,8 @@ class A504MetadataTests(unittest.TestCase):
 
     def test_a570_typed_dbus_timer_property_not_human_systemctl_timespan(self):
         commands = []
-        timer = "porota-iol-shadow-collector-rc6.timer"
-        service = "porota-iol-shadow-collector-rc6.service"
+        timer = "porota-iol-observation-rc6.timer"
+        service = "porota-iol-observation-rc6.service"
         def runner(args, **kwargs):
             commands.append(args)
             if args[0] == "systemctl":
@@ -533,14 +547,14 @@ class A504MetadataTests(unittest.TestCase):
             self.assertEqual(args[:-1], [
                 "busctl", "--system", "--no-pager", "get-property",
                 "org.freedesktop.systemd1",
-                "/org/freedesktop/systemd1/unit/porota_2diol_2dshadow_2dcollector_2drc6_2etimer",
+                "/org/freedesktop/systemd1/unit/porota_2diol_2dobservation_2drc6_2etimer",
                 "org.freedesktop.systemd1.Timer"])
             self.assertEqual(kwargs["timeout"], 3)
             if args[-1] == "LastTriggerUSecMonotonic":
                 return subprocess.CompletedProcess(args, 0, "t 9990000000\n", "")
             self.assertEqual(args[-1], "WakeSystem")
             return subprocess.CompletedProcess(args, 0, "b false\n", "")
-        receipt = a504.inspect_systemd("porota-iol-shadow-collector-rc6", runner=runner)
+        receipt = a504.inspect_systemd("porota-iol-observation-rc6", runner=runner)
         self.assertEqual([cmd[0] for cmd in commands], ["systemctl", "systemctl", "busctl", "busctl"])
         self.assertEqual(receipt["query"], "READ_ONLY")
         self.assertEqual(receipt["last_trigger_us"], 9_990_000_000)
@@ -577,7 +591,7 @@ class A504MetadataTests(unittest.TestCase):
             called.append(args)
             return subprocess.CompletedProcess(args, 1, "", "denied")
         self.assertIsNone(a504._typed_timer_last_trigger(
-            "porota-iol-shadow-collector-rc6", runner=failed))
+            "porota-iol-observation-rc6", runner=failed))
         self.assertEqual(len(called), 1)
         self.assertEqual(a504.last_trigger_validation_state(None, 12345), "MISSING_OR_INVALID")
         with self.assertRaises(ValueError):
@@ -593,7 +607,7 @@ class A504MetadataTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, (
                 "LoadState=loaded\nActiveState=active\nResult=success\n"
                 "DropInPaths=/etc/systemd/system/override.conf\nNeedDaemonReload=no\n"), "")
-        receipt = a504.inspect_systemd("porota-iol-shadow-collector-rc6", runner=runner)
+        receipt = a504.inspect_systemd("porota-iol-observation-rc6", runner=runner)
         self.assertEqual(receipt["query"], "UNAVAILABLE")
         self.assertIsNone(receipt["last_trigger_us"])
         self.assertEqual(len(calls), 1)
@@ -604,10 +618,10 @@ class A504MetadataTests(unittest.TestCase):
         def runner(args, **kwargs):
             commands.append(args)
             sample = {"__REALTIME_TIMESTAMP": str(int(now.timestamp()*1_000_000)),
-                      "_SYSTEMD_UNIT": "porota-iol-shadow-collector-rc6.service",
+                      "_SYSTEMD_UNIT": "porota-iol-observation-rc6.service",
                       "_SYSTEMD_INVOCATION_ID": "a"*32}
             return subprocess.CompletedProcess(args, 0, json.dumps(sample)+"\n", "")
-        ticks = a504.journal_invocations("porota-iol-shadow-collector-rc6.service", now,
+        ticks = a504.journal_invocations("porota-iol-observation-rc6.service", now,
                                          runner=runner)
         self.assertEqual(len(ticks), 1)
         joined = " ".join(commands[0])
@@ -617,7 +631,7 @@ class A504MetadataTests(unittest.TestCase):
 
     def test_a556_journal_metadata_identifies_missing_field_without_reading_message(self):
         now = art(h=11, minute=5)
-        unit = "porota-iol-shadow-collector-rc6.service"
+        unit = "porota-iol-observation-rc6.service"
         outside = art(h=10, minute=20)
         rows = [
             {"__REALTIME_TIMESTAMP": str(int(now.timestamp() * 1_000_000)),
@@ -656,7 +670,7 @@ class A504MetadataTests(unittest.TestCase):
                     1 if reason == "MATCHED_NOMINAL_SLOTS" else 0), reason)
 
     def test_a556_absent_or_oversized_journal_has_zero_safe_counts(self):
-        unit = "porota-iol-shadow-collector-rc6.service"
+        unit = "porota-iol-observation-rc6.service"
         for output in ("invalid-json\n", "x" * (a504.MAX_JOURNAL_BYTES + 1)):
             with self.subTest(size=len(output)):
                 def runner(args, **kwargs):
@@ -672,7 +686,7 @@ class A504MetadataTests(unittest.TestCase):
         def runner(args, **kwargs):
             return subprocess.CompletedProcess(args, 0, "x"*(a504.MAX_JOURNAL_BYTES+1), "")
         self.assertIsNone(a504.journal_invocations(
-            "porota-iol-shadow-collector-rc6.service", art(), runner=runner))
+            "porota-iol-observation-rc6.service", art(), runner=runner))
 
     def test_source_real_stage_clocks_are_required_and_compatible_with_a420(self):
         state = self._source_state()
@@ -818,7 +832,7 @@ class A504MetadataTests(unittest.TestCase):
                 ("journal_metadata_state", "MATCHED_NOMINAL_SLOTS"),
                 ("observed_distinct_slots", 2),
                 ("journal_records", True),
-                ("journal_metadata_state", "SHADOW_READER_SECRET")):
+                ("journal_metadata_state", "UNTRUSTED_READER_SECRET")):
             with self.subTest(key=key,bad=bad):
                 forged = json.loads(json.dumps(data))
                 forged["roles"][0][key] = bad

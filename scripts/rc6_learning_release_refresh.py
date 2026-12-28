@@ -13,7 +13,7 @@ import sqlite3
 import time
 
 from cg_paper_workspace import capital_profile, database_path, identity_from_connection, runtime_store
-from rc6_counterfactual_close import _error, latest_complete_session, source_reader
+from rc6_learning_storage import error_code as _error, latest_complete_session, source_reader
 from scripts.rc6_source_cycle_dispatch import counterfactual_release_deferral
 from rc6_monthly_learning import materialize as materialize_monthly
 

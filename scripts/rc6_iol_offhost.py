@@ -32,8 +32,9 @@ FI_EXIT = "tests/test_rc6_fi_market_sale_authority.py::test_exit_reader_and_supe
 FI_ROUNDTRIP = "tests/test_rc6_fi_market_sale_authority.py::test_reviewed_market_lot_buys_then_sells_after_signer_ack"
 FI_LOCKED_EXIT_GUARD = ("tests/test_rc6_fi_market_sale_authority.py"
                        "::test_market_buy_freeze_cannot_admit_after_exit_signer_is_revoked")
-COLD_TO_HOT = ("tests/test_rc6_shadow_runtime_wiring.py"
-               "::test_outside_preopen_native_discovery_promotes_warm_then_hot_never_opens")
+NATIVE_PROMOTION = ("tests/test_rc6_dynamic_orchestrator.py"
+                    "::test_outside_preopen_event_promotes_prospectively_but_requires_dense_warmup")
+NATIVE_SELECTOR = "tests/test_rc6_paper_selector_retirement.py"
 CAUCION_SWEEP = ("tests/test_ws_caucion_12_live_ppi_wiring.py"
                  "::test_caucion_reconcile_and_sweep_keep_static_terms_separate_from_live_bid")
 IOL_CAUCION_SWEEP = ("tests/test_rc6_iol_caucion_book_runtime.py"
@@ -97,14 +98,6 @@ ACTIVE_ARCHIVE_MULTI_FAMILIES = frozenset({"FUTUROS", "OPCIONES"})
 PROVIDER_HOLDS = {"FUTUROS": "IOL_FUTURES_BOOK_UNVERIFIED",
                   "CAUCIONES": "IOL_REPO_REFERENCE_MISSING",
                   "FCI": "IOL_FUND_TERMS_AND_NAV_UNVERIFIED"}
-FAMILY_MODELS = {
-    "FCI": "tests/test_rc6_shadow_fund_execution.py",
-    "CAUCIONES": "tests/test_rc6_shadow_repo_execution.py",
-    "BONOS": "tests/test_rc6_shadow_debt_execution.py",
-    "OBLIGACIONES": "tests/test_rc6_shadow_debt_execution.py",
-    "LETRAS": "tests/test_rc6_letter_shadow_dispatch.py",
-}
-FAMILY_WORKER = "tests/test_rc6_shadow_family_execution.py"
 MULTI_REPLAY = (
     "tests/test_rc6_multi_replay_spot.py",
     "tests/test_rc6_multi_replay_fixed_income.py",
@@ -142,11 +135,11 @@ DOMAINS = {
                 "tests/test_rc6_native_tariff_lineage_20261226.py",
                 "tests/test_rc6_iol_fi_sale_frozen_cost_20261226.py",
                 "tests/test_rc6_native_fee_reserve_future_20261226.py"),
-    "funnels": ("tests/test_rc6_shadow_operational_funnel.py", "tests/test_rc6_shadow_entry_signals.py",
-                "tests/test_rc6_iol_coverage.py",
+    # Factual observation scheduling, warm-up and no-entry authority; no alternate funnel.
+    "funnels": ("tests/test_rc6_iol_coverage.py", NATIVE_SELECTOR,
                 "tests/test_rc6_open_fix_forward_20261209.py::test_specialized_funded_turn_reaches_the_engine_only_after_native_confirmation",
                 "tests/test_rc6_open_fix_forward_20261209.py::test_specialized_turn_rotates_and_reads_an_option_dependency_within_the_same_budget",
-                COLD_TO_HOT, LAB + "::test_ggal_paper_ledger_and_exit",
+                NATIVE_PROMOTION, LAB + "::test_ggal_paper_ledger_and_exit",
                 LAB + "::test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_reset",
                 LAB + "::test_iol_dynamic_capacity_uses_completed_live_cycle_evidence",
                 "tests/test_rc6_dynamic_orchestrator.py::test_iol_book_cannot_complete_native_ppi_spot_warmup",
@@ -176,14 +169,14 @@ DOMAINS = {
                           "tests/test_rc6_native_fixed_income_paper_model.py",
                           "tests/test_rc6_native_caucion_paper_model.py",
                           "tests/test_rc6_option_paper_strategy.py"),
-    "connected_family_models": (FAMILY_WORKER, *sorted(set(FAMILY_MODELS.values()))),
     "native_fund_history": ("tests/test_rc6_iol_native_fund_history.py",),
     "native_fund_paper": (FCI_NATIVE,),
     "native_local_etf_paper": (ETF_NATIVE,),
     "native_fi_regular_catalog_paper": (FI_CATALOG_NATIVE,),
-    "cold_fixture_storage": (
-        "tests/test_rc6_shadow_cold_audit.py::test_mutable_capture_has_no_path_and_seal_links_same_inode",
-        "tests/test_rc6_shadow_cold_audit.py::test_worker_deferred_full_sha_checkpoint_and_business_parity",
+    "paper_evidence_storage": (
+        "tests/test_rc6_preopen_scalar_storage.py::test_no_cross_read_cache_and_tampering_still_revokes_the_preopen",
+        "tests/test_rc6_paper_planned_schedule.py::test_foreign_schema_and_alias_rejected_without_change",
+        "tests/test_rc6_selection_trace.py::test_incomplete_write_does_not_evict_the_last_valid_file",
     ),
     "complementary_sources": ("tests/test_rc6_a234_cafci_fci_reference.py",
                               "tests/test_rc6_ppi_public_fci_reference.py",
@@ -206,7 +199,17 @@ def _selected(name, pattern):
     path, _, testcase = pattern.partition("::")
     prefix = path.removesuffix(".py").replace("/", ".") + "."
     # Pytest uses "::" for nested selectors. JUnit emits classes in the dotted classname.
-    return name.startswith(prefix + testcase.replace("::", "."))
+    if not testcase:
+        return name.startswith(prefix)
+    target = prefix + testcase.replace("::", ".")
+    if "[" in testcase:
+        if testcase.endswith("]"):
+            return name == target
+        # Deliberately family-scoped spot selectors still require an exact,
+        # bounded instrument case, never a similarly prefixed arbitrary test.
+        return (pattern.startswith(SPOT_MULTI_CASE + "[") and name.startswith(target)
+                and REPLAY_CASE_ID.search(name) is not None)
+    return name == target or (name.startswith(target + "[") and name.endswith("]"))
 
 
 def _summarize_instrument_cases(tests, elapsed, *, sdk_free=False):
@@ -275,11 +278,6 @@ def _failure_details(entry):
                 locations[point] = frame[3]
                 details.setdefault("exception", frame[3])
     details["frames"] = list(locations.items())[-3:]
-    if (failure_code := re.fullmatch(r"ValueError: (SHADOW_COLD_[A-Z_]+)", message)):
-        # Only producer-defined identifiers can enter a public receipt.
-        source = ROOT / "rc6_shadow_runtime/cold_audit.py"
-        if source.is_file() and "'" + failure_code[1] + "'" in source.read_text():
-            details["code"] = failure_code[1]
     return details
 
 
@@ -367,9 +365,6 @@ def summarize_focus(junit, exit_code, *, gateway_ipc, sdk_free=False):
             "market_viability": "NOT_MEASURED_OFFHOST",
             "market_blocker": PROVIDER_HOLDS.get(family, "IOL_FRESH_EXECUTABLE_PAIR_UNVERIFIED"),
         }
-        if family in FAMILY_MODELS:
-            families[family]["worker_shadow_model"] = ("SETTLED_IN_ISOLATED_WORKER"
-                if passed_patterns((FAMILY_MODELS[family], FAMILY_WORKER)) else "UNVERIFIED")
     passed = (exit_code == 0 and tests and all(tests.values()) and all(value == "PASS" for value in domains.values())
               and all(row["fixture_test"] == "PASS" and row["native_scanner"] != "UNVERIFIED"
                       and row["paper_cycle"] != "UNVERIFIED" for row in families.values()))

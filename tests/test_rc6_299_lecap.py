@@ -7,12 +7,11 @@ from pathlib import Path
 
 import pytest
 
-import rc6_fixed_income_paper_contract as native_debt
-import rc6_fixed_income_paper_issuer as native_issuer
+import rc6_fixed_income_terms_contract as debt
+import rc6_fixed_income_paper_issuer as issuer
 from rc6_fixed_income_paper_model import nominal_terms, policy_digest
 from rc6_iol_debt_receipts import dated_reference
-from rc6_shadow_runtime import debt_execution as debt, debt_issuer as issuer
-from rc6_trader_dashboard.family_execution import REASONS
+from rc6_trader_dashboard.paper_reason_labels import REASONS
 from tests.test_rc6_universe_contract_receipts import spec
 
 SOURCE = Path(__file__).parent / "fixtures" / "iol_debt_receipts_20261215"
@@ -20,8 +19,8 @@ FIXED = ("S29E7", "LETRAS", "BYMA", "ARS", "A-24HS")
 INDEXED = ("X29E7", *FIXED[1:])
 CUT = datetime.fromisoformat((SOURCE / "S29E7.utc").read_text().strip())
 EARLIER = CUT - timedelta(microseconds=1)
-GAP = "FI_SHADOW_IOL_FLOW_SINGLE_PAYMENT_UNVERIFIED"
-CER = "FI_SHADOW_PROVIDER_CER_PAYMENT_UNVERIFIED"
+GAP = "FI_MODEL_IOL_FLOW_SINGLE_PAYMENT_UNVERIFIED"
+CER = "FI_MODEL_PROVIDER_CER_PAYMENT_UNVERIFIED"
 
 
 def test_rebuild_review_from_public_receipts_and_compare_both_units():
@@ -72,25 +71,15 @@ def test_distinct_explanations_without_entry_or_cash():
     with pytest.raises(ValueError, match=CER):
         nominal_terms(INDEXED, spec(INDEXED), CUT, snapshot={})
     assert "CER" in REASONS[CER]
-    rows = {r["instrument"]: r for r in debt.evaluate({}, CUT) if r["basis"] == debt.OBSERVED}
-    for name, reason in (("S29E7", "FI_SHADOW_BOOK_MISSING"), ("X29E7", CER)):
-        r = rows[name]
-        assert r["state"] == "HOLD" and not r["events"] and r["reason"] == reason
-        evidence = r["detail"]["investment_review"]
-        assert not evidence["coupon_cash_booked"] and not evidence["entry_authority"]
-        assert evidence["issuer_reference_sha256"] == issuer.DEC15_SHA256
-        if name == "X29E7":
-            assert evidence["payment_basis"] == "CER_INDEXED"
-            assert evidence["next_payment_per_vn"] is None
-            assert "CER" in evidence["risk"]
+    terms = nominal_terms(FIXED, spec(FIXED), CUT, snapshot={})
+    assert terms["issuer_check"]["digest"] == issuer.DEC15_SHA256
+    assert terms["issuer_check"]["entry_authority"] is False
+    assert terms["flows"][0]["currency"] == "ARS"
+    assert issuer.single_payment(INDEXED, CUT) is None
 
 
-@pytest.mark.parametrize("native,shadow,attr", [
-    (native_issuer, issuer, "DEC15_SHA256"), (native_debt, debt, "LECAP_SHA256")])
-def test_policy_binds_issuer_and_schedule(monkeypatch, native, shadow, attr):
+@pytest.mark.parametrize("owner,attr", [(issuer, "DEC15_SHA256"), (debt, "LECAP_SHA256")])
+def test_policy_binds_issuer_and_schedule(monkeypatch, owner, attr):
     original = policy_digest()
-    assert getattr(native, attr) == getattr(shadow, attr)
-    monkeypatch.setattr(shadow, attr, "a" * 64)
-    assert policy_digest() == original  # observational policy has no PAPER authority
-    monkeypatch.setattr(native, attr, "a" * 64)
-    assert policy_digest() != original  # native policy still binds the exact digest
+    monkeypatch.setattr(owner, attr, "a" * 64)
+    assert policy_digest() != original  # pin is derived from the actual owner

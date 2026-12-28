@@ -147,7 +147,7 @@ class TestPITReadinessCadence(unittest.TestCase):
 class TestEquityDispatchDrawer(unittest.TestCase):
     def drawer(self, dispatch, *, age=0, blocked=False):
         from tests.test_rc6_live_selection_dashboard import OPEN, SOURCE, TREE, iol_capacity, make_live, publish_paper
-        from rc6_trader_dashboard.datasets import shadow_rows
+        from rc6_trader_dashboard.datasets import selection_rows
         from rc6_trader_dashboard.navigation import BY_KEY
         from rc6_trader_dashboard.projection import Projection, Store
         from rc6_trader_dashboard.views_live import render
@@ -158,16 +158,20 @@ class TestEquityDispatchDrawer(unittest.TestCase):
             PaperStore(database)
             with patch.dict("os.environ", {"POROTA_BUILD_SHA": SOURCE, "POROTA_CANDIDATE_TREE_SHA": TREE,
                     "POROTA_RC6_MARKET_PROVIDER": "IOL_REST", "POROTA_SHADOW_RUNTIME_ROOT": str(root)}):
-                capacity = iol_capacity()
+                # A later failed native funded cycle must not erase the
+                # earlier Equity dispatch receipt. Use the actual capacity
+                # calculator's fail-closed PAPER shape, not a partial dict.
+                capacity = iol_capacity(rate_limits=(0, 0, 1) if blocked else (0, 0, 0))
                 if blocked:
-                    capacity = dict(source="IOL_REST", status="NO_VERIFICADO", safe_limit=0,
-                                    reason_codes=["IOL_CAPACITY_CYCLE_UNVERIFIED"], observation={})
+                    self.assertEqual((capacity["status"], capacity["mode"], capacity["safe_limit"]),
+                                     ("NO_VERIFICADO", "PRODUCTION_PAPER", 0))
+                    self.assertIn("IOL_CAPACITY_RATE_LIMITED", capacity["reason_codes"])
                 capacity["observation"].update(observed_at=(OPEN - timedelta(seconds=age)).isoformat(),
                                                equity_dispatch=dispatch)
                 publish_paper(database, make_live(capacity))
                 with Store(database, now=OPEN) as store:
                     projection = Projection(store)
-                    rows = {row["engine"]: row for row in shadow_rows(projection, "capacity").rows}
+                    rows = {row["engine"]: row for row in selection_rows(projection, "capacity").rows}
                     self.assertNotIn("equity_dispatch", rows["SCALPING"])
                     return rows["EQUITY_SPOT"], render(projection, BY_KEY["en-vivo"], "capacidad")
 
