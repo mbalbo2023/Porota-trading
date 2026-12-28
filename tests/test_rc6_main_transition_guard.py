@@ -806,19 +806,41 @@ class SourceBridgeControlTests(unittest.TestCase):
             policy.write_text("deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: null\n")
             pins = {name: (digest, digest) for name in scope._MIXED_CONTROL_SOURCE_PINS if name in files
                     for digest in [hashlib.sha256((old / name).read_bytes()).hexdigest()]}
+            hold = "deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: null\n"
+            configured = "deployment:\n  release_authority_state: CONFIGURED_MAIN\n  canonical_release_ref: main\n"
+            managed = configured + "  release_provenance_mode: GITHUB_MANAGED_V1\n"
+            # The same exact historical nodes remain historical on both reviewed
+            # source stages; their result grants no admission or runtime authority.
             with patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", pins):
-                self.assertEqual(scope.historical_workflow_cases(root, old, list(files)), nodes)
-            altered = root / nodes[0].split("::")[0]
-            altered.write_text(altered.read_text() + "# drift")
-            with patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", pins):
+                for source_policy in (hold, managed):
+                    policy.write_text(source_policy)
+                    with self.subTest(policy=source_policy):
+                        self.assertEqual(scope.historical_workflow_cases(root, old, list(files)), nodes)
+                altered = root / nodes[0].split("::")[0]
+                original = altered.read_bytes()
+                altered.write_bytes(original + b"# drift")
+                for source_policy in (hold, managed):
+                    policy.write_text(source_policy)
+                    with self.subTest(drift=source_policy):
+                        with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
+                            scope.historical_workflow_cases(root, old, list(files))
+                altered.write_bytes(original)
+                for source_policy in (configured, configured + "  release_provenance_mode: UNKNOWN\n"):
+                    policy.write_text(source_policy)
+                    with self.subTest(legacy=source_policy):
+                        with self.assertRaisesRegex(ValueError, "CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED"):
+                            scope.historical_workflow_cases(root, old, list(files))
+                for source_policy in (hold.replace("null", "main"),
+                                      hold + "  release_provenance_mode: GITHUB_MANAGED_V1\n",
+                                      managed.replace("canonical_release_ref: main", "canonical_release_ref: other"),
+                                      managed.replace("CONFIGURED_MAIN", "UNKNOWN")):
+                    policy.write_text(source_policy)
+                    with self.subTest(invalid=source_policy):
+                        with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
+                            scope.historical_workflow_cases(root, old, list(files))
+                policy.write_text(managed)
                 with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
-                    scope.historical_workflow_cases(root, old, list(files))
-            policy.write_text("deployment:\n  release_authority_state: CONFIGURED_MAIN\n  canonical_release_ref: main\n")
-            with self.assertRaisesRegex(ValueError, "CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED"):
-                scope.historical_workflow_cases(root, old, list(files))
-            policy.write_text("deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: main\n")
-            with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
-                scope.historical_workflow_cases(root, old, list(files))
+                    scope.historical_workflow_cases(root, old, list(files)[1:])
 
     def test_both_exact_partitions_exec_and_historical_node_accounting(self):
         from scripts import rc6_main_ci_scope as scope
