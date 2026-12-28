@@ -395,7 +395,7 @@ jobs:
         continue-on-error: true
         env:
           RC6_PUBLIC_METADATA_TOKEN: ${{ github.token }}
-        run: /usr/bin/python3.12 -B -m scripts.rc6_cp311_public_observation --inspect-archive --authenticated-metadata --output "$RUNNER_TEMP/rc6-cp311-public-asset-observation.json"
+        run: /usr/bin/python3.12 -B -m scripts.rc6_cp311_public_observation --inspect-archive --archive-layout-v2 --authenticated-metadata --output "$RUNNER_TEMP/rc6-cp311-public-asset-observation.json"
       - name: Preserve non-authorizing CP311 asset observation
         if: ${{ always() && steps.cp311-asset-observation.outcome != 'skipped' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

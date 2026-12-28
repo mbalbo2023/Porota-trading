@@ -859,6 +859,9 @@ def test_control_custody_observation_exact_protected_main_only():
     doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
     guard._control_custody_observation_contract(doc)
     assert "control-custody-observation" not in doc["jobs"]["application"]["needs"]
+    job = doc["jobs"]["control-custody-observation"]
+    assert " --inspect-archive --archive-layout-v2 --authenticated-metadata " in job["steps"][1]["run"]
+    assert "--archive-layout-v2" not in job["steps"][3]["run"]
 
 
 @pytest.mark.parametrize("mutant", ["unprotected", "new-runner-on-product", "credentials", "run-tool",
@@ -900,7 +903,7 @@ def test_resolute_observation_cannot_expand_source_hold(mutant):
 @pytest.mark.parametrize("mutant", ["unprotected", "credentials", "host-environment",
                                    "upload-directory", "install", "alter-ref", "aggregate-authority",
                                    "metadata-token-on-wheel", "metadata-token-job-wide", "metadata-token-missing",
-                                   "metadata-option-missing", "extra-permission"])
+                                   "metadata-option-missing", "layout-v2-option-missing", "layout-v2-option-on-wheel", "extra-permission"])
 def test_control_custody_observer_boundary_rejects_mutation(mutant):
     doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
     job = doc["jobs"]["control-custody-observation"]
@@ -924,6 +927,10 @@ def test_control_custody_observer_boundary_rejects_mutation(mutant):
         job["steps"][1].pop("env")
     elif mutant == "metadata-option-missing":
         job["steps"][1]["run"] = job["steps"][1]["run"].replace(" --authenticated-metadata", "")
+    elif mutant == "layout-v2-option-missing":
+        job["steps"][1]["run"] = job["steps"][1]["run"].replace(" --archive-layout-v2", "")
+    elif mutant == "layout-v2-option-on-wheel":
+        job["steps"][3]["run"] = job["steps"][3]["run"] + " --archive-layout-v2"
     elif mutant == "extra-permission":
         job["permissions"]["actions"] = "write"
     else:

@@ -148,7 +148,7 @@ TOOLCHAIN_MEASUREMENT_FILES = (
     'tests/test_rc6_resolute_signed_toolchain_observation.py',
     'tests/test_rc6_main_ci_scope.py',
 )
-TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "083077e51052996be85a69925328d9dfe982963d267339936d61b97d6057222e"
+TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "1431bd83f340b87ce1a00cefa8597a1ebdaf8bdf56de9b6cead640e9b8cbaa35"
 TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
@@ -754,7 +754,7 @@ def _control_custody_observation_contract(doc):
                  "timeout-minutes": minutes, "continue-on-error": True,
                  **({"env": {"RC6_PUBLIC_METADATA_TOKEN": "${{ github.token }}"}} if kind == "asset" else {}),
                  "run": '/usr/bin/python3.12 -B -m scripts.' + module +
-                        (' --inspect-archive --authenticated-metadata' if kind == 'asset' else '') +
+                        (' --inspect-archive --archive-layout-v2 --authenticated-metadata' if kind == 'asset' else '') +
                         ' --output "$RUNNER_TEMP/' + filename + '"'},
                 {"name": "Preserve non-authorizing CP311 " + kind + " observation",
                  "if": "${{ always() && steps." + stem + ".outcome != 'skipped' }}",
