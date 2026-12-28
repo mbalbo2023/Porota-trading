@@ -21,6 +21,8 @@ HISTORY = "tests/test_history.py"
 MOVED = FIRST + "::TestPhase::test_moved"
 NODES = [FIRST + "::TestPhase::test_pass", SECOND + "::test_values[uno]",
          SECOND + "::test_values[dos]"]
+# Inert test-only values for guards and mocked subprocesses. Never qualify tools.
+INERT_NAMESPACE_PINS = {"unshare": "a" * 64, "bwrap": "b" * 64, "setpriv": "c" * 64}
 
 
 class RunnerCanary(unittest.TestCase):
@@ -298,7 +300,7 @@ time.sleep(10)
             "trusted_plan_sha256": dual.canonical_digest(self.plan),
             "expected": self.expected, "collector_job_id": 987,
             "source_root": self.source, "evidence_parent": self.evidence,
-            "trusted_plugin_pins": self.pins, "namespace_tool_pins": self.namespace_pins(),
+            "trusted_plugin_pins": self.pins, "namespace_tool_pins": dict(INERT_NAMESPACE_PINS),
             **kwargs})
 
     def test_collector_only_seals_actual_collection_without_trust(self):
@@ -308,10 +310,12 @@ time.sleep(10)
         except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
             if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
                 self.fail("actual Linux namespace canary required but setup failed")
-            with self.assertRaises(runner.RunnerHold):
+            with patch.object(runner, "_run_pytest") as execute, self.assertRaises(runner.RunnerHold):
                 self.collect_phase(namespace_tool_pins={})
+            execute.assert_not_called()
+            self.assertEqual(list(self.evidence.iterdir()), [])
             return
-        proof = self.collect_phase()
+        proof = self.collect_phase(namespace_tool_pins=pins)
         self.assertEqual(proof["status"], "LOCAL_CONTROL_COLLECTION_SEAL_ONLY")
         self.assertEqual(proof["identity"], self.expected)
         self.assertEqual(proof["collector_job_id"], 987)
@@ -340,8 +344,10 @@ time.sleep(10)
         except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
             if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
                 self.fail("actual Linux namespace canary required but setup failed")
-            with self.assertRaises(runner.RunnerHold):
+            with patch.object(runner, "_run_pytest") as execute, self.assertRaises(runner.RunnerHold):
                 self.collect_phase(phase="HISTORICAL", namespace_tool_pins={})
+            execute.assert_not_called()
+            self.assertEqual(list(self.evidence.iterdir()), [])
             return
         candidate = self.expected.copy()
         # Both historical tests would fail if run rather than collected.
@@ -352,7 +358,7 @@ time.sleep(10)
         self.expected = candidate
         self.plan.update(historical_commit=historical_sha, historical_tree=historical_tree)
         with patch.object(dual, "HISTORY", historical_sha), patch.object(dual, "HISTORY_TREE", historical_tree):
-            proof = self.collect_phase(phase="HISTORICAL")
+            proof = self.collect_phase(phase="HISTORICAL", namespace_tool_pins=pins)
             self.assertEqual(proof["scope_sha256"], dual._scope_digest(self.plan, "HISTORICAL"))
         self.assertEqual(proof["identity"], candidate)
         self.assertEqual(proof["source_sha"], historical_sha)
@@ -364,13 +370,40 @@ time.sleep(10)
         self.assertIs(proof["independent_collection_certified"], False)
 
     def test_collection_requires_explicit_job_identity_and_namespace_never_falls_back(self):
-        for options in ({"collector_job_id": 0}, {"collector_job_id": True},
-                        {"expected": {**self.expected, "candidate_tree_sha": "f" * 40}},
-                        {"namespace_tool_pins": None}, {"namespace_tool_pins": {}},
-                        {"trusted_plan_sha256": "f" * 64}):
-            with self.subTest(options=options), self.assertRaises(runner.RunnerHold):
+        for options, reason in (
+                ({"collector_job_id": 0}, "CONTROL_COLLECTION_JOB_ID_REQUIRED"),
+                ({"collector_job_id": True}, "CONTROL_COLLECTION_JOB_ID_REQUIRED"),
+                ({"expected": {**self.expected, "candidate_tree_sha": "f" * 40}}, "CONTROL_RUNNER_SOURCE_UNVERIFIED"),
+                ({"namespace_tool_pins": None}, "CONTROL_COLLECTION_NAMESPACE_REQUIRED"),
+                ({"namespace_tool_pins": {}}, "CONTROL_COLLECTION_EVIDENCE_UNVERIFIED"),
+                ({"trusted_plan_sha256": "f" * 64}, "CONTROL_RUNNER_PLAN_UNVERIFIED")):
+            with self.subTest(options=options), patch.object(self, "namespace_pins", side_effect=AssertionError(
+                    "guard fixture must not read namespace executables")) as read_pins, patch.object(
+                    runner, "_run_pytest") as execute, self.assertRaisesRegex(runner.RunnerHold, reason):
                 self.collect_phase(**options)
+            read_pins.assert_not_called()
+            execute.assert_not_called()
             self.assertEqual(list(self.evidence.iterdir()), [])
+
+    def test_collector_actual_missing_tool_is_fail_closed_without_execution(self):
+        absent = self.base / "missing-bin" / "bwrap"
+        self.assertFalse(absent.exists())
+        # Real tool verifier, absent file first so the failure does not depend
+        # on which other tools happen to be installed in product/source CI.
+        tools = (absent, *(p for p in namespace.TOOLS if p.name != "bwrap"))
+        original_lstat = Path.lstat
+        observed = []
+        def observe_missing(path, *args, **kwargs):
+            if path == absent:
+                observed.append(path)
+            return original_lstat(path, *args, **kwargs)
+        with patch.object(namespace, "TOOLS", tools), patch.object(Path, "lstat", observe_missing), patch.object(
+                runner, "_run_pytest") as execute, self.assertRaisesRegex(
+                runner.RunnerHold, "CONTROL_COLLECTION_EVIDENCE_UNVERIFIED"):
+            self.collect_phase()
+        self.assertEqual(observed, [absent])
+        execute.assert_not_called()
+        self.assertEqual(list(self.evidence.iterdir()), [])
 
     def test_missing_forged_or_red_collection_never_seals(self):
         valid = shards.manifest(self.expected["candidate_sha"], self.expected["candidate_tree_sha"], NODES)
@@ -393,8 +426,14 @@ time.sleep(10)
                 if extra:
                     (evidence / "extra").touch(mode=0o600)
                 return exit_code
-            with self.subTest(label=label), patch.object(runner, "_run_pytest", side_effect=fake), self.assertRaises(runner.RunnerHold):
+            # The negative case is the manifest/exit boundary, not tool
+            # installation. Mock only the tool verification and child; assert
+            # both were reached rather than accepting an earlier tool HOLD.
+            with self.subTest(label=label), patch.object(namespace, "verify_tools") as verify, patch.object(
+                    runner, "_run_pytest", side_effect=fake) as execute, self.assertRaises(runner.RunnerHold):
                 self.collect_phase()
+            verify.assert_called_once_with(INERT_NAMESPACE_PINS)
+            execute.assert_called_once()
             self.assertEqual(list(self.evidence.iterdir()), [])
 
     def test_existing_execution_rejects_collection_nonzero_even_with_matching_manifest(self):
@@ -404,9 +443,10 @@ time.sleep(10)
             path.write_text(json.dumps(shards.manifest(self.expected["candidate_sha"], self.expected["candidate_tree_sha"], NODES)))
             path.chmod(0o600)
             return 1
-        with patch.object(runner, "_run_pytest", side_effect=fake), self.assertRaisesRegex(
+        with patch.object(runner, "_run_pytest", side_effect=fake) as execute, self.assertRaisesRegex(
                 runner.RunnerHold, "CONTROL_RUNNER_COLLECTION_RED_OR_INCOMPLETE"):
-            self.run_phase(namespace_tool_pins=self.namespace_pins())
+            self.run_phase(namespace_tool_pins=dict(INERT_NAMESPACE_PINS))
+        execute.assert_called_once()
         self.assertEqual(list(self.evidence.iterdir()), [])
 
 

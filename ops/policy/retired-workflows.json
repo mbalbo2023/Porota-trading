@@ -3049,7 +3049,7 @@
       "scripts/rc6_control_partition_runner.py": "9e39b200106f4347eb7751931a61a95f05a3e84f2fa2ee12fdbb45f3f8a2e9f1",
       "scripts/rc6_control_provenance_canary.py": "d5d98b7155b7b82b2d26894daf6f7326c13c3dfaac13c3c32289eaac218081c1",
       "scripts/rc6_control_provenance_hosted.py": "91f4208b7ae2ed62c110da7a42871604d19e8749eab20cea6a3b583e6142db20",
-      "tests/test_rc6_control_partition_runner.py": "ea50a98ca7279dd6e7d7cd3daf09a1b66e97e0b6711cc081fee93bc3ade369b8"
+      "tests/test_rc6_control_partition_runner.py": "a53e7c5c16962e270bb6f7dd05e48bd23b45925e425629eddd729c4acc0d6444"
     },
     "previous_revision_sha256": "fb2e13c5595ba5482c46f4bd5b1e1d566ca283cf6996bf816c3bc0eb8f2f0040",
     "reason": "Post-merge manual synthetic hosted canary only, v2 collector/issuer/wire commitments, terminal release HOLD, no host or real evidence transfer.",

@@ -115,7 +115,7 @@ CONTROL_HOSTED_FILES = (
     "scripts/rc6_control_partition_runner.py", "scripts/rc6_control_partition_namespace.py",
     "scripts/rc6_control_partition_issuer.py", "tests/test_rc6_control_partition_runner.py",
 )
-SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "c2a9e40e0ac179e3dd29c27f29a47e68664a91c111ee2ccf60c89776477835a7"
+SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "297843a3dc1de9cc61c04500f69a903e22957751c052c530494e4fe4992d6309"
 
 TOOLCHAIN_MEASUREMENT_EXTENSION = "source_hold_hosted_toolchain_measurement_revision_20261227"
 TOOLCHAIN_MEASUREMENT_FILES = ("scripts/rc6_hosted_toolchain_measurement.py", "tests/test_rc6_hosted_toolchain_measurement.py")
