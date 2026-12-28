@@ -383,6 +383,9 @@ def validate_receipt_shape(plan, receipt, expected):
     and same-run immutable artifact custody. This function cannot prove that
     provenance and intentionally returns no release or exclusion authority.
     """
+    from scripts import rc6_control_partition_issuer as issuer
+    from scripts import rc6_ci_shard_quorum as shards
+
     identity = {"repository", "workflow_path", "candidate_sha", "candidate_tree_sha", "run_id", "run_attempt"}
     try:
         _require(set(expected) == identity and expected["repository"] == REPO and
@@ -396,6 +399,20 @@ def validate_receipt_shape(plan, receipt, expected):
                  all(type(receipt[k]) is type(expected[k]) and receipt[k] == expected[k] for k in identity) and
                  receipt["plan_sha256"] == canonical_digest(plan) and receipt["automatic_go"] is False and
                  receipt["artifact_admission"] is False, "DUAL_SUITE_RECEIPT_BINDING")
+        # A self-consistent summary must still be possible under the same
+        # exact scope the independent issuer requires. Historical moved and
+        # whole-module node identities are mandatory; each other whole
+        # module requires at least one node. Current requires at least one
+        # node in every current module. These are mathematical lower bounds,
+        # not independently observed collection counts or a trust assertion.
+        try:
+            current, historical, moved, whole = issuer._scope(plan, canonical_digest(plan))
+        except issuer.IssuerHold:
+            raise PartitionHold("DUAL_SUITE_RECEIPT_SCOPE_UNVERIFIED") from None
+        mandatory = moved | whole
+        covered = {issuer._node_parts(node)[0] for node in mandatory}
+        minima = {"HISTORICAL": len(mandatory) + len(historical - covered),
+                  "CURRENT": len(current)}
         parts = receipt["partitions"]
         _require(isinstance(parts, list) and len(parts) == 2 and [p["phase"] for p in parts] == ["HISTORICAL", "CURRENT"],
                  "DUAL_SUITE_RECEIPT_PARTITIONS")
@@ -408,8 +425,9 @@ def validate_receipt_shape(plan, receipt, expected):
             _require(set(p) == keys and p["source_sha"] == sha and p["source_tree_sha"] == tree and
                      p["scope_sha256"] == _scope_digest(plan, p["phase"]) and p["status"] == "PASS" and
                      all(type(p[k]) is int for k in ("collected", "executed", "failed", "errors", "skipped")) and
-                     p["collected"] == p["executed"] > 0 and p["failed"] == p["errors"] == p["skipped"] == 0 and
-                     isinstance(p["collected_nodeids_sha256"], str) and DIGEST.fullmatch(p["collected_nodeids_sha256"]) and
+                     p["collected"] == p["executed"] and minima[p["phase"]] <= p["collected"] <= shards.MAX_COLLECTION_NODES and
+                     p["failed"] == p["errors"] == p["skipped"] == 0 and
+                     _nonzero_sha(p["collected_nodeids_sha256"], DIGEST) and
                      p["collected_nodeids_sha256"] == p["executed_nodeids_sha256"], "DUAL_SUITE_RECEIPT_PARTITION_RED")
     except (KeyError, TypeError, AttributeError):
         raise PartitionHold("DUAL_SUITE_RECEIPT_SCHEMA") from None

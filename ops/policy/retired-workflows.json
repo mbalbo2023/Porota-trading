@@ -3065,7 +3065,7 @@
       "scripts/rc6_genesis_launcher_authority.py": "488942e92b6ce85c4547891d614dab6f3eefaa9bc0dbdad79ab1ff4122eebe7b",
       "scripts/rc6_host_credential_rotation.py": "3aad1543bb200b14c5baffe87a282d09db73650511c4b7027f09f0f88d0c13a9",
       "scripts/rc6_hosted_binding_toolchain.py": "697f43092fca7343c41543f67dc727b8de584d6deb0dc3d25ca530959fa2c5f8",
-      "scripts/rc6_hosted_toolchain_measurement.py": "135e27cd1476462637b1c4c945b6b449f0ff29e2106a6a339eb60c129db8f323",
+      "scripts/rc6_hosted_toolchain_measurement.py": "7d3b3d47b8a489cc7ef3f0ff617718ea73a4f805395fa0643705b641572ce7de",
       "scripts/rc6_rotation_guest_inventory.py": "9133b7ae1e8379fcd9aea6375363beaf439980e399c81be3a78ca59be0274af9",
       "scripts/rc6_rotation_local_binding.py": "933382114f559c7350492f3951bd18ed6280c2f677426347a6cf596042477383",
       "scripts/rc6_rotation_metadata_observer.py": "b3d4d90c8e71a981153c383352c9faaa7b4d01f3e4871dd3170a7da394909085",
@@ -3082,15 +3082,15 @@
     "source_stage": "SOURCE_BRIDGE_HOLD"
   },
   "source_hold_hosted_toolchain_measurement_revision_20261227": {
-    "schema": "rc6.hold-hosted-toolchain-measurement-extension.v1",
-    "previous_ci_sha256": "cbb48aca16cc821548f888caf844daa3bfd203c144be227b2a35e3306f039788",
+    "automatic_go": false,
     "current_ci_sha256": "6d5920c9a05d04098c6df23ec6ddca153966ea4908eaab41fda35301456748d1",
     "files_sha256": {
-      "scripts/rc6_hosted_toolchain_measurement.py": "135e27cd1476462637b1c4c945b6b449f0ff29e2106a6a339eb60c129db8f323",
-      "tests/test_rc6_hosted_toolchain_measurement.py": "507bb369f504b66adc49cc1bdd78c85a9176038077a0eac0edf135955c3058dd"
+      "scripts/rc6_hosted_toolchain_measurement.py": "7d3b3d47b8a489cc7ef3f0ff617718ea73a4f805395fa0643705b641572ce7de",
+      "tests/test_rc6_hosted_toolchain_measurement.py": "30d1fb3b7bd7568991b0e8ca132db2d2c4bb3562b0297df68a102b8aa9577abc"
     },
+    "previous_ci_sha256": "cbb48aca16cc821548f888caf844daa3bfd203c144be227b2a35e3306f039788",
+    "release_authority": false,
     "role": "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD",
-    "automatic_go": false,
-    "release_authority": false
+    "schema": "rc6.hold-hosted-toolchain-measurement-extension.v1"
   }
 }

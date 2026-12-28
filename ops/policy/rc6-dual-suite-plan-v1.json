@@ -1029,12 +1029,12 @@
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 27,
-      "declared_selector_sha256": "1cac4f17df4d8c8aaad936fa0cb08d7e322e537dba54a707d8fcfb348555ccdf",
+      "declared_selector_count": 28,
+      "declared_selector_sha256": "bc31d4964f43278b7bdff11e11c9b20c8d548175012bca7155ac9a5a50a53545",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "384a88e367efdba73fbae08a2aabd1a37d17d56d",
-      "source_sha256": "bf20ce397d7ffd93143676865432e82c46ab4eaa2d9557d044402531eede1452",
+      "source_blob": "4d43666dced82ffb4020031df52ce6fd12e1b355",
+      "source_sha256": "cb8c9234d73e9ff0f719869b6e482ca15d8038a897c6bd556195ab245523ae39",
       "whole_historical": false
     },
     {
