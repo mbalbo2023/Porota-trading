@@ -346,3 +346,102 @@ def open_execution_edge(*, plan, expected, trusted_plan_sha256, phase, role_job_
     except (InvalidTag, UnsupportedAlgorithm, ValueError, TypeError, OSError, AttributeError, KeyError,
             OverflowError, RecursionError):
         raise EnvelopeHold('CONTROL_ENVELOPE_EXECUTION_EDGE_OPEN_UNVERIFIED') from None
+
+
+DUAL_PHASE_ROLES = (*EXECUTION_ROLES, 'issuer')
+DUAL_PHASE_PIN_FIELDS = (
+    'expected_issuer_public_sha256', 'expected_collected_sha256',
+    'expected_context_anchor_sha256', 'expected_issuer_anchor_sha256',
+    'expected_custody_anchor_sha256', 'expected_artifact_sha256',
+)
+DUAL_PHASE_PHASE_FIELDS = {
+    *DUAL_PHASE_PIN_FIELDS, 'context_anchor_bytes', 'issuer_anchor_bytes',
+    'custody_anchor_bytes', 'envelope_bytes', 'issuer_private_key', 'expected_artifact_id',
+}
+
+
+def propose_dual_phase_execution_receipt(*, plan, expected, trusted_plan_sha256,
+                                         role_job_ids, phase_inputs):
+    """Compose both V2 opens and the existing issuer inside its private domain.
+
+    All coordinates and pins must be independently acquired by the trusted
+    caller. The four already materialized role IDs are shared by both phases;
+    no future consumer or summary job ID is predicted. Each phase has a fresh
+    issuer key and separate immutable archive, context, custody and collection
+    pins. This adapter rejects replay *between* phases, not a repeated call
+    with the same exact context. Authentication of the pins and an external
+    atomic one-use ledger remain prerequisites, NOT results of this function.
+    No producer path, caller-selected opener, plaintext or wire receipt is
+    exported; no artifact publication, candidate execution or authority.
+    """
+    try:
+        issuer._identity(expected)
+        issuer._scope(plan, trusted_plan_sha256)
+        require(expected['run_attempt'] == 1, 'DUAL_PHASE_FIRST_ATTEMPT')
+        require(issuer._exact(role_job_ids, set(DUAL_PHASE_ROLES))
+                and all(_edge_id(v) for v in role_job_ids.values())
+                and len(set(role_job_ids.values())) == len(DUAL_PHASE_ROLES),
+                'DUAL_PHASE_ROLE_IDS')
+        require(issuer._exact(phase_inputs, set(issuer.PHASES))
+                and all(issuer._exact(row, DUAL_PHASE_PHASE_FIELDS) for row in phase_inputs.values()),
+                'DUAL_PHASE_INPUT_SCHEMA')
+        # Snapshot exact role/phase mappings. The sensitive evidence members
+        # must be immutable, as in the independently pinned per-edge opener.
+        ids = dict(role_job_ids)
+        rows = {phase: dict(phase_inputs[phase]) for phase in issuer.PHASES}
+        for row in rows.values():
+            require(_edge_id(row['expected_artifact_id'])
+                    and all(_edge_pin(row[key]) for key in DUAL_PHASE_PIN_FIELDS)
+                    and all(type(row[key]) is bytes and 0 < len(row[key]) <= limit for key, limit in (
+                        ('context_anchor_bytes', 4096), ('custody_anchor_bytes', 4096),
+                        ('issuer_anchor_bytes', issuer.SEALED_FILE_LIMITS['collected.json'] + 4096),
+                        ('envelope_bytes', MAX_ENVELOPE))),
+                    'DUAL_PHASE_INPUT_BOUND')
+            _public_pin(_raw_public(row['issuer_private_key']), row['expected_issuer_public_sha256'])
+        # Reject shared pins/archives/ciphertexts across phases before any
+        # opening. Actual bytes are also rechecked by the existing V2 opener.
+        historical, current = (rows[phase] for phase in issuer.PHASES)
+        require(all(historical[key] != current[key] for key in (
+            *DUAL_PHASE_PIN_FIELDS, 'expected_artifact_id', 'envelope_bytes',
+            'context_anchor_bytes', 'custody_anchor_bytes', 'issuer_anchor_bytes')),
+            'DUAL_PHASE_REPLAY')
+        anchors, files, commitments = {}, {}, {}
+        roles = {name: ids[name] for name in EXECUTION_ROLES}
+        for phase in issuer.PHASES:
+            row = rows[phase]
+            files[phase] = open_execution_edge(
+                plan=plan, expected=expected, trusted_plan_sha256=trusted_plan_sha256,
+                phase=phase, role_job_ids=roles, expected_issuer_job_id=ids['issuer'], **row)
+            # These same immutable bytes were independently pin-checked,
+            # range-checked, canonicalized and context-bound by the opener.
+            anchors[phase] = dual.strict_json(row['issuer_anchor_bytes'])
+            commitments[phase] = {
+                'collected_sha256': row['expected_collected_sha256'],
+                'issuer_public_sha256': row['expected_issuer_public_sha256'],
+                'context_anchor_sha256': row['expected_context_anchor_sha256'],
+                'issuer_anchor_sha256': row['expected_issuer_anchor_sha256'],
+                'custody_anchor_sha256': row['expected_custody_anchor_sha256'],
+                'artifact_sha256': row['expected_artifact_sha256'],
+                'envelope_sha256': hashlib.sha256(row['envelope_bytes']).hexdigest(),
+            }
+        proposed = issuer.propose_sealed_control_receipt(
+            plan=plan, expected=expected, trusted_plan_sha256=trusted_plan_sha256,
+            anchors=anchors, phase_files=files)
+        flags = ('automatic_go', 'artifact_admission', 'release_authority',
+                 'runtime_authority', 'application_exclusions_activated', 'physical_custody_certified')
+        require(proposed.get('status') == 'PROPOSED_SEALED_CONTROL_RECEIPT_CONTENT_MATCH_ONLY'
+                and proposed.get('trusted_provenance') == 'NO_VERIFICADO'
+                and all(proposed.get(flag) is False for flag in flags),
+                'DUAL_PHASE_ISSUER_CONTRACT')
+        return {'schema': 'rc6.control.dual-phase-execution-observation.v1',
+                'status': 'PROPOSED_DUAL_PHASE_EXECUTION_RECEIPT_CONTENT_MATCH_ONLY',
+                'trusted_provenance': 'NO_VERIFICADO',
+                'role_job_ids_sha256': dual.canonical_digest(ids),
+                'receipt_sha256': dual.canonical_digest(proposed['receipt']),
+                'phase_commitments': commitments, **dict.fromkeys(flags, False),
+                'role_identity_authenticated': False, 'one_use_ledger_verified': False}
+    except (EnvelopeHold, issuer.IssuerHold, dual.PartitionHold, UnsupportedAlgorithm, ValueError,
+            TypeError, OSError, AttributeError, KeyError, OverflowError, RecursionError):
+        # Do not expose even a lower-level failure's diagnostic text: a failed
+        # two-phase composition may have decrypted private evidence already.
+        raise EnvelopeHold('CONTROL_ENVELOPE_DUAL_PHASE_COMPOSITION_UNVERIFIED') from None

@@ -359,3 +359,136 @@ def test_execution_edge_no_future_issuer_id_or_placeholder_at_seal(execution_edg
     args, _, _, _ = execution_edge
     with pytest.raises(envelope.EnvelopeHold):
         envelope.execution_edge_context_bytes(**{**args, 'role_job_ids': {**args['role_job_ids'], 'issuer': 0}})
+
+
+@pytest.fixture
+def dual_phase_edge_inputs(specimen):
+    """Two actual synthetic encryptions; independent pins represented by fixtures only."""
+    args, _, anchors, files = specimen
+    expected = {**args['expected'], 'run_attempt': 1}
+    roles = {'collector': 1001, 'custodian': 1002, 'executor': 1003, 'issuer': 1004}
+    phase_inputs = {}
+    for ix, phase in enumerate(issuer.PHASES):
+        key = X25519PrivateKey.generate()
+        common = {**args, 'expected': expected, 'phase': phase,
+                  'expected_issuer_public_sha256': sha(public(key)),
+                  'role_job_ids': {name: roles[name] for name in envelope.EXECUTION_ROLES},
+                  'expected_collected_sha256': sha(files[phase]['collected.json'])}
+        anchor = {**anchors[phase], 'identity': expected}
+        _, opened, custody, _ = edge_material((common, key, anchor, files[phase]))
+        # Distinct fixture artifacts for each phase; these are supplied pins,
+        # not claims about actual GitHub archive IDs or authenticated metadata.
+        artifact_id, artifact_sha = 7001 + ix, ('c' if ix == 0 else 'd') * 64
+        custody = {**custody, 'artifact_id': artifact_id, 'artifact_sha256': artifact_sha}
+        raw = canonical(custody)
+        row = {k: v for k, v in opened.items()
+               if k not in {'plan', 'expected', 'trusted_plan_sha256', 'phase',
+                            'role_job_ids', 'expected_issuer_job_id'}}
+        row.update(expected_artifact_id=artifact_id, expected_artifact_sha256=artifact_sha,
+                   custody_anchor_bytes=raw, expected_custody_anchor_sha256=sha(raw))
+        phase_inputs[phase] = row
+    return {'plan': args['plan'], 'expected': expected, 'trusted_plan_sha256': args['trusted_plan_sha256'],
+            'role_job_ids': roles, 'phase_inputs': phase_inputs}, anchors, files
+
+
+def test_dual_phase_adapter_invokes_real_opens_and_existing_issuer(dual_phase_edge_inputs, monkeypatch):
+    args, anchors, files = dual_phase_edge_inputs
+    expected_anchors = {phase: {**anchor, 'identity': args['expected']} for phase, anchor in anchors.items()}
+    reference = issuer.propose_sealed_control_receipt(plan=args['plan'], expected=args['expected'],
+                  trusted_plan_sha256=args['trusted_plan_sha256'], anchors=expected_anchors, phase_files=files)
+    opens=[]; proposals=[]
+    opener=envelope.open_execution_edge
+    propose=issuer.propose_sealed_control_receipt
+    def open_spy(**kw):
+        opens.append(kw['phase'])
+        return opener(**kw)
+    def issuer_spy(**kw):
+        proposals.append(tuple(kw['phase_files']))
+        return propose(**kw)
+    monkeypatch.setattr(envelope, 'open_execution_edge', open_spy)
+    monkeypatch.setattr(issuer, 'propose_sealed_control_receipt', issuer_spy)
+    result=envelope.propose_dual_phase_execution_receipt(**args)
+    assert opens==list(issuer.PHASES)
+    assert proposals==[issuer.PHASES]
+    assert result['status']=='PROPOSED_DUAL_PHASE_EXECUTION_RECEIPT_CONTENT_MATCH_ONLY'
+    assert result['trusted_provenance']=='NO_VERIFICADO'
+    assert result['receipt_sha256']==dual.canonical_digest(reference['receipt'])
+    assert set(result['phase_commitments'])==set(issuer.PHASES)
+    for phase,row in args['phase_inputs'].items():
+        committed=result['phase_commitments'][phase]
+        assert committed['collected_sha256']==row['expected_collected_sha256']
+        assert committed['custody_anchor_sha256']==row['expected_custody_anchor_sha256']
+        assert committed['envelope_sha256']==sha(row['envelope_bytes'])
+    assert all(result[k] is False for k in ('automatic_go','artifact_admission','release_authority',
+                'runtime_authority','application_exclusions_activated','physical_custody_certified',
+                'role_identity_authenticated','one_use_ledger_verified'))
+    serialized=json.dumps(result)
+    assert all(k not in serialized for k in ('issuer_private_key','test_synthetic_case','envelope_bytes','nodeids'))
+    assert 'receipt' not in result
+
+
+@pytest.mark.parametrize('defect', ['missing_phase','extra_phase','future_role','role_collision','bool_role',
+    'later_attempt','missing_custody','extra_field','duplicate_artifact_id','duplicate_artifact_sha',
+    'duplicate_key','duplicate_collection','duplicate_context','duplicate_issuer_anchor','duplicate_custody',
+    'duplicate_envelope','mutable_envelope'])
+def test_dual_phase_adapter_rejects_mixed_or_replayed_coordinates_before_open(dual_phase_edge_inputs, monkeypatch, defect):
+    args, _, _=dual_phase_edge_inputs
+    phases=args['phase_inputs']; historical,current=phases['HISTORICAL'],phases['CURRENT']
+    if defect=='missing_phase': del phases['CURRENT']
+    elif defect=='extra_phase': phases['EXTRA']={}
+    elif defect=='future_role': args['role_job_ids']['consumer']=1005
+    elif defect=='role_collision': args['role_job_ids']['issuer']=1003
+    elif defect=='bool_role': args['role_job_ids']['collector']=True
+    elif defect=='later_attempt': args['expected']['run_attempt']=2
+    elif defect=='missing_custody': del current['custody_anchor_bytes']
+    elif defect=='extra_field': current['private']='PRIVATE_RAW'
+    elif defect=='mutable_envelope': current['envelope_bytes']=bytearray(current['envelope_bytes'])
+    else:
+        key={'duplicate_artifact_id':'expected_artifact_id','duplicate_artifact_sha':'expected_artifact_sha256',
+             'duplicate_key':'expected_issuer_public_sha256','duplicate_collection':'expected_collected_sha256',
+             'duplicate_context':'expected_context_anchor_sha256','duplicate_issuer_anchor':'expected_issuer_anchor_sha256',
+             'duplicate_custody':'expected_custody_anchor_sha256','duplicate_envelope':'envelope_bytes'}[defect]
+        current[key]=historical[key]
+    def unopened(**_):
+        pytest.fail('invalid dual-phase coordinates must fail before opening')
+    monkeypatch.setattr(envelope,'open_execution_edge',unopened)
+    with pytest.raises(envelope.EnvelopeHold) as error:
+        envelope.propose_dual_phase_execution_receipt(**args)
+    assert 'PRIVATE_RAW' not in str(error.value)
+
+
+@pytest.mark.parametrize('defect', ['swap_phases','wrong_common_role','wrong_issuer_role','wrong_run',
+                                    'custody_bytes','issuer_anchor','context_anchor','ciphertext','issuer_key'])
+def test_dual_phase_adapter_rejects_authenticated_context_or_plaintext_mismatch(dual_phase_edge_inputs,
+                                                                                monkeypatch, defect):
+    args, _, _=dual_phase_edge_inputs
+    phases=args['phase_inputs']; current=phases['CURRENT']
+    if defect=='swap_phases': phases['HISTORICAL'],phases['CURRENT']=current,phases['HISTORICAL']
+    elif defect=='wrong_common_role': args['role_job_ids']['custodian']=1234
+    elif defect=='wrong_issuer_role': args['role_job_ids']['issuer']=1234
+    elif defect=='wrong_run': args['expected']['run_id']+=1
+    elif defect=='issuer_key': current['issuer_private_key']=X25519PrivateKey.generate()
+    else:
+        key={'custody_bytes':'custody_anchor_bytes','issuer_anchor':'issuer_anchor_bytes',
+             'context_anchor':'context_anchor_bytes','ciphertext':'envelope_bytes'}[defect]
+        current[key]=current[key][:-1]+bytes([current[key][-1]^1])
+    def unissued(**_):
+        pytest.fail('no receipt from partially opened or invalid dual phase')
+    monkeypatch.setattr(issuer,'propose_sealed_control_receipt',unissued)
+    with pytest.raises(envelope.EnvelopeHold):
+        envelope.propose_dual_phase_execution_receipt(**args)
+
+
+def test_dual_phase_adapter_sanitizes_issuer_failure_and_remains_stateless(dual_phase_edge_inputs, monkeypatch):
+    args, _, _=dual_phase_edge_inputs
+    first=envelope.propose_dual_phase_execution_receipt(**args)
+    # Same exact call is NOT an external atomic one-use ledger. Document the
+    # limit instead of pretending in-memory cryptography proves replay custody.
+    second=envelope.propose_dual_phase_execution_receipt(**args)
+    assert first==second and first['one_use_ledger_verified'] is False
+    def failed(**_):
+        raise issuer.IssuerHold('PRIVATE_RAW path or node')
+    monkeypatch.setattr(issuer,'propose_sealed_control_receipt',failed)
+    with pytest.raises(envelope.EnvelopeHold) as error:
+        envelope.propose_dual_phase_execution_receipt(**args)
+    assert 'PRIVATE_RAW' not in str(error.value)

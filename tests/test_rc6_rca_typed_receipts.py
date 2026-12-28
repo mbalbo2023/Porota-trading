@@ -186,3 +186,93 @@ def test_duplicate_receipt_keys_and_nonfinite_values_are_rejected():
                 "evidence_sha256": hashlib.sha256(raw).hexdigest()}
         with pytest.raises(rca.UnsafeRCAInput):
             typed.normalize(raw, meta)
+
+
+_CURRENT_CHECKS = typed.INTEGRAL_CHECKS | {'unique_observation_timer'}
+
+
+def _modern_audit(*, state='NO_VERIFICADO', reason='UNIVERSAL_TRADER_SQL_RECONCILIATION_UNVERIFIED', checks=None, bounded=None):
+    audit = {'state':state, 'scope':'DEPLOY_V2_POSTFLIGHT','reason':reason,
+             'bounded_postflight_state':'VALIDADO_RUNTIME','trader_sql_reconciliation_state':'NO_VERIFICADO',
+             'checks':dict.fromkeys(_CURRENT_CHECKS,True) if checks is None else checks}
+    if bounded is not None:
+        audit['trader_bounded_postflight']=bounded
+    return deployment(state='VALIDADO_RUNTIME',phase='COMPLETE',real_orders_sent=0,
+                      deployment_phases={'integral_audit':audit})
+
+
+def _bounded_receipt(reason='BOUNDED_TRADER_POSTFLIGHT_TRANSPORT_INVALID'):
+    from scripts import porota_actions_host as host
+    raw=deployment(state='VALIDADO_RUNTIME',real_orders_sent=0)
+    blocked=host._bounded_case_audit(raw,{'trader_bounded_postflight_cases':[]})
+    assert blocked['reason']==reason
+    return blocked
+
+
+def test_current_integral_timer_false_is_independent_observation():
+    row=_modern_audit(state='BLOQUEADO',reason='INTEGRAL_POSTFLIGHT_INCOMPLETE',
+                      checks={**dict.fromkeys(_CURRENT_CHECKS,True),'unique_observation_timer':False})
+    row['deployment_phases']['integral_audit']['bounded_postflight_state']='BLOQUEADO'
+    event,=normalize(row)['events']
+    assert event['component']=='integral_unique_observation_timer' and event['error_code']=='UNKNOWN'
+    assert event['process_state']=='BLOQUEADO'
+    row['deployment_phases']['integral_audit']['checks']['unique_observation_timer']=0
+    with pytest.raises(rca.UnsafeRCAInput):normalize(row)
+
+
+def test_current_complete_postflight_is_explicit_universal_sql_gap_not_success():
+    row=_modern_audit()
+    event,=normalize(row)['events']
+    assert (event['component'],event['error_code'],event['process_state'])==(
+        'integral_trader_sql_reconciliation','UNIVERSAL_TRADER_SQL_RECONCILIATION_UNVERIFIED','NO_VERIFICADO')
+    result=analyze(row)
+    assert result['confirmed_rca_count']==0 and result['go_decision']=='NO_AUTOMATIC_GO'
+    audit=row['deployment_phases']['integral_audit'];audit['state']='VALIDADO_RUNTIME'
+    with pytest.raises(rca.UnsafeRCAInput):normalize(row)
+
+
+def test_current_bounded_red_with_all_technical_checks_preserves_gap():
+    row=_modern_audit(state='BLOQUEADO',reason='BOUNDED_TRADER_POSTFLIGHT_BLOCKED',bounded=_bounded_receipt())
+    events=normalize(row)['events']
+    assert {(e['component'],e['error_code'],e['process_state']) for e in events}=={
+        ('integral_trader_bounded_postflight','BOUNDED_TRADER_POSTFLIGHT_TRANSPORT_INVALID','BLOQUEADO'),
+        ('integral_trader_sql_reconciliation','UNIVERSAL_TRADER_SQL_RECONCILIATION_UNVERIFIED','NO_VERIFICADO')}
+    assert analyze(row)['confirmed_rca_count']==0
+    for field,value in [('admission_authority',True),('reason',SECRET),('universal_sql_state','OBSERVED'),('case_count',True)]:
+        bad=_modern_audit(state='BLOQUEADO',reason='BOUNDED_TRADER_POSTFLIGHT_BLOCKED',bounded={**_bounded_receipt(),field:value})
+        with pytest.raises(rca.UnsafeRCAInput):normalize(bad)
+
+
+def test_legacy_six_check_success_and_partial_no_verified_stay_compatible():
+    historical=deployment(state='VALIDADO_RUNTIME',deployment_phases={'integral_audit':{
+        'state':'VALIDADO_RUNTIME','checks':dict.fromkeys(typed.INTEGRAL_CHECKS,True)}})
+    assert normalize(historical)['events']==[]
+    historical['deployment_phases']['integral_audit']={'state':'NO_VERIFICADO','checks':{'isolated_replay':True}}
+    assert normalize(historical)['events']==[]
+    historical['deployment_phases']['integral_audit']={'state':'NO_VERIFICADO','checks':dict.fromkeys(typed.INTEGRAL_CHECKS,True)}
+    with pytest.raises(rca.UnsafeRCAInput):normalize(historical)
+
+
+def test_actual_host_bounded_case_aggregate_red_and_prior_timer_red_both_observed():
+    from scripts import porota_actions_host as host
+    from scripts import rc6_trader_bounded_postflight as cases
+    raw=deployment(state='VALIDADO_RUNTIME',real_orders_sent=0,roles={'dashboard':'d'*64})
+    coordinates={**{key:raw[key] for key in host.RELEASE_COORDINATES},'dashboard_cid':'d'*64}
+    transport={'schema':'rc6.trader-bounded-postflight-transport.v1','state':'NO_VERIFICADO',
+               'reason':'DASHBOARD_POSTFLIGHT_TRANSPORT_UNAVAILABLE','verified_sessions':1,'case_count':6,
+               'read_only':True,'admission_authority':False,'browser_same_document_state':'NO_VERIFICADO',
+               'runtime_binding_state':'NO_VERIFICADO',**coordinates}
+    dashboard={'trader_bounded_postflight_transport':transport,'trader_bounded_postflight_cases':[
+        {'case':case,'private_fixture':SECRET} for case in cases.CASE_IDS[:6]]}
+    bounded=host._bounded_case_audit(raw,dashboard)
+    assert bounded['reason']=='BOUNDED_TRADER_POSTFLIGHT_CASE_BLOCKED'
+    row=_modern_audit(state='BLOQUEADO',reason='BOUNDED_TRADER_POSTFLIGHT_BLOCKED',bounded=bounded,
+                      checks={**dict.fromkeys(_CURRENT_CHECKS,True),'unique_observation_timer':False})
+    row['deployment_phases']['integral_audit']['bounded_postflight_state']='BLOQUEADO'
+    report=normalize(row)
+    assert {(e['component'],e['error_code']) for e in report['events']}=={
+        ('integral_trader_bounded_postflight','BOUNDED_TRADER_POSTFLIGHT_CASE_BLOCKED'),
+        ('integral_unique_observation_timer','UNKNOWN')}
+    assert SECRET not in json.dumps(report)
+    bounded['aggregate']['source_tree']='e'*40
+    with pytest.raises(rca.UnsafeRCAInput):normalize(row)

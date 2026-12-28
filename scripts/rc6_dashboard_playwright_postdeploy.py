@@ -1202,20 +1202,243 @@ def audit_cash_receipts(page, base_url, receipt):
     observations["receipt_clocks_visible"] = True
 
 
-def audit_family_sources(page, base_url):
+# The historical source menu is not the current catalogue or a SQL ledger.
+# This independent plan uses the pinned record's row grain, selected direct
+# source fields and source URLs, never the renderer's _references generator.
+FAMILY_SOURCE_TARGET = "/trading?family_view=fuentes"
+FAMILY_SOURCE_LABELS = {"ACCIONES":"Acciones","CEDEARS":"CEDEARs","BONOS":"Bonos","LETRAS":"Letras",
+    "OBLIGACIONES":"Obligaciones negociables","ETFS":"ETFs","OPCIONES":"Opciones","FUTUROS":"Futuros",
+    "CAUCIONES":"Cauciones","FCI":"FCI"}
+FAMILY_SOURCE_FIRST_PAGE_SECONDS = 30
+
+
+def family_source_plan():
+    from rc6_multisource_discovery import (FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256,
+                                           dated_family_source_record)
+    record=dated_family_source_record(FAMILY_SOURCE_RECORD,FAMILY_SOURCE_RECORD_SHA256)
+    data=record["families"]
+    require(set(data)==set(FAMILIES)==set(FAMILY_SOURCE_LABELS),"DASHBOARD_FAMILY_SOURCE_RECORD")
+    plan={family:[] for family in FAMILY_SOURCE_LABELS}
+
+    def add(family,name,fact,detail=(),links=()):
+        require(type(name) is str and bool(name.strip()) and
+                all(type(part) is str and bool(part.strip()) for part in (*fact,*detail,*links)),
+                "DASHBOARD_FAMILY_SOURCE_RECORD")
+        plan[family].append((name,tuple(fact),tuple(detail),tuple(links)))
+
+    def quote(family,identity,facts,source_urls,detail=()):
+        symbol,contract,venue,currency,term=identity
+        require(contract==family,"DASHBOARD_FAMILY_SOURCE_RECORD")
+        add(family,f"{symbol} · {term}",(venue,currency,*facts),detail,source_urls)
+
+    a=data["ACCIONES"]
+    quote("ACCIONES",a["variant_sample"],(f"{a['quote']['display_units_per_lot']} por lote",),
+          (record["runtime_wheel_receipt"]["url"],),("sin publicar la hora nativa del libro",))
+    programs=data["CEDEARS"]["programs"]
+    issuers={r[0]:r for r in programs["issuer_exact_symbol_matches"]}
+    for symbol,market,ratio in programs["venue_exact_symbol_matches"]:
+        parts=[programs["venue_listed_pdf_date"]];links=[programs["venue_listed_pdf"]]
+        if symbol in issuers:
+            parts.append(issuers[symbol][2]);links.append(programs["issuer_source"])
+        add("CEDEARS",symbol,(ratio,market),parts,links)
+    for symbol,item in programs["supplemented_exact_tickers"].items():
+        link=item.get("venue_source") or item.get("issuer_notice") or item["issuer_source"]
+        add("CEDEARS",symbol,(item["ratio"],item["underlying_market"]),(),(link,))
+    for family in ("BONOS","LETRAS","OBLIGACIONES","ETFS"):
+        d=data[family]
+        for variant in d["variants"]:
+            facts=[f"{variant['quote']['display_units_per_lot']} por lote"]
+            details=["sin publicar la hora nativa del libro"]
+            if family=="ETFS":
+                links=(d["broker_product"],d["published_broker_tariffs"])
+            else:
+                facts.append(variant["issuer_maturity_date"]);links=(variant["issuer_source"],)
+            quote(family,variant["identity"],facts,links,details)
+    options=data["OPCIONES"]["reference"]
+    for symbol,underlying,right,strike,_expiry,_paired,bulletin in options["series_observations"]:
+        links=[options["listing_and_clearing"]]
+        if bulletin:
+            links.append(options["venue_series_listings"][bulletin]["url"])
+        add("OPCIONES",symbol,(underlying,right,f"ejercicio {strike}"),
+            (options["venue_premium_settlement"],options["provider_settlement_label"]),links)
+    contract=data["FUTUROS"]["public_contract"]
+    add("FUTUROS",contract["code"],(contract["market"],f"{contract['notional_usd']:,}".replace(",",".")),
+        (contract["quote_and_settlement_currency"],),(contract["source"],))
+    d=data["CAUCIONES"]
+    for currency,terms in d["reference_terms"].items():
+        for item in terms:
+            day="día" if item["days"]==1 else "días"
+            add("CAUCIONES",f"{currency} · {item['days']} {day}",
+                (str(item["min_amount"]),currency),(item["due_date"][:10],),(d["venue"],))
+    d=data["FCI"];ref=d["public_class_reference"]
+    for item in ref["sample"]:
+        add("FCI",item["class_name"],(str(item["cafci_class_id"]),item["nav_per_unit"],item["nav_effective_date"]),
+            (f"{item['settlement_days_reported']} días",),(ref["official_class_page"],))
+    # Optional dated IOL+CAFCI comparison narratives use another receipt.
+    # The base file only supports the exact symbol, description and currency.
+    for item in d["iol_catalog"]:
+        add("FCI",item["asset"],(item["description"],item["currency"]))
+    require(all(0<len(rows)<=10000 and len({row[0] for row in rows})==len(rows) for rows in plan.values()),
+            "DASHBOARD_FAMILY_SOURCE_RECORD")
+    return plan
+
+
+def _family_source_href(family,offset=None):
+    require(family in FAMILY_SOURCE_LABELS,"DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+    query=FAMILY_SOURCE_TARGET+"&family="+family
+    return query if offset is None else query+"&offset="+str(offset)
+
+
+def verify_family_inline_page(snapshot,family,specs):
+    """Private DOM-versus-record subset; emit only aggregate coverage counts."""
+    reason="DASHBOARD_FAMILY_FIRST_PAGE_MISMATCH"
+    total=len(specs);n=min(10,total)
+    require(family in FAMILY_SOURCE_LABELS and type(snapshot) is dict and
+            all(type(snapshot.get(k)) is int and snapshot[k]==1 for k in
+                ("section_count","table_count","body_count","pager_count")) and
+            snapshot.get("family_heading")==FAMILY_SOURCE_LABELS[family] and
+            snapshot.get("headers")==["Instrumento o plazo","Dato comprobado","Detalle y fuente"] and
+            type(snapshot.get("row_count")) is int and snapshot["row_count"]==n and n>0 and
+            type(snapshot.get("rows")) is list and len(snapshot["rows"])==n,reason)
+    pager=snapshot.get("pager_links")
+    require(snapshot.get("pager_text")==f"1–{n} de {total:,}".replace(",",".") and
+            type(pager) is list and len(pager)==int(total>10),reason)
+    if pager:
+        link=pager[0]
+        require(type(link) is dict and link.get("text")=="Mostrar 10 más"
+                and link.get("controls")=="referencias por familia" and type(link.get("href")) is str,reason)
+        parsed=urlsplit(link["href"])
+        require(parsed.path=="/trading" and not (parsed.netloc or parsed.scheme or parsed.fragment)
+                and parse_qs(parsed.query,keep_blank_values=True)=={"family":[family],"family_view":["fuentes"],"offset":["10"]},reason)
+    detail_anchors=linked=0
+    def norm(value):
+        return " ".join(value.split()) if type(value) is str else ""
+    for rendered,(name,facts,details,links) in zip(snapshot["rows"],specs[:n]):
+        require(type(rendered) is dict and type(rendered.get("cells")) is int and rendered["cells"]==3 and rendered.get("visible") is True and
+                rendered.get("labels")==["row","Dato comprobado","Detalle y fuente"] and
+                type(rendered.get("dialogs")) is int and rendered["dialogs"]==0 and
+                norm(rendered.get("name"))==norm(name) and bool(norm(rendered.get("fact"))) and
+                bool(norm(rendered.get("detail"))) and type(rendered.get("links")) is list and
+                type(rendered.get("link_count")) is int and rendered["link_count"]==len(rendered["links"])<=32 and
+                all(type(link) is str for link in rendered["links"]),reason)
+        require(all(norm(v) in norm(rendered["fact"]) for v in facts) and
+                all(norm(v) in norm(rendered["detail"]) for v in details) and
+                all(rendered["links"].count(v)==1 for v in links),reason)
+        detail_anchors+=bool(details);linked+=bool(links)
+    return {"state":"OBSERVED","total":total,"sampled":n,"identity_matches":n,"inline_details_checked":n,
+            "source_fact_anchor_rows":n,"source_detail_anchor_rows":detail_anchors,
+            "source_link_anchor_rows":linked,"detail_mode":"INLINE_HISTORICAL_REFERENCE",
+            "full_source_field_parity":"NO_VERIFICADO","sql_reconciliation_state":"NO_VERIFICADO",
+            "admission_authority":False}
+
+
+FAMILY_INLINE_SNAPSHOT = r"""() => {
+    const text = el => {
+        const t=(el?.textContent || '').replace(/\s+/g,' ').trim();
+        return t.length <= 8192 ? t : null;
+    };
+    const panels=[...document.querySelectorAll('#terminal-content section.panel')]
+        .filter(p=>text(p.querySelector(':scope > h2'))==='Fuentes por familia · evidencia histórica');
+    const result={section_count:panels.length};
+    if(panels.length!==1) return result;
+    const panel=panels[0], tables=[...panel.querySelectorAll(':scope > table')];
+    result.table_count=tables.length;
+    if(tables.length!==1) return result;
+    const table=tables[0], bodies=[...table.tBodies], rows=[...table.querySelectorAll(':scope > tbody > tr')];
+    const pagers=[...panel.querySelectorAll(':scope > nav[aria-label="Paginación de referencias por familia"]')];
+    const visible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility==='visible';
+    Object.assign(result,{family_heading:text(panel.querySelector(':scope > h3')),
+        headers:[...table.querySelectorAll(':scope > thead th')].slice(0,4).map(text),
+        body_count:bodies.length,row_count:rows.length,pager_count:pagers.length,
+        pager_text:text(pagers[0]?.querySelector(':scope > span')),
+        pager_links:[...(pagers[0]?.querySelectorAll(':scope > a') || [])].slice(0,3).map(a=>({
+            text:text(a),href:a.getAttribute('href'),controls:a.getAttribute('aria-controls')
+        })),rows:rows.slice(0,11).map(r=>{
+            const c=[...r.cells];
+            return {cells:c.length,name:text(c[0]),fact:text(c[1]),detail:text(c[2]),
+                labels:[c[0]?.getAttribute('scope'),...c.slice(1,4).map(x=>x.getAttribute('data-label'))],
+                link_count:c[2]?.querySelectorAll('a').length || 0,
+                links:[...(c[2]?.querySelectorAll('a') || [])].slice(0,32).map(a=>a.getAttribute('href')),
+                visible:c.length===3 && c[0].tagName==='TH' && c[1].tagName==='TD' && c[2].tagName==='TD'
+                    && c.every(visible),
+                dialogs:r.querySelectorAll('dialog,button[data-detail-dialog]').length};
+        })});
+    return result;
+}"""
+
+
+def _family_remaining_ms(deadline,maximum=8000):
+    available=int((deadline-time.monotonic())*1000)
+    if available<=0:
+        raise TimeoutError("DASHBOARD_FAMILY_SOURCE_BUDGET")
+    return min(maximum,available)
+
+
+def audit_family_first_pages(sample,base_url,destinations,deadline):
+    """Bound extra read-only family observations within the existing session."""
+    from playwright.sync_api import Error as BrowserError
+    from rc6_multisource_discovery import FAMILY_SOURCE_RECORD_SHA256
+    result={"schema":"rc6.family-historical-first-page-browser.v1","state":"NO_VERIFICADO",
+            "reason":"DASHBOARD_FAMILY_SOURCE_BUDGET","source_kind":"IMMUTABLE_HISTORICAL_FILE",
+            "source_record_sha256":FAMILY_SOURCE_RECORD_SHA256,"expected_families":len(FAMILIES),
+            "observed_families":0,"sql_reconciliation_state":"NO_VERIFICADO",
+            "full_source_field_parity":"NO_VERIFICADO","admission_authority":False,
+            "families":{family:{"state":"NO_VERIFICADO"} for family in FAMILY_SOURCE_LABELS}}
+    try:
+        plan=family_source_plan()
+    except (ValueError,OSError,KeyError,TypeError):
+        result["reason"]="DASHBOARD_FAMILY_SOURCE_RECORD"
+        return result
+    deadline=min(deadline,time.monotonic()+FAMILY_SOURCE_FIRST_PAGE_SECONDS)
+    for family,label in FAMILY_SOURCE_LABELS.items():
+        view=result["families"][family]
+        try:
+            href=destinations.get(label)
+            require(href==_family_source_href(family),"DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+            url=base_url+href
+            response=sample.goto(url,wait_until="domcontentloaded",timeout=_family_remaining_ms(deadline))
+            if not response or not response.ok:
+                result["reason"]="DASHBOARD_FAMILY_SOURCE_UNAVAILABLE"
+                break
+            require(sample.url==url,"DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+            for viewport,size in (("desktop",{"width":1440,"height":900}),("tablet",{"width":800,"height":1100})):
+                _family_remaining_ms(deadline)
+                sample.set_viewport_size(size)
+                measured=verify_family_inline_page(sample.evaluate(FAMILY_INLINE_SNAPSHOT),family,plan[family])
+                require(sample.url==url,"DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+                _family_remaining_ms(deadline)
+                view[viewport]=measured
+            view["state"]="OBSERVED"
+            result["observed_families"]+=1
+        except (TimeoutError,BrowserError):
+            result["reason"]="DASHBOARD_FAMILY_SOURCE_BUDGET_OR_UNAVAILABLE"
+            break
+        except (ValueError,TypeError,KeyError):
+            view["state"]="BLOQUEADO"
+            result.update(state="BLOQUEADO",reason="DASHBOARD_FAMILY_FIRST_PAGE_MISMATCH")
+            break
+    if result["observed_families"]==len(FAMILIES):
+        result.update(state="OBSERVED",reason=None)
+    return result
+
+
+def audit_family_sources(page, base_url, *, deadline):
     from playwright.sync_api import expect
 
     menu = page.get_by_role("link", name="Fuentes por familia", exact=True)
     target = "/trading?family_view=fuentes"
-    expect(menu).to_have_attribute("href", target)
+    expect(menu).to_have_attribute("href", target, timeout=_family_remaining_ms(deadline,5000))
     checks = {}
     sample = page.context.new_page()
     try:
-        response = sample.goto(base_url + target, wait_until="domcontentloaded", timeout=8_000)
+        response = sample.goto(base_url + target, wait_until="domcontentloaded", timeout=_family_remaining_ms(deadline))
         require(response is not None and response.ok, "DASHBOARD_FAMILY_SOURCES_UNAVAILABLE")
         choices = sample.get_by_role("navigation", name="Elegir familia", exact=True).get_by_role("link")
-        destinations = {link.inner_text(): link.get_attribute("href") for link in choices.all()}
-        require(len(destinations) == len(FAMILIES), "DASHBOARD_FAMILY_SOURCE_MENU_INCOMPLETE")
+        links=choices.all()
+        destinations = {link.inner_text(timeout=_family_remaining_ms(deadline,5000)):
+                        link.get_attribute("href",timeout=_family_remaining_ms(deadline,5000)) for link in links}
+        require(len(links)==len(FAMILIES) and destinations=={label:_family_source_href(family)
+                for family,label in FAMILY_SOURCE_LABELS.items()}, "DASHBOARD_FAMILY_SOURCE_MENU_INCOMPLETE")
         for label, family, query, key, fact, source in (
             ("CEDEARs", "CEDEARS", "XLU", "XLU", "15:1 CEDEARs por subyacente", "Fuente del programa"),
             ("Opciones", "OPCIONES", "GFGC2400DI", "GFGC2400DI", "ejercicio 2400", "Aviso BYMA 19046"),
@@ -1223,20 +1446,21 @@ def audit_family_sources(page, base_url):
         ):
             href = destinations.get(label)
             require(href == target + "&family=" + family, "DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
-            response = sample.goto(base_url + href + "&q=" + query, wait_until="domcontentloaded", timeout=8_000)
+            response = sample.goto(base_url + href + "&q=" + query, wait_until="domcontentloaded", timeout=_family_remaining_ms(deadline))
             require(response is not None and response.ok, "DASHBOARD_FAMILY_SOURCE_SEARCH_FAILED")
             row = sample.locator("tr").filter(has=sample.get_by_role("rowheader", name=key, exact=True))
-            expect(row).to_contain_text(fact)
-            expect(row.get_by_role("link", name=source, exact=True)).to_be_visible()
+            expect(row).to_contain_text(fact,timeout=_family_remaining_ms(deadline,5000))
+            expect(row.get_by_role("link", name=source, exact=True)).to_be_visible(timeout=_family_remaining_ms(deadline,5000))
             checks[family] = key
             if family == "FCI":
                 candidate = sample.locator("tr").filter(has=sample.get_by_role("rowheader", name="IOLCAMA", exact=True))
-                expect(candidate).to_contain_text("Dos cierres coinciden con IOL Cash Management - Clase A")
-                expect(candidate).to_contain_text("CAFCI 3697")
-                expect(candidate).to_contain_text("12.769453 el 2026-12-03")
-                expect(candidate).to_contain_text("12.815083 el 2026-12-04")
-                expect(candidate.get_by_role("link", name="Conciliación IOL y CAFCI", exact=True)).to_be_visible()
+                expect(candidate).to_contain_text("Dos cierres coinciden con IOL Cash Management - Clase A",timeout=_family_remaining_ms(deadline,5000))
+                expect(candidate).to_contain_text("CAFCI 3697",timeout=_family_remaining_ms(deadline,5000))
+                expect(candidate).to_contain_text("12.769453 el 2026-12-03",timeout=_family_remaining_ms(deadline,5000))
+                expect(candidate).to_contain_text("12.815083 el 2026-12-04",timeout=_family_remaining_ms(deadline,5000))
+                expect(candidate.get_by_role("link", name="Conciliación IOL y CAFCI", exact=True)).to_be_visible(timeout=_family_remaining_ms(deadline,5000))
                 checks["IOLCAMA"] = "CAFCI_3697_TWO_DATED_NAVS"
+        checks["canonical_first_pages"]=audit_family_first_pages(sample,base_url,destinations,deadline)
     finally:
         sample.close()
     return checks
@@ -1541,7 +1765,9 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                             row["paper_family_coverage"] = sorted(labels)
                             if trading:
                                 expect(families.get_by_role("columnheader", name="Motivo observado del corte", exact=True)).to_be_visible()
-                                row["family_source_queries"] = audit_family_sources(page, base_url)
+                                row["family_source_queries"] = audit_family_sources(page, base_url, deadline=deadline - 30)
+                                require(row["family_source_queries"]["canonical_first_pages"]["state"] != "BLOQUEADO",
+                                        "DASHBOARD_FAMILY_FIRST_PAGE_MISMATCH")
                                 receipt["paper_only_navigation"] = audit_paper_only_navigation(page, base_url)
                             else:
                                 for label in ("Variantes en catálogo", "Variantes en el registro de aptitud", "Aptas en el registro de catálogo",

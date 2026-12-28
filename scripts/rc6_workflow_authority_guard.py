@@ -282,12 +282,25 @@ BOUNDED_POSTFLIGHT_FILES = (
     "tests/test_rc6_trader_bounded_postflight.py",
     "tests/test_rc6_302_dashboard_volume.py",
 )
+FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR = "source_hold_family_historical_first_page_successor_20261228"
+FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256 = "a2056d5fb0edf5bfb628ea688d1fcbf98e59620139c4732d213f99debca35361"
+FAMILY_HISTORICAL_FIRST_PAGE_FILES = (
+    "scripts/rc6_dashboard_playwright_postdeploy.py", "tests/test_rc6_302_dashboard_volume.py",
+)
+SHARED_CATALOG_FIXTURE_SUCCESSOR = "source_hold_shared_catalog_fixture_successor_20261228"
+SHARED_CATALOG_FIXTURE_SUCCESSOR_SHA256 = "8b5da1919b6e8174b25b4a9381d034e66678107c04ee01d8878112604e03021d"
 POST_PROBE_EXTENSION = "source_hold_post_probe_revision_20261228"
 POST_PROBE_REVISION_SHA256 = "563a6b8cd2ac14a7a3a1c17584eeeedcc7f16094e8c1abe7ddfb6b44160a69cb"
 DIRECT_NAMESPACE_NAME = "rc6-provider-direct-namespace-observation-readonly.yml"
 DIRECT_NAMESPACE_SCRIPT = "scripts/rc6_provider_direct_namespace_observation.py"
 DIRECT_NAMESPACE_FILES = (f"{WORKFLOWS}/{DIRECT_NAMESPACE_NAME}", DIRECT_NAMESPACE_SCRIPT,
                           "tests/test_rc6_provider_direct_namespace_observation.py")
+# The two independent synthetic catalog fixtures must copy the identical
+# reviewed source inventory. A new pin may never silently omit test inputs.
+SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOSTED_FILES,
+    *LOCAL_BINDING_FILES, *TOOLCHAIN_MEASUREMENT_FILES, *LIVE_RCA_NEW_MEASUREMENT_FILES,
+    *NEW_KEY_PROBE_FILES, *DIRECT_NAMESPACE_FILES, *ATTESTED_KEY_FILES, *PROVIDER_ELF_FILES,
+    *BOUNDED_POSTFLIGHT_FILES}))
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -1216,7 +1229,20 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and all(bounded.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
                     "artifact_admission", "runtime_authority", "universal_sql_authority", "same_document_authority")),
             "BOUNDED_POSTFLIGHT_SUCCESSOR_INVALID")
-    bounded_pins = bounded["current_files_sha256"]
+    family_pages = manifest.get(FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR)
+    require(type(family_pages) is dict and _digest_rows(family_pages) == FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256
+            and family_pages.get("schema") == "rc6.hold-family-historical-first-page-successor.v1"
+            and family_pages.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and family_pages.get("role") == "HISTORICAL_FAMILY_BROWSER_BOUNDED_SOURCE_ONLY_HOLD"
+            and family_pages.get("previous_bounded_postflight_successor_sha256") == BOUNDED_POSTFLIGHT_SUCCESSOR_SHA256
+            and family_pages.get("prior_files_sha256") == {p: bounded["current_files_sha256"][p]
+                                                          for p in FAMILY_HISTORICAL_FIRST_PAGE_FILES}
+            and set(family_pages.get("current_files_sha256", {})) == set(FAMILY_HISTORICAL_FIRST_PAGE_FILES)
+            and family_pages.get("families") == 10 and family_pages.get("first_page_inline_details_per_viewport") == 46
+            and all(family_pages.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                "artifact_admission", "runtime_authority", "universal_sql_authority", "same_document_authority",
+                "live_readiness_authority")), "FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_INVALID")
+    bounded_pins = {**bounded["current_files_sha256"], **family_pages["current_files_sha256"]}
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in bounded_pins.items()), "BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT")
@@ -1340,6 +1366,17 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 for path, sha in direct_pins.items()), "DIRECT_NAMESPACE_BYTES_DRIFT")
     canary_workflow = root / WORKFLOWS / CONTROL_CANARY_NAME
     canary_script = root / CONTROL_CANARY_SCRIPT
+    fixture_revision = manifest.get(SHARED_CATALOG_FIXTURE_SUCCESSOR)
+    require(type(fixture_revision) is dict and _digest_rows(fixture_revision) == SHARED_CATALOG_FIXTURE_SUCCESSOR_SHA256
+            and fixture_revision.get("schema") == "rc6.hold-shared-catalog-fixture-successor.v1"
+            and fixture_revision.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and fixture_revision.get("role") == "SYNTHETIC_TEST_FIXTURE_COMPLETE_SOURCE_ONLY_HOLD"
+            and fixture_revision.get("previous_family_historical_successor_sha256") == FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256
+            and fixture_revision.get("previous_provider_elf_successor_sha256") == PROVIDER_ELF_SUCCESSOR_SHA256
+            and fixture_revision.get("canary_test_path") == ATTESTED_KEY_HOSTED_TEST
+            and fixture_revision.get("previous_canary_test_sha256") == provider_elf["current_hosted_canary_test_sha256"]
+            and all(fixture_revision.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                    "artifact_admission", "runtime_authority")), "SHARED_CATALOG_FIXTURE_SUCCESSOR_INVALID")
     hosted = manifest.get(CONTROL_HOSTED_EXTENSION)
     if hosted is None:
         _control_canary_inert(_yaml(canary_workflow))
@@ -1367,7 +1404,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
         require(provider_elf.get("previous_hosted_canary_test_sha256") == hosted_pins[ATTESTED_KEY_HOSTED_TEST]
                 and type(provider_elf.get("current_hosted_canary_test_sha256")) is str,
                 "PROVIDER_ELF_SUCCESSOR_INVALID")
-        hosted_pins[ATTESTED_KEY_HOSTED_TEST] = provider_elf["current_hosted_canary_test_sha256"]
+        hosted_pins[ATTESTED_KEY_HOSTED_TEST] = fixture_revision["current_canary_test_sha256"]
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")

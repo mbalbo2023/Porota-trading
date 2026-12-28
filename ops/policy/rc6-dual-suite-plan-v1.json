@@ -1350,12 +1350,12 @@
     },
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 86,
-      "declared_selector_sha256": "5a850063bfb69d0f7d3b20d958fbe616c4131d4161cd60d270cd03fdd7ec7093",
+      "declared_selector_count": 88,
+      "declared_selector_sha256": "a507da81e5de8114b74459089f9454931c3fd75e94a7ab8f495e8c37d0f3cbda",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "5386b0cda631a8b086748aa80dacd31b0f213461",
-      "source_sha256": "f24ff377e0e7bbcc2e989eb76146beca123ff4b62c78eb9521e5b11018a9a2f0",
+      "source_blob": "c40fc7ad19f753f155bfe3fdcc1dc2ae54f92b63",
+      "source_sha256": "0e21465ec44e1d59d465697454a0e7aa43619a0088741999232fc305d3a07457",
       "whole_historical": false
     },
     {
