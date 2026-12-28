@@ -3274,5 +3274,21 @@
     },
     "previous_ci_sha256": "cc1a2cf700f0644d41b4c48567cc7ecab2d31bb003b71e8cdcc1370c3111459f",
     "current_ci_sha256": "c98c730e183d42487ae3d73685362069c9d145064e4d554230a98d43a08e0dc3"
+  },
+  "source_hold_verneed_layout_successor_20261228": {
+    "schema": "rc6.hold-verneed-layout-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "role": "PROTECTED_MAIN_STATIC_VERNEED_LAYOUT_FIXFORWARD_HOLD",
+    "automatic_go": false,
+    "release_authority": false,
+    "guest_access": false,
+    "mutation_authority": false,
+    "previous_live_rca_sha256": "a3bbef46aaf0fcc7dbd0ff3d9f099c264adda8836373935e61fde255eb832738",
+    "observation_run_id": 52310398879,
+    "wheel_artifact_id": 18057330282,
+    "wheel_receipt_sha256": "27179347b22d53dc7d73601880086d4c837f231bdad7cc83b761dd00c72a2fec",
+    "path": "scripts/rc6_control_ci_wheel_acquisition.py",
+    "previous_sha256": "838e6325e9fecf4d82bb831042608da6d3f69b6ad07e3fe56c03736572af20f1",
+    "current_sha256": "d708cd6b8ab1e9cc919e66148f9673abd6e91e6bff2b6c6342bc3b7f9ad2d893"
   }
 }

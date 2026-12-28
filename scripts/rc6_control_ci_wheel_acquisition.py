@@ -160,6 +160,9 @@ def _static_wheel_elf(raw):
             nonlocal budget
             length=struct.calcsize(fmt)
             off=root._mapped_elf_offset(loads,at,length)
+            # Elf64_Verneed/Vernaux and Verdef/Verdaux fields have 32-bit
+            # natural alignment. Refuse unaligned addresses/file mappings.
+            require(at%4==0 and off%4==0,"ABI_VERSION_ALIGNMENT")
             budget+=1
             require(budget<=2*ABI_MAX_VERSIONS+2*ABI_MAX_GROUPS and all(
                 off+length<=lo or hi<=off for lo,hi in occupied),"ABI_VERSION_OVERLAP_OR_BOUND")
@@ -172,9 +175,9 @@ def _static_wheel_elf(raw):
                     (0<n<=ABI_MAX_GROUPS and tags[address_tag]>0),"ABI_VERSION_GROUPS")
             return n
         def advance(current,step,last,end,phase):
-            # Preserve the exact existing acceptance predicate, but identify
-            # which terminal/forward invariant failed. No offsets or strings
-            # read from raw ELF records are included in the exception.
+            # Each chain link has its own forward extent; actual intervals
+            # are checked separately by record(). No ELF bytes go into the
+            # diagnostic.
             if last and step!=0:
                 raise VersionChainHold(phase,"FINAL_NEXT_NONZERO")
             if not last and step==0:
@@ -203,7 +206,14 @@ def _static_wheel_elf(raw):
                 end=row_at+16
                 row_at=advance(row_at,step,index==entries-1,end,"VERNAUX")
             needed[name]["versions"]=sorted(versions)
-            at=advance(at,next_,group==n-1,end,"VERNEED")
+            # LSB 5.0 Core Generic §10.7.4: independent Verneed and Vernaux
+            # arrays linked by vn_next/vn_aux offsets. Another header may
+            # precede its predecessor's auxiliary array in the file. Require
+            # a forward link beyond this header, not beyond its aux records.
+            # record() still refuses both partial and complete aliases of
+            # ANY already visited header/aux, strings, or dynamic records;
+            # it also uniquely maps and bounds every later record.
+            at=advance(at,next_,group==n-1,at+16,"VERNEED")
         definitions=set();definition_names=set();definition_rows=[];at=tags.get(0x6ffffffc,0)
         n=count(0x6ffffffc,0x6ffffffd)
         for group in range(n):

@@ -184,6 +184,11 @@ LIVE_RCA_NEW_MEASUREMENT_FILES = (
 )
 
 
+VERNEED_LAYOUT_SUCCESSOR = "source_hold_verneed_layout_successor_20261228"
+VERNEED_LAYOUT_SUCCESSOR_SHA256 = "30b78130c3ebbe2ea074c3fd84dbd1af67c690de201e6511365162cb5714479f"
+VERNEED_LAYOUT_PATH = "scripts/rc6_control_ci_wheel_acquisition.py"
+
+
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
 LOCAL_BINDING_NAME = "rc6-security-local-provider-binding-readonly.yml"
@@ -1177,6 +1182,20 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and not set(live_rca["new_measurement_sha256"]) & set(measurement_pins),
             "LIVE_RCA_SUCCESSOR_PIN_CHAIN")
     measurement_pins.update(live_rca["new_measurement_sha256"])
+    verneed = manifest.get(VERNEED_LAYOUT_SUCCESSOR)
+    require(isinstance(verneed, dict) and _digest_rows(verneed) == VERNEED_LAYOUT_SUCCESSOR_SHA256
+            and verneed.get("schema") == "rc6.hold-verneed-layout-successor.v1"
+            and verneed.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and verneed.get("role") == "PROTECTED_MAIN_STATIC_VERNEED_LAYOUT_FIXFORWARD_HOLD"
+            and verneed.get("previous_live_rca_sha256") == LIVE_RCA_SUCCESSOR_SHA256
+            and verneed.get("observation_run_id") == 52310398879
+            and verneed.get("wheel_artifact_id") == 18057330282
+            and verneed.get("wheel_receipt_sha256") == "27179347b22d53dc7d73601880086d4c837f231bdad7cc83b761dd00c72a2fec"
+            and verneed.get("path") == VERNEED_LAYOUT_PATH
+            and verneed.get("previous_sha256") == measurement_pins[VERNEED_LAYOUT_PATH]
+            and all(verneed.get(k) is False for k in ("automatic_go", "release_authority", "guest_access", "mutation_authority")),
+            "VERNEED_LAYOUT_SUCCESSOR_INVALID")
+    measurement_pins[VERNEED_LAYOUT_PATH] = verneed["current_sha256"]
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in measurement_pins.items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")

@@ -122,7 +122,7 @@ def multi_record_payload(*, defect=None):
     struct.pack_into("<qQ",data,0x2a0,0,0)
     struct.pack_into("<QQ",data,120+32,11*16,11*16)
     step={"VERNAUX-zero":0,"VERNAUX-overlap":8}.get(defect,24)
-    group_step={"VERNEED-zero":0,"VERNEED-overlap":48}.get(defect,80)
+    group_step={"VERNEED-zero":0,"VERNEED-overlap":8}.get(defect,80)
     struct.pack_into("<HHIII",data,0x500,1,2,libc,24,group_step)
     struct.pack_into("<IHHII",data,0x518,elf_hash(b"GLIBC_2.34"),0,2,version1,step)
     struct.pack_into("<IHHII",data,0x530,elf_hash(b"GLIBC_2.2.5"),2,4,version2,0)
@@ -159,6 +159,71 @@ def test_chain_nonfinal_invalid_offsets_remain_blocked(phase,which,invariant):
     assert exc.value.diagnostic == {"phase":phase,"invariant":invariant}
 
 
+def disjoint_verneed_payload(*,reverse_aux=False,defect=None):
+    """LSB 5.0 §10.7.4: array of Verneed followed by Vernaux records.
+
+    Synthetic regression for the actually observed VERNEED chain invariant,
+    not a reconstruction of the wheel bytes. The header traversal moves
+    backwards relative to its preceding auxiliary scan in both layouts.
+    """
+    data=bytearray(multi_record_payload())
+    hdr1=list(struct.unpack_from("<HHIII",data,0x500))
+    hdr2=list(struct.unpack_from("<HHIII",data,0x550))
+    aux1=list(struct.unpack_from("<IHHII",data,0x518))
+    aux2=list(struct.unpack_from("<IHHII",data,0x530))
+    aux3=list(struct.unpack_from("<IHHII",data,0x560))
+    data[0x500:0x580]=bytes(128)
+    aux1_at,aux2_at,aux3_at=(0x540,0x560,0x520) if reverse_aux else (0x520,0x530,0x540)
+    hdr1[3]=aux1_at-0x500;hdr1[4]=16
+    hdr2[3]=aux3_at-0x510
+    aux1[-1]=aux2_at-aux1_at
+    if defect=="header-exact-alias":hdr1[4]=aux1_at-0x500
+    if defect=="header-partial-alias":hdr1[4]=aux1_at-0x500+4
+    if defect=="aux-exact-alias":hdr2[3]=aux1_at-0x510
+    if defect=="aux-partial-alias":hdr2[3]=aux1_at-0x510+4
+    if defect=="header-misaligned":hdr1[4]=17
+    if defect=="aux-misaligned":hdr2[3]+=1
+    if defect=="header-unmapped":hdr1[4]=0xfffffff0
+    if defect=="aux-unmapped":hdr2[3]=0xfffffff0
+    if defect=="duplicate-provider":hdr2[2]=hdr1[2]
+    if defect=="duplicate-index":aux3[2]=aux1[2]
+    if defect=="count-drift":struct.pack_into("<Q",data,0x268,3)
+    if defect=="forged-header-from-aux":hdr1[4]=aux3_at-0x500
+    struct.pack_into("<HHIII",data,0x500,*hdr1)
+    struct.pack_into("<HHIII",data,0x510,*hdr2)
+    struct.pack_into("<IHHII",data,aux1_at,*aux1)
+    struct.pack_into("<IHHII",data,aux2_at,*aux2)
+    struct.pack_into("<IHHII",data,aux3_at,*aux3)
+    return bytes(data)
+
+
+@pytest.mark.parametrize("reverse_aux",[False,True])
+def test_disjoint_verneed_header_array_and_aux_arrays_observe_identical_requirements(reverse_aux):
+    out=acquisition._static_wheel_elf(disjoint_verneed_payload(reverse_aux=reverse_aux))
+    previous=acquisition._static_wheel_elf(multi_record_payload())
+    for key in ("needed","version_need_rows","defined_versions","version_definition_rows"):
+        assert out[key]==previous[key]
+
+
+@pytest.mark.parametrize("defect,reason",[
+    ("header-exact-alias","ABI_VERSION_OVERLAP_OR_BOUND"),
+    ("header-partial-alias","ABI_VERSION_OVERLAP_OR_BOUND"),
+    ("aux-exact-alias","ABI_VERSION_OVERLAP_OR_BOUND"),
+    ("aux-partial-alias","ABI_VERSION_OVERLAP_OR_BOUND"),
+    ("header-misaligned","ABI_VERSION_ALIGNMENT"),
+    ("aux-misaligned","ABI_VERSION_ALIGNMENT"),
+    ("header-unmapped","ABI_ELF_UNAVAILABLE"),
+    ("aux-unmapped","ABI_ELF_UNAVAILABLE"),
+    ("duplicate-provider","ABI_VERSION_NEED"),
+    ("duplicate-index","ABI_VERSION_NEEDED_ROW"),
+    ("count-drift","ABI_VERSION_CHAIN"),
+    ("forged-header-from-aux","ABI_ELF_UNAVAILABLE"),
+])
+def test_disjoint_verneed_chain_mutations_remain_fail_closed(defect,reason):
+    with pytest.raises(wheelhouse.WheelhouseHold,match=reason):
+        acquisition._static_wheel_elf(disjoint_verneed_payload(defect=defect))
+
+
 def test_loader_alteration_is_observed_but_never_approved():
     out = acquisition._static_wheel_elf(payload(defect="unknown-loader-tag"))
     assert out["unsupported_loader_features"]
@@ -184,6 +249,8 @@ def wheels(tmp_path, monkeypatch, defect=None):
                 body = b"not an ELF"
             if name == "cffi" and defect in {"abi-chain-diagnostic","abi-chain-unsafe-member"}:
                 body=payload(defect="aux-next")
+            if name == "cryptography" and defect == "abi-disjoint-verneed":
+                body=disjoint_verneed_payload(reverse_aux=True)
             member=f"{name}/_native.so" if not (name=="cffi" and defect=="abi-chain-unsafe-member") else "cffi/unsafe name.so"
             members[member] = body
         if name == "pytest" and defect == "pure-elf-hidden":
@@ -257,6 +324,18 @@ def test_optional_same_verified_transaction_observes_members_without_new_get(tmp
         assert abi[key] is False
     assert any(m["path"] == "cffi/extra.dat" for w in abi["wheels"] for m in w["elf_members"])
     assert all(m["record_content_match"] for w in abi["wheels"] for m in w["elf_members"])
+
+
+def test_same_transaction_disjoint_layout_observation_never_certifies(tmp_path,monkeypatch):
+    calls=wheels(tmp_path,monkeypatch,"abi-disjoint-verneed")
+    out=acquisition.acquire_proposed_control_wheels(tmp_path/"stage",policy_root=tmp_path,observe_abi=True)
+    receipt=out["wheel_abi_observation"]
+    assert len(calls)==18 and receipt["elf_count"]==3
+    assert receipt["external_requirements"]=={"libc.so.6":["GLIBC_2.2.5","GLIBC_2.34"],
+                                               "libm.so.6":["GLIBC_2.2.5"]}
+    assert receipt["decision"]=="HOLD" and receipt["dependency_closure"]=="NO_VERIFICADO"
+    assert not any(receipt[x] for x in ("automatic_go","release_authority","independent_approval",
+                                        "payload_execution_performed","runtime_verified","artifact_admission"))
 
 
 @pytest.mark.parametrize("defect", ["native-missing","native-not-elf","pure-elf-hidden","record-elf-drift",
