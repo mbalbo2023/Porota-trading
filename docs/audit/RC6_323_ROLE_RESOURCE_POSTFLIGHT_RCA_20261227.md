@@ -28,3 +28,16 @@ La promoción canónica, **sólo una vez autorizada la autoridad de release**, c
 | EOD, continuidad y backups | Metadatos de recepción y cursor histórico, refresco de evidencia, política de backups en el snapshot. | Conciliar cobertura/rezago/fuentes del histórico y RPO/RTO sólo con evidencia; backup suspendido no certifica recuperación. |
 
 **Siguiente paso:** una única promoción admitida y sus recibos físicos; únicamente después, obtención de observaciones read-only por el plano de control autorizado y el mismo candidato, cuando haya ventanas reales. La autoridad está bloqueada en este árbol; no despachar ahora el host, restaurar workflows viejos, forzar scheduler, provocar carga, modificar DB ni repetir deploy al faltante de una observación. Esta matriz describe condiciones verificables y separa los faltantes de cualquier afirmación de éxito.
+
+### Telegram — precursor read-only posterior al PR #1462
+
+Nuevo audit_telegram_ack: una transacción RO/query_only acotada,
+contador PAPER entero 0, conteos exactos por estado, leases vencidos,
+pendientes due, ACK válidos/invalidaciones y relojes UTC; no exporta
+message_id, destinatario, cuerpo, token ni filas. Distingue ventana sin
+eventos de eventos sin ACK, e informe persistido de entrega de la identidad
+del destinatario y atribución al release (ambas NO_VERIFICADO). Fixtures
+23/23 GREEN, 0 F/E/S, JUnit SHA256
+638a99decf75cf7bde308e59c6f931945832b0338c310b7870eb0f297807e70b.
+No se integra un workflow ni se envía mensaje, no se ejecuta guest,
+no autoriza ni impide la instalación física.

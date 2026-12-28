@@ -10,10 +10,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import stat
 import subprocess
 import sys
+import time
 from contextlib import suppress
 
 
@@ -26,12 +28,17 @@ CHECK = r'''
 import json, os, sys
 parent = json.loads(sys.argv[1]); del sys.argv[1]
 status = dict(line.split(':', 1) for line in open('/proc/self/status') if ':' in line)
-if (os.getpid() != 1 or os.getuid() != os.geteuid() or os.getuid() == 0
-        or os.getgid() != os.getegid() or os.getgid() == 0 or 0 in os.getgroups()
-        or any(os.readlink('/proc/self/ns/' + n) == v for n, v in parent.items())
-        or any(int(status[name], 16) != 0 for name in ('CapEff', 'CapPrm','CapAmb','CapInh'))
-        or status['NoNewPrivs'].strip() != '1'):
+if os.getpid() != 1:
     raise SystemExit(82)
+if (os.getuid() != os.geteuid() or os.getuid() == 0
+        or os.getgid() != os.getegid() or os.getgid() == 0 or 0 in os.getgroups()):
+    raise SystemExit(83)
+if any(os.readlink('/proc/self/ns/' + n) == v for n, v in parent.items()):
+    raise SystemExit(84)
+if any(int(status[name], 16) != 0 for name in ('CapEff', 'CapPrm','CapAmb','CapInh')):
+    raise SystemExit(85)
+if status['NoNewPrivs'].strip() != '1':
+    raise SystemExit(86)
 '''
 
 
@@ -132,13 +139,86 @@ def command(*, pins, root, plugin_files, writable, python_code, args, env):
     return sandbox
 
 
-def run(*, timeout, env, **options):
+# Diagnostics are limited to an explicitly selected inert probe. Never inspect
+# candidate stderr (including errors deliberately written by candidate code).
+PROBE_STDERR_BOUND = 4096
+_PROBE_CHECK_CODES = {82: 'PYTHON_CHECK_PID', 83: 'PYTHON_CHECK_IDENTITY',
+                      84: 'PYTHON_CHECK_NAMESPACE', 85: 'PYTHON_CHECK_CAPABILITIES',
+                      86: 'PYTHON_CHECK_NO_NEW_PRIVS'}
+_PROBE_CATEGORIES = frozenset((*_PROBE_CHECK_CODES.values(), 'UNSHARE_PERMISSION',
+                              'UNSHARE_SETUP', 'BWRAP_NAMESPACE_PERMISSION', 'BWRAP_SETUP',
+                              'SETPRIV_SETUP', 'STDERR_BOUND_EXCEEDED', 'UNKNOWN'))
+
+
+def _probe_category(code, stderr):
+    # Fixed diagnostic observations, not independent proof of the root cause.
+    if stderr is None:
+        return 'STDERR_BOUND_EXCEEDED'
+    if not stderr and code in _PROBE_CHECK_CODES:
+        return _PROBE_CHECK_CODES[code]
+    first_line = stderr.split(b'\n', 1)[0]
+    if first_line.startswith(b'unshare:'):
+        return ('UNSHARE_PERMISSION' if b'Operation not permitted' in first_line
+                or b'Permission denied' in first_line else 'UNSHARE_SETUP')
+    if first_line.startswith(b'bwrap:'):
+        return ('BWRAP_NAMESPACE_PERMISSION' if b'namespace' in first_line.lower()
+                and any(x in first_line.lower() for x in
+                        (b'not permitted', b'permission', b'not allowed')) else 'BWRAP_SETUP')
+    if first_line.startswith(b'setpriv:'):
+        return 'SETPRIV_SETUP'
+    return 'UNKNOWN'
+
+
+def probe_failure_label(error):
+    # OSError, arbitrary exception strings, paths and subprocess output are
+    # never incorporated into a public diagnostic or evidence receipt.
+    detail = getattr(error, 'probe_status', None) if isinstance(error, NamespaceHold) else None
+    if (type(detail) is tuple and len(detail) == 2 and type(detail[0]) is str
+            and detail[0] in _PROBE_CATEGORIES and type(detail[1]) is int
+            and -128 <= detail[1] <= 255):
+        return f'PROBE_{detail[0]}_EXIT_{detail[1]}'
+    return 'PROBE_UNCLASSIFIED'
+
+
+def _wait_probe(proc, timeout):
+    # Drain promptly (including after saturation); retain at most 4096 bytes
+    # in memory and use the same wall timeout as the non-diagnostic path.
+    # Neither a full pipe nor noisy stderr can extend the deadline.
+    deadline = time.monotonic() + timeout
+    raw = bytearray()
+    truncated = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        ready, _, _ = select.select([proc.stderr], [], [], min(remaining, 0.05))
+        if ready:
+            chunk = os.read(proc.stderr.fileno(), PROBE_STDERR_BOUND)
+            if not chunk:
+                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                return code, None if truncated else bytes(raw)
+            capacity = PROBE_STDERR_BOUND - len(raw)
+            if len(chunk) > capacity:
+                truncated = True
+            raw.extend(chunk[:capacity])
+        elif proc.poll() is not None:
+            return proc.returncode, None if truncated else bytes(raw)
+
+
+def run(*, timeout, env, diagnostic_probe=False, **options):
+    require(type(diagnostic_probe) is bool and (not diagnostic_probe or
+            (options.get('python_code') == 'pass' and not options.get('args')
+             and not options.get('plugin_files'))), 'CONTROL_NAMESPACE_DIAGNOSTIC_NOT_INERT')
     argv = command(env=env, **options)
     proc = subprocess.Popen(argv, cwd='/', env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'},
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+                            stderr=subprocess.PIPE if diagnostic_probe else subprocess.DEVNULL,
+                            close_fds=True, start_new_session=True)
     try:
-        code = proc.wait(timeout=timeout)
+        if diagnostic_probe:
+            code, stderr = _wait_probe(proc, timeout)
+        else:
+            code = proc.wait(timeout=timeout)
     except BaseException:
         # No result/seal on timeout or interruption. Outer unshare's
         # --kill-child and bwrap --die-with-parent terminate the namespace
@@ -148,6 +228,13 @@ def run(*, timeout, env, **options):
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait(timeout=10)
         raise
+    finally:
+        if diagnostic_probe:
+            proc.stderr.close()
+    if code != 0 and diagnostic_probe:
+        error = NamespaceHold('CONTROL_NAMESPACE_SETUP_OR_EXECUTION_RED')
+        error.probe_status = (_probe_category(code, stderr), code)
+        raise error
     require(code == 0, 'CONTROL_NAMESPACE_SETUP_OR_EXECUTION_RED')
     # unshare waited for bwrap, bwrap waited for the PID namespace init.
     # Only after successful exit may outer collector read the sandbox output.

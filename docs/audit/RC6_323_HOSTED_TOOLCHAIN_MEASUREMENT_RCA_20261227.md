@@ -87,3 +87,6 @@ un control queda HOLD; no se introducen versiones sustitutas ni instalaciones.
 RED reproducido (1 fallo); GREEN 27 pruebas focalizadas, 0 F/E/S,
 JUnit SHA256 3df192b7a006fb5516b051d97e51eeff879e157cbc705f1e30d951452eb81ec3.
 El snapshot/índice/bytes reales no se observaron aún.
+
+Authenticated 28 Dec 01:39 ART: main aa85798fb5271c50ca5eb5ffd1d1a375b20329cf, run 52225747254 artifact 18021917310 exact ZIP 2049 bytes SHA256 de78bd1f414ae82dfeaab574fb76152509fe066f687850c1b9172adf6ab326d8. JSON 2f1911f2d11e5272e879f369dba07d74112bd3b791d94b60e5b083294fa69186 OBSERVED COMPLETE; four packages, two exact signed snapshots, no substitution, installed binaires match except bwrap absent (archive pin observed). Catalog RCA closed; namespace runtime trust pending. Canario 52226236677 prepare MATCH_ONLY, then 2 RED namespace tests (job 161503407578), RCA in progress.
+Protected-main run 52225747254 all four jobs GREEN after exact tree merge; product 14828/0F/E/S (14569 active, 259 archived), JUnit 18e378027329c303604e20465c3a5e7cb07a7e6d88bded301316d6818d5caa8d; controls 2084 + 1730 subtests + 2066 historical. No image, artifact or runtime evidence.

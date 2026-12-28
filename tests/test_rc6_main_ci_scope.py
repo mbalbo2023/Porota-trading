@@ -125,7 +125,10 @@ class MainCiScopeTests(unittest.TestCase):
             'Repository tests / application when present',
             'Isolated source product regression (no release artifact)',
             'Independent current and historical control regression',
+            'Observe control dependency bytes only (HOLD)',
         })
+        # This measurement is not a required release quorum input.
+        self.assertNotIn('control-custody-observation', ci['jobs']['application']['needs'])
         ownership = yaml.load((workflows / 'checkpoint-attestation.yml').read_text(),
                               Loader=yaml.BaseLoader)
         self.assertEqual({job.get('name', key) for key, job in ownership['jobs'].items()},
@@ -223,8 +226,7 @@ class MainCiScopeTests(unittest.TestCase):
 
     def test_proposed_observed_control_wheel_lock_exact_published_metadata_only(self):
         import hashlib
-        import re
-        from packaging.utils import parse_wheel_filename
+        from scripts import rc6_control_ci_wheelhouse as wheelhouse
 
         project_root = Path(__file__).resolve().parents[1]
         lock = project_root / ".github/requirements-control-ci-cp311-proposed.lock"
@@ -249,37 +251,459 @@ class MainCiScopeTests(unittest.TestCase):
             "pytest": ("9.1.1", pure, "PYPI_REPORTED"),
             "pyyaml": ("6.0.3", manylinux_cp311 | {"cp311-cp311-manylinux_2_28_x86_64"}, "NOT_REPORTED"),
         }
-        seen = {}
-        release = None
-        for line in raw.decode("ascii").splitlines():
-            if line.startswith("# release="):
-                self.assertIsNone(release)
-                release = re.fullmatch(
-                    r"# release=https://pypi\.org/project/([A-Za-z0-9_.-]+)/([0-9.]+)/ provenance=(PYPI_REPORTED|NOT_REPORTED)",
-                    line)
-                self.assertIsNotNone(release)
-                continue
-            if not line or line.startswith("#"):
-                self.assertIsNone(release)
-                continue
-            record = re.fullmatch(r"\./wheels/([A-Za-z0-9_.-]+\.whl) --hash=sha256:([0-9a-f]{64})", line)
-            self.assertIsNotNone(record)
-            filename, published_hash = record.groups()
-            self.assertNotEqual(published_hash, "0" * 64)
-            self.assertIsNotNone(release)
-            name, version, build, tags = parse_wheel_filename(filename)
-            release_name, release_version, provenance = release.groups()
-            self.assertEqual((release_name.lower(), release_version, build), (name, str(version), ()))
-            self.assertNotIn(name, seen)
-            seen[name] = (str(version), {str(tag) for tag in tags}, provenance)
-            release = None
-        self.assertIsNone(release)
+        rows = wheelhouse.load_proposed_lock(project_root)
+        self.assertEqual(len(rows), 9)
+        seen = {row["name"]: (row["version"], set(row["tags"]), row["provenance"])
+                for row in rows.values()}
         self.assertEqual(seen, expected)
         # Do not mistake the metadata proposal for the active dependency
         # closure or authority; the existing three roots remain unchanged.
         self.assertEqual(scope.validate_control_deps(project_root), 3)
         for workflow in (project_root / ".github/workflows").glob("*.yml"):
             self.assertNotIn(lock.name, workflow.read_text(encoding="utf-8"))
+
+
+    def _staged_control_wheel_fixture(self, defect=None):
+        import hashlib
+        import base64
+        import re
+        import stat
+        import warnings
+        import zipfile
+        from packaging.utils import parse_wheel_filename
+
+        root = self.root
+        published = (Path(__file__).resolve().parents[1] / ".github/requirements-control-ci-cp311-proposed.lock").read_text()
+        (root / "wheels").mkdir()
+        lines = []
+        for line in published.splitlines():
+            match = re.fullmatch(r"\./wheels/([^ ]+\.whl) --hash=sha256:([0-9a-f]{64})", line)
+            if match is None:
+                lines.append(line)
+                continue
+            filename, old = match.groups()
+            name, version, _, tags = parse_wheel_filename(filename)
+            target = root / "wheels" / filename
+            dist = f"{name.replace('-', '_')}-{version}.dist-info"
+            primary = name == "pytest"
+            wheel_tags = sorted(map(str, tags))
+            if primary and defect == "tag":
+                wheel_tags = ["cp312-cp312-manylinux_2_34_x86_64"]
+            metadata_name = "wrong-name" if primary and defect == "identity" else name
+            requires_python = ">=3.12" if primary and defect == "python" else ">=3.10"
+            wheel = "Wheel-Version: 1.0\nGenerator: synthetic-fixture\nRoot-Is-Purelib: " + (
+                "true" if all(t.abi == "none" for t in tags) else "false") + "\n"
+            wheel += "".join(f"Tag: {tag}\n" for tag in wheel_tags)
+            metadata = f"Metadata-Version: 2.3\nName: {metadata_name}\nVersion: {version}\nRequires-Python: {requires_python}\n\n".encode()
+            if primary and defect == "metadata-bound":
+                metadata += b"x" * (1024 * 1024)
+            if primary and defect == "duplicate-field":
+                metadata = metadata.replace(b"Name: pytest\n",b"Name: pytest\nName: pytest\n")
+            members = {dist + "/METADATA": metadata, dist + "/WHEEL": wheel.encode()}
+            record = []
+            for path, body in members.items():
+                encoded = base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode().rstrip("=")
+                if primary and defect == "record-digest":
+                    encoded = "a" * 43
+                record.append(f"{path},sha256={encoded},{len(body)}\n")
+            record.append(f"{dist}/RECORD,,\n")
+            if primary and defect == "record-path":
+                record.append("../outside,sha256=" + "a"*43 + ",1\n")
+            with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for path, body in members.items():
+                    archive.writestr(path, body)
+                if not (primary and defect == "missing-record"):
+                    archive.writestr(dist + "/RECORD", "".join(record))
+                if primary and defect == "unsafe":
+                    archive.writestr("../outside", "never extracted")
+                if primary and defect == "duplicate":
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        archive.writestr(dist + "/METADATA", "duplicate")
+                if primary and defect == "member-symlink":
+                    link=zipfile.ZipInfo("link")
+                    link.create_system=3
+                    link.external_attr=(stat.S_IFLNK|0o777)<<16
+                    archive.writestr(link,"outside")
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            lines.append(line.replace(old, digest))
+            if primary and defect == "hash":
+                with target.open("ab") as stream:
+                    stream.write(b"drift")
+            if primary and defect == "symlink":
+                target.unlink()
+                target.symlink_to("/nonexistent")
+        path = root / ".github/requirements-control-ci-cp311-proposed.lock"
+        path.write_text("\n".join(lines) + "\n")
+        if defect == "extra":
+            (root / "wheels" / "extra.whl").write_bytes(b"extra")
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_staged_control_wheels_exact_bytes_metadata_only_not_install_authority(self):
+        from scripts import rc6_control_ci_wheelhouse as wheelhouse
+        pin = self._staged_control_wheel_fixture()
+        # A synthetic fixture is never admitted by the production pin.
+        with self.assertRaises(wheelhouse.WheelhouseHold):
+            wheelhouse.verify_staged_control_wheels(self.root, policy_root=self.root)
+        with mock.patch.object(wheelhouse, "LOCK_SHA256", pin):
+            result = wheelhouse.verify_staged_control_wheels(self.root, policy_root=self.root)
+        self.assertEqual(result["status"], "WHEEL_CONTENT_MATCH_ONLY")
+        self.assertEqual(result["wheels_verified"], 9)
+        self.assertEqual(result["dependency_closure"], "NO_VERIFICADO")
+        for flag in ("automatic_go", "release_authority", "installation_verified", "physical_custody_certified"):
+            self.assertIs(result[flag], False)
+
+    def test_staged_control_wheels_reject_mutated_bytes_names_and_metadata(self):
+        from scripts import rc6_control_ci_wheelhouse as wheelhouse
+        for defect in ("hash", "identity", "tag", "python", "unsafe", "duplicate", "missing-record",
+                       "record-digest", "record-path", "symlink", "extra", "metadata-bound",
+                       "duplicate-field", "member-symlink"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory:
+                self.root = Path(directory)
+                (self.root / ".github").mkdir()
+                pin = self._staged_control_wheel_fixture(defect)
+                with mock.patch.object(wheelhouse, "LOCK_SHA256", pin), self.assertRaises(wheelhouse.WheelhouseHold):
+                    wheelhouse.verify_staged_control_wheels(self.root, policy_root=self.root)
+        for bound in ("MAX_WHEEL", "MAX_EXPANDED"):
+            with self.subTest(bound=bound), tempfile.TemporaryDirectory() as directory:
+                self.root=Path(directory)
+                (self.root/".github").mkdir()
+                pin=self._staged_control_wheel_fixture()
+                with mock.patch.object(wheelhouse,"LOCK_SHA256",pin), mock.patch.object(
+                        wheelhouse,bound,1), self.assertRaises(wheelhouse.WheelhouseHold):
+                    wheelhouse.verify_staged_control_wheels(self.root,policy_root=self.root)
+
+
+    def _synthetic_public_wheel_get(self, rows, defect=None):
+        from contextlib import contextmanager
+        calls=[]
+        bodies={filename:(self.root/"wheels"/filename).read_bytes() for filename in rows}
+        paths={filename:"/packages/ab/cd/"+"e"*60+"/"+filename for filename in rows}
+
+        class Response:
+            def __init__(self,body,status=200,encoding="identity"):
+                self.stream=io.BytesIO(body);self.status=status
+                self.headers={"Content-Length":str(len(body)),"Content-Encoding":encoding}
+            def read1(self,amount):
+                return self.stream.read(amount)
+
+        @contextmanager
+        def get(host,path,accept):
+            calls.append((host,path,accept))
+            if host=="pypi.org":
+                filename,pin=next((f,r) for f,r in rows.items()
+                    if path==f"/pypi/{r['name']}/{r['version']}/json")
+                entry={"filename":filename,"packagetype":"bdist_wheel","yanked":False,
+                       "size":len(bodies[filename]),"digests":{"sha256":pin["sha256"]},
+                       "url":"https://files.pythonhosted.org"+paths[filename]}
+                release={"info":{"name":pin["name"],"version":pin["version"]},"urls":[entry]}
+                if pin["name"]=="pytest":
+                    if defect=="digest":entry["digests"]["sha256"]="f"*64
+                    elif defect=="duplicate":release["urls"].append(copy.deepcopy(entry))
+                    elif defect=="yanked":entry["yanked"]=True
+                    elif defect=="size":entry["size"]=True
+                    elif defect=="url":entry["url"]="https://files.pythonhosted.org.evil.example"+paths[filename]
+                    elif defect=="query":entry["url"]+="?substitution=1"
+                    elif defect=="version":release["info"]["version"]="9.9"
+                    elif defect=="sdist":entry["packagetype"]="sdist"
+                    elif defect=="filename":entry["filename"]="other.whl"
+                    elif defect=="metadata-redirect":
+                        yield Response(b"",status=302)
+                        return
+                body=json.dumps(release).encode()
+                if pin["name"]=="pytest" and defect=="duplicate-json":
+                    body=b'{"info":{},"info":'+json.dumps(release["info"]).encode()+b',"urls":'+json.dumps(release["urls"]).encode()+b'}'
+                yield Response(body)
+            else:
+                assert host=="files.pythonhosted.org"
+                filename=next(f for f,p in paths.items() if p==path)
+                body=bodies[filename]
+                if rows[filename]["name"]=="pytest" and defect=="body":body=bytes([body[0]^1])+body[1:]
+                if rows[filename]["name"]=="pytest" and defect=="truncated":body=body[:-1]
+                if rows[filename]["name"]=="pytest" and defect=="file-redirect":
+                    yield Response(b"",status=302)
+                    return
+                yield Response(body,encoding="gzip" if defect=="encoding" else "identity")
+        return get,calls
+
+    def test_acquire_exact_public_wheels_content_only_synthetic(self):
+        from scripts import rc6_control_ci_wheelhouse as wheelhouse
+        from scripts import rc6_control_ci_wheel_acquisition as acquisition
+        pin=self._staged_control_wheel_fixture()
+        target=self.root/"new-stage"
+        with mock.patch.object(wheelhouse,"LOCK_SHA256",pin):
+            rows=wheelhouse.load_proposed_lock(self.root)
+            transport,calls=self._synthetic_public_wheel_get(rows)
+            with mock.patch.object(acquisition,"_get",side_effect=transport):
+                result=acquisition.acquire_proposed_control_wheels(target,policy_root=self.root)
+        self.assertEqual(result["status"],"ACQUIRED_WHEEL_CONTENT_MATCH_ONLY")
+        self.assertEqual(result["wheels_verified"],9)
+        self.assertEqual(result["dependency_closure"],"NO_VERIFICADO")
+        self.assertFalse(result["installation_verified"] or result["automatic_go"] or result["release_authority"])
+        self.assertEqual([h for h,_,_ in calls],["pypi.org"]*9+["files.pythonhosted.org"]*9)
+        self.assertEqual({p.name for p in (target/"wheels").iterdir()},set(rows))
+
+    def test_acquire_public_wheels_rejects_metadata_and_stream_mutants(self):
+        from scripts import rc6_control_ci_wheelhouse as wheelhouse
+        from scripts import rc6_control_ci_wheel_acquisition as acquisition
+        for defect in ("digest","duplicate","yanked","size","url","query","version","sdist",
+                       "filename","metadata-redirect","duplicate-json","body","truncated","file-redirect","encoding"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory:
+                self.root=Path(directory);(self.root/".github").mkdir()
+                pin=self._staged_control_wheel_fixture()
+                target=self.root/"new-stage"
+                with mock.patch.object(wheelhouse,"LOCK_SHA256",pin):
+                    rows=wheelhouse.load_proposed_lock(self.root)
+                    transport,calls=self._synthetic_public_wheel_get(rows,defect)
+                    with mock.patch.object(acquisition,"_get",side_effect=transport), self.assertRaises(wheelhouse.WheelhouseHold):
+                        acquisition.acquire_proposed_control_wheels(target,policy_root=self.root)
+                self.assertFalse(target.exists())
+                if defect not in ("body","truncated","file-redirect","encoding"):
+                    self.assertTrue(all(host=="pypi.org" for host,_,_ in calls))
+
+    def _synthetic_private_python_fixture(self, defect=None):
+        """Only synthetic data; production asset/tree hashes remain unavailable."""
+        import base64
+        import hashlib
+        import re
+        import struct
+        import zipfile
+        from packaging.utils import parse_wheel_filename
+        self._staged_control_wheel_fixture()
+        private=self.root/"private"
+        private.mkdir(mode=0o700)
+        runtime=private/"python"
+        site=private/"site"
+        runtime.mkdir()
+        site.mkdir()
+        elf=bytearray(120)
+        elf[:16]=b"\x7fELF\x02\x01\x01"+b"\0"*9
+        struct.pack_into("<HHI",elf,16,3,62,1)
+        struct.pack_into("<Q",elf,32,64)
+        struct.pack_into("<HHH",elf,52,64,56,1)
+        native=bytes(elf)
+        files={
+            "bin/python3.11":native,
+            "include/python3.11/patchlevel.h":b'#define PY_VERSION "3.11.18"\n',
+            "lib/python3.11/os.py":b"# stdlib\n",
+            "lib/python3.11/encodings/__init__.py":b"",
+            "lib/python3.11/importlib/__init__.py":b"",
+            "lib/python3.11/sysconfig.py":b"# stdlib\n",
+            "lib/python3.11/lib-dynload/_ssl.cpython-311-x86_64-linux-gnu.so":native,
+            "lib/python3.11/lib-dynload/_ctypes.cpython-311-x86_64-linux-gnu.so":native,
+        }
+        for name,body in files.items():
+            target=runtime/name
+            target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_bytes(body)
+            target.chmod(0o755 if name=="bin/python3.11" else 0o644)
+        (runtime/"bin/python3").symlink_to("python3.11")
+        entries={}
+        for path in runtime.rglob("*"):
+            rel=path.relative_to(runtime).as_posix()
+            if path.is_symlink():
+                entries[rel]={"type":"link","target":os.readlink(path)}
+            elif path.is_dir():
+                entries[rel]={"type":"dir","mode":path.stat().st_mode&0o777}
+            else:
+                raw=path.read_bytes()
+                entries[rel]={"type":"file","mode":path.stat().st_mode&0o777,"size":len(raw),
+                              "sha256":hashlib.sha256(raw).hexdigest()}
+        asset="1"*64
+        if defect=="runtime-version":
+            target=runtime/"include/python3.11/patchlevel.h"
+            raw=b'#define PY_VERSION "3.11.17"\n'
+            target.write_bytes(raw)
+            entries["include/python3.11/patchlevel.h"].update(size=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+        if defect=="runtime-elf":
+            target=runtime/"bin/python3.11"
+            raw=bytearray(native)
+            struct.pack_into("<H",raw,18,183)
+            target.write_bytes(raw)
+            entries["bin/python3.11"].update(sha256=hashlib.sha256(raw).hexdigest())
+        if defect=="escape-link":
+            (runtime/"bin/python3").unlink()
+            (runtime/"bin/python3").symlink_to("../../outside")
+            entries["bin/python3"]["target"]="../../outside"
+        manifest={"schema":"rc6.cp311-private-runtime-inventory.v1","python":"3.11.18",
+                  "platform":"linux-x86_64","abi":"cpython-311-x86_64-linux-gnu",
+                  "asset_sha256":asset,"entries":entries}
+        raw_manifest=json.dumps(manifest,sort_keys=True,separators=(",",":")).encode()
+        manifest_pin=hashlib.sha256(raw_manifest).hexdigest()
+        expected_deps={"pytest":["iniconfig>=2","packaging>=26","pluggy>=1","pygments>=2",
+                                 'tomli; python_version < "3.11"','mystery; extra == "dev"'],
+                       "cryptography":["cffi>=2"],"cffi":["pycparser"]}
+        lock=self.root/".github/requirements-control-ci-cp311-proposed.lock"
+        text=lock.read_text()
+        for filename in sorted((self.root/"wheels").iterdir()):
+            name,version,_,tags=parse_wheel_filename(filename.name)
+            with zipfile.ZipFile(filename) as archive:
+                members={item.filename:archive.read(item) for item in archive.infolist()
+                         if not item.filename.endswith("/RECORD")}
+            dist=next(key.split("/")[0] for key in members if key.endswith("/METADATA"))
+            requirements=expected_deps.get(name,[])
+            if name=="pytest":
+                if defect=="missing-dependency": requirements=[*requirements,"absent>=1"]
+                if defect=="wrong-version": requirements=[*requirements,"pluggy>=99"]
+                if defect=="active-url": requirements=[*requirements,"pluggy @ https://example.invalid/pkg"]
+                if defect=="unknown-marker": requirements=[*requirements,'pluggy; platform_release != "x"']
+                if defect=="active-extra": requirements=[*requirements,"pluggy[extra]"]
+            metadata=members[dist+"/METADATA"].rstrip(b"\n")+b"\n"
+            metadata+="".join(f"Requires-Dist: {req}\n" for req in requirements).encode()+b"\n"
+            members[dist+"/METADATA"]=metadata
+            members[f"{name.replace('-','_')}/__init__.py"]=b"# synthetic\n"
+            if not all(tag.abi=="none" for tag in tags):
+                suffix="abi3" if name=="cryptography" else "cpython-311-x86_64-linux-gnu"
+                if defect=="native-abi" and name=="cffi": suffix="cpython-312-x86_64-linux-gnu"
+                members[f"{name.replace('-','_')}/_native.{suffix}.so"]=native
+            if name=="pytest":
+                if defect=="pth":members["hook.pth"]=b"import os"
+                if defect=="data-layout":members[f"{name}-{version}.data/scripts/helper"]=b"script"
+                if defect=="collision":members["cffi/__init__.py"]=b"conflicts"
+            record=[]
+            for path,body in members.items():
+                digest=base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode().rstrip("=")
+                if defect=="record-payload" and name=="pytest" and path=="pytest/__init__.py":digest="a"*43
+                record.append(f"{path},sha256={digest},{len(body)}\n")
+            rec=dist+"/RECORD"
+            members[rec]=("".join(record)+f"{rec},,\n").encode()
+            with zipfile.ZipFile(filename,"w",compression=zipfile.ZIP_DEFLATED) as archive:
+                for path,body in members.items():
+                    archive.writestr(path,body)
+                    target=site/path
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    target.write_bytes(body)
+            sha=hashlib.sha256(filename.read_bytes()).hexdigest()
+            text=re.sub(r"(\./wheels/"+re.escape(filename.name)+r" --hash=sha256:)[a-f0-9]{64}",r"\g<1>"+sha,text)
+        lock.write_text(text)
+        if defect=="site-drift":(site/"pytest/__init__.py").write_bytes(b"changed")
+        if defect=="extra-site":(site/"unlocked.py").write_text("unexpected")
+        if defect=="runtime-drift":(runtime/"lib/python3.11/os.py").write_bytes(b"changed")
+        if defect=="link-drift":
+            (runtime/"bin/python3").unlink()
+            (runtime/"bin/python3").symlink_to("../lib")
+        if defect=="site-symlink":
+            (site/"pytest/__init__.py").unlink()
+            (site/"pytest/__init__.py").symlink_to("../cffi/__init__.py")
+        return private,raw_manifest,manifest_pin,asset,hashlib.sha256(lock.read_bytes()).hexdigest()
+
+    def test_private_python_root_synthetic_static_contents_and_closure(self):
+        from scripts import rc6_control_python_root as verifier
+        private,manifest,pin,asset,lock=self._synthetic_private_python_fixture()
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock):
+            result=verifier.verify_private_python_root(private,self.root,manifest,
+                expected_inventory_sha256=pin,expected_asset_sha256=asset,policy_root=self.root)
+        self.assertEqual(result["status"],"PRIVATE_ROOT_BYTE_MATCH_ONLY")
+        self.assertEqual(result["wheels_verified"],9)
+        self.assertEqual(result["dependency_closure"],"DECLARED_BASE_REQUIREMENTS_CLOSED")
+        self.assertEqual(result["dynamic_linkage"],"NO_VERIFICADO")
+        self.assertFalse(result["runtime_verified"])
+        self.assertFalse(result["release_authority"])
+        self.assertFalse(result["physical_custody_certified"])
+
+    def test_private_python_root_rejects_mutated_inputs_and_payloads(self):
+        from scripts import rc6_control_python_root as verifier
+        for defect in ("missing-dependency","wrong-version","active-url","unknown-marker","active-extra",
+                       "native-abi","pth","data-layout","collision","record-payload","site-drift","extra-site",
+                       "runtime-version","runtime-elf","runtime-drift","escape-link","link-drift","site-symlink"):
+            with self.subTest(defect=defect),tempfile.TemporaryDirectory() as directory:
+                self.root=Path(directory)
+                (self.root/".github").mkdir()
+                private,manifest,pin,asset,lock=self._synthetic_private_python_fixture(defect)
+                with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock),self.assertRaises(verifier.RootHold):
+                    verifier.verify_private_python_root(private,self.root,manifest,
+                        expected_inventory_sha256=pin,expected_asset_sha256=asset,policy_root=self.root)
+
+    def test_private_python_root_refuses_unpinned_inventory(self):
+        from scripts import rc6_control_python_root as verifier
+        private,manifest,pin,asset,lock=self._synthetic_private_python_fixture()
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock):
+            for changed_pin,changed_asset in (("2"*64,asset),(pin,"2"*64),(None,asset),(pin,None)):
+                with self.subTest(pin=changed_pin,asset=changed_asset),self.assertRaises(verifier.RootHold):
+                    verifier.verify_private_python_root(private,self.root,manifest,
+                        expected_inventory_sha256=changed_pin,expected_asset_sha256=changed_asset,policy_root=self.root)
+
+    def test_acquire_public_wheels_parser_unavailable_before_get(self):
+        from scripts import rc6_control_ci_wheel_acquisition as acquisition
+        target=self.root/"stage"
+        with mock.patch.object(acquisition.wheelhouse,"_PARSER_AVAILABLE",False), \
+                mock.patch.object(acquisition,"_get") as get:
+            with self.assertRaisesRegex(acquisition.wheelhouse.WheelhouseHold,"PARSER_UNAVAILABLE"):
+                acquisition.acquire_proposed_control_wheels(target)
+            get.assert_not_called()
+        self.assertFalse(target.exists())
+
+    def test_acquire_public_wheels_direct_get_tls_only(self):
+        from scripts import rc6_control_ci_wheel_acquisition as acquisition
+        secure=mock.Mock(check_hostname=True,verify_mode=acquisition.ssl.CERT_REQUIRED)
+        with mock.patch.object(acquisition.ssl,"SSLContext",return_value=secure) as tls, \
+                mock.patch.object(acquisition.http.client,"HTTPSConnection") as connection:
+            conn=connection.return_value
+            with acquisition._get("pypi.org","/pypi/pytest/9.1.1/json","application/json") as response:
+                self.assertIs(response,conn.getresponse.return_value)
+            tls.assert_called_once_with(acquisition.ssl.PROTOCOL_TLS_CLIENT)
+            secure.load_verify_locations.assert_called_once_with(cafile=acquisition.CA_BUNDLE)
+            connection.assert_called_once_with("pypi.org",443,timeout=acquisition.SOCKET_TIMEOUT,context=secure)
+            conn.request.assert_called_once_with("GET","/pypi/pytest/9.1.1/json",headers={
+                "Accept":"application/json","Accept-Encoding":"identity",
+                "User-Agent":"RC6-Control-Wheel-Observation/1"})
+            response.close.assert_called_once()
+            conn.close.assert_called_once()
+            with self.assertRaisesRegex(acquisition.wheelhouse.WheelhouseHold,"GET_TARGET"):
+                with acquisition._get("evil.invalid","/thing","application/json"):
+                    self.fail("unexpected GET")
+            connection.assert_called_once()
+
+    def test_acquire_public_wheels_cli_gates_discards_and_is_exclusive(self):
+        import sys
+        from scripts import rc6_control_ci_wheel_acquisition as acquisition
+        from scripts import rc6_hosted_toolchain_measurement as measurement
+        coordinates={"source_sha":"a"*40,"run_id":10,"run_attempt":1}
+        output=self.root/"result.json"
+        stages=[]
+        def capture(stage):
+            self.assertTrue(stage.parent.is_dir())
+            stages.append(stage.parent)
+            return {"status":"ACQUIRED_WHEEL_CONTENT_MATCH_ONLY","automatic_go":False,"release_authority":False}
+        with mock.patch.object(sys,"argv",["observe","--output",str(output)]), \
+                mock.patch.object(measurement,"context",return_value=coordinates) as context, \
+                mock.patch.object(measurement,"gate_host") as gate, \
+                mock.patch.object(acquisition,"acquire_proposed_control_wheels",side_effect=capture) as acquire:
+            self.assertEqual(acquisition.main(),0)
+            context.assert_called_once_with(os.environ)
+            gate.assert_called_once_with(stages[0],coordinates)
+            acquire.assert_called_once_with(stages[0]/"staged")
+            self.assertFalse(stages[0].exists())
+            receipt=json.loads(output.read_text())
+            self.assertTrue(receipt["stage_discarded"])
+            self.assertEqual({k:receipt[k] for k in coordinates},coordinates)
+            self.assertFalse(receipt["release_authority"])
+            self.assertEqual(output.stat().st_mode & 0o777,0o600)
+            self.assertEqual(acquisition.main(),79)
+            acquire.assert_called_once()
+            self.assertEqual(json.loads(output.read_text()),receipt)
+        output.unlink()
+        with mock.patch.object(sys,"argv",["observe","--output",str(output)]), \
+                mock.patch.object(measurement,"context",return_value=coordinates), \
+                mock.patch.object(measurement,"gate_host",side_effect=measurement.MeasurementHold("HOSTED_TOOLCHAIN_CONTEXT")), \
+                mock.patch.object(acquisition,"acquire_proposed_control_wheels") as acquire:
+            self.assertEqual(acquisition.main(),79)
+            acquire.assert_not_called()
+            receipt=json.loads(output.read_text())
+            self.assertEqual(receipt["status"],"BLOQUEADO")
+            self.assertEqual(receipt["reason"],"HOSTED_TOOLCHAIN_CONTEXT")
+            self.assertFalse(receipt["release_authority"])
+            self.assertNotIn("stage_discarded",receipt)
+
+    def test_acquire_public_wheels_refuses_existing_stage_before_get(self):
+        from scripts import rc6_control_ci_wheelhouse as wheelhouse
+        from scripts import rc6_control_ci_wheel_acquisition as acquisition
+        pin=self._staged_control_wheel_fixture()
+        target=self.root/"new-stage";target.mkdir()
+        with mock.patch.object(wheelhouse,"LOCK_SHA256",pin), mock.patch.object(acquisition,"_get") as transport:
+            with self.assertRaises(wheelhouse.WheelhouseHold):
+                acquisition.acquire_proposed_control_wheels(target,policy_root=self.root)
+            transport.assert_not_called()
 
 
 class DiffAwareScopeTests(unittest.TestCase):
@@ -512,13 +936,20 @@ class DiffAwareScopeTests(unittest.TestCase):
                   '.github/workflows/ci.yml').read_text(encoding='utf-8')
         workflow = yaml.load(source, Loader=yaml.BaseLoader)
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
-        self.assertEqual(set(workflow['jobs']), {'infrastructure', 'product-source', 'control-source', 'application'})
+        self.assertEqual(set(workflow['jobs']), {'infrastructure', 'product-source', 'control-source',
+                                                'control-custody-observation', 'application'})
         self.assertEqual(workflow['jobs']['application']['needs'], ['infrastructure', 'product-source', 'control-source'])
         self.assertEqual(workflow['jobs']['application']['if'], '${{ always() }}')
         self.assertEqual(workflow['jobs']['product-source']['needs'], 'infrastructure')
         self.assertEqual(workflow['jobs']['control-source']['needs'], 'infrastructure')
+        observation = workflow['jobs']['control-custody-observation']
+        self.assertNotIn('needs', observation)
+        self.assertNotIn('environment', observation)
+        self.assertEqual(observation['permissions'], {'contents': 'read'})
+        self.assertIn("github.ref_protected == true && github.event_name == 'push'", observation['if'])
         steps = (workflow['jobs']['infrastructure']['steps'] + workflow['jobs']['product-source']['steps']
-                 + workflow['jobs']['control-source']['steps'] + workflow['jobs']['application']['steps'])
+                 + workflow['jobs']['control-source']['steps'] + observation['steps']
+                 + workflow['jobs']['application']['steps'])
         security = next(step for step in steps if step['name'] == 'Validate repository safety')
         self.assertNotIn('if', security)
         self.assertIn('git ls-files', security['run'])

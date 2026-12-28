@@ -3046,13 +3046,13 @@
       ".github/workflows/rc6-control-provenance-canary-readonly.yml": "56e92f178eb5247b8ccd01d544e16880a09df8bc5bb3bcb6f99d37772cd53484",
       "scripts/rc6_control_partition_issuer.py": "48740c9a86ed213a38d2a5228e7e4aae8e596d6419f5c39e0c6a15edb0878a10",
       "scripts/rc6_dual_suite_plan.py": "8dcdf22a83342246b3063441774e967872773a1ca71ea28b164485aeef80eff4",
-      "scripts/rc6_control_partition_namespace.py": "70ebb0868feef7e003f01d549b26e0d66a1ea90c5c1a85b731874ec97b4eaad5",
+      "scripts/rc6_control_partition_namespace.py": "c6235586a8f00670870cdf0272b0abe1d585b405c5b52b9241842773d5d0b1cc",
       "scripts/rc6_control_partition_runner.py": "9e39b200106f4347eb7751931a61a95f05a3e84f2fa2ee12fdbb45f3f8a2e9f1",
       "scripts/rc6_control_provenance_canary.py": "d5d98b7155b7b82b2d26894daf6f7326c13c3dfaac13c3c32289eaac218081c1",
       "scripts/rc6_control_provenance_hosted.py": "b3f616069a4bcbb960a77f967b6e586412dd07eaec6dbf6b705fcc1e5dc4f240",
       "scripts/rc6_hosted_binding_toolchain.py": "697f43092fca7343c41543f67dc727b8de584d6deb0dc3d25ca530959fa2c5f8",
       "scripts/rc6_hosted_toolchain_measurement.py": "244628f0baac4db9f30852a421cc026628604e1c7d43a4a03ab1f1dbaae67898",
-      "tests/test_rc6_control_partition_runner.py": "a53e7c5c16962e270bb6f7dd05e48bd23b45925e425629eddd729c4acc0d6444",
+      "tests/test_rc6_control_partition_runner.py": "ae7ffde3d7c06a613322ab351ee4a3a79d54dbdfc651812c8e863cd76ad6e558",
       "tests/test_rc6_control_provenance_canary.py": "f301d4fed1e45023f01525fa3c754b599335fa1538a0a69631a21ee9178564b2"
     },
     "previous_revision_sha256": "fb2e13c5595ba5482c46f4bd5b1e1d566ca283cf6996bf816c3bc0eb8f2f0040",
@@ -3087,10 +3087,19 @@
   },
   "source_hold_hosted_toolchain_measurement_revision_20261227": {
     "automatic_go": false,
-    "current_ci_sha256": "6d5920c9a05d04098c6df23ec6ddca153966ea4908eaab41fda35301456748d1",
+    "current_ci_sha256": "ed6f833dd7517b5f5ea71c165ed5e67f351ab0d0fc73159d0b7646a8f4ebfc3b",
     "files_sha256": {
+      ".github/requirements-control-ci-cp311-proposed.lock": "672aeda74e3fc5ea3c02ce85f1648718f89978efe036db70b479b1a4a52a4e24",
+      "scripts/rc6_control_ci_wheel_acquisition.py": "c855c125cdf018c8f16a33dbc32295578df55a880ed394e4f8166755603e2efa",
+      "scripts/rc6_control_ci_wheelhouse.py": "0352204b9713a3134afd7b3c0a3e1ea2ae5aac145e2e3cc8bce973a5be86eac0",
+      "scripts/rc6_cp311_public_observation.py": "a44fc5009a8366e4544ff3b2ae7540e1c9890c23111d7d7316be9cfa72987b31",
+      "scripts/rc6_cp311_release_asset_metadata.py": "930179ad258e81580ac3205a2c3b597d225cdc3db13237ac38c7b1c3d03ab445",
       "scripts/rc6_hosted_toolchain_measurement.py": "244628f0baac4db9f30852a421cc026628604e1c7d43a4a03ab1f1dbaae67898",
-      "tests/test_rc6_hosted_toolchain_measurement.py": "22d0453f059869841c91de13daa772afd82b3947a11814b663f160c8c35c43d7"
+      "scripts/rc6_r163_trusted_postrun_byte_audit.py": "105fa842effe76830e5d6784aba9c67fadee4fcff196c99203650b3ec6215ab4",
+      "tests/test_rc6_cp311_public_observation.py": "b13699abe650cb6c076741f3068f9eb384cbf4803a4abbe8cebc111199c36765",
+      "tests/test_rc6_cp311_release_asset_metadata.py": "c2f230ee58c6a64ff90eedf5c6a422d95deff80713235c2371bae1d14db145ba",
+      "tests/test_rc6_hosted_toolchain_measurement.py": "22d0453f059869841c91de13daa772afd82b3947a11814b663f160c8c35c43d7",
+      "tests/test_rc6_main_ci_scope.py": "a1df6efe41807c7556c7d078eef1e6d3aaed47ef3be0873d55226ffda2b0edd5"
     },
     "previous_ci_sha256": "cbb48aca16cc821548f888caf844daa3bfd203c144be227b2a35e3306f039788",
     "release_authority": false,

@@ -118,11 +118,23 @@ CONTROL_HOSTED_FILES = (
     "scripts/rc6_hosted_binding_toolchain.py", "scripts/rc6_hosted_toolchain_measurement.py",
     "tests/test_rc6_control_provenance_canary.py",
 )
-SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "7006e2cacaf2446a5e36fc0e2a9dc5bc7191801c6e009547f87e52b88b6e2c53"
+SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "db0a95d2c2f98f1b3f25d1b1890b580a07f898bd0c638701df16b89654ea004b"
 
 TOOLCHAIN_MEASUREMENT_EXTENSION = "source_hold_hosted_toolchain_measurement_revision_20261227"
-TOOLCHAIN_MEASUREMENT_FILES = ("scripts/rc6_hosted_toolchain_measurement.py", "tests/test_rc6_hosted_toolchain_measurement.py")
-TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "41e3bbce5054a1016916b88fc1b9234528bcccd76c84cf1d3606faef5217b2c9"
+TOOLCHAIN_MEASUREMENT_FILES = (
+    '.github/requirements-control-ci-cp311-proposed.lock',
+    'scripts/rc6_control_ci_wheel_acquisition.py',
+    'scripts/rc6_control_ci_wheelhouse.py',
+    'scripts/rc6_cp311_public_observation.py',
+    'scripts/rc6_cp311_release_asset_metadata.py',
+    'scripts/rc6_hosted_toolchain_measurement.py',
+    'scripts/rc6_r163_trusted_postrun_byte_audit.py',
+    'tests/test_rc6_cp311_public_observation.py',
+    'tests/test_rc6_cp311_release_asset_metadata.py',
+    'tests/test_rc6_hosted_toolchain_measurement.py',
+    'tests/test_rc6_main_ci_scope.py',
+)
+TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "cc48c21fa4175dd730ce50dfae2c605d5802049574c775c3363b51d94a9e165d"
 TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
@@ -148,7 +160,7 @@ LOCAL_BINDING_PROVIDER_PIN_SHA256 = "947d7e1c05c706458713f7cd15164c778b946bae7aa
 COMPACT_JOBS = {
     SECURITY_METADATA_ROLE: {"observe-metadata"},
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
-    "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "application"},
+    "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "control-custody-observation", "application"},
     "EXACT_PREDEPLOY": {"artifact-gate", "release-evidence-required"},
     "PROMOTE": {"promote"},
     "HOST_MAINTENANCE": {"host"},
@@ -709,6 +721,36 @@ def _toolchain_measurement_contract(doc):
             "TOOLCHAIN_MEASUREMENT_BOUNDARY")
 
 
+def _control_custody_observation_contract(doc):
+    """Additive public-byte observation only, never a release quorum member."""
+    gate = ("github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && "
+            "github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'push' && github.run_attempt == 1")
+    checkout = {"name": "Checkout protected main exact run SHA",
+                "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+                "with": {"ref": "${{ github.sha }}", "persist-credentials": False, "fetch-depth": 1}}
+    def pair(kind, label, module, minutes):
+        stem = "cp311-" + kind + "-observation"
+        filename = "rc6-cp311-public-asset-observation.json" if kind == "asset" else "rc6-" + stem + ".json"
+        return [{"name": "Observe exact CP311 " + label + " bytes (HOLD)", "id": stem,
+                 "timeout-minutes": minutes, "continue-on-error": True,
+                 "run": '/usr/bin/python3.12 -B -m scripts.' + module + ' --output "$RUNNER_TEMP/' + filename + '"'},
+                {"name": "Preserve non-authorizing CP311 " + kind + " observation",
+                 "if": "${{ always() && steps." + stem + ".outcome != 'skipped' }}",
+                 "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                 "with": {"name": "rc6-" + stem + "-${{ github.run_id }}-${{ github.run_attempt }}",
+                          "path": "${{ runner.temp }}/" + filename, "if-no-files-found": "warn",
+                          "retention-days": 1, "overwrite": False}, "continue-on-error": True}]
+    expected = {"name": "Observe control dependency bytes only (HOLD)",
+                "if": "${{ " + gate + " }}", "runs-on": "ubuntu-24.04", "timeout-minutes": 18,
+                "permissions": {"contents": "read"},
+                "steps": [checkout, *pair("asset", "release asset", "rc6_cp311_public_observation", 9),
+                          *pair("wheel", "control wheel", "rc6_control_ci_wheel_acquisition", 6)]}
+    require(doc.get("jobs", {}).get("control-custody-observation") == expected
+            and doc.get("permissions") == {"contents": "read"}, "CONTROL_CUSTODY_OBSERVATION_BOUNDARY")
+    require(doc["jobs"].get("application", {}).get("needs") == ["infrastructure", "product-source", "control-source"],
+            "CONTROL_CUSTODY_OBSERVATION_QUORUM_DENIED")
+
+
 def _compact_verify(root, manifest, stage, ref, actual, catalog):
     require(stage == "SOURCE_BRIDGE_HOLD" and ref is None, "COMPACT_ACTIVATION_NOT_ADMITTED")
     version_updates = _yaml(root / ".github/dependabot.yml")
@@ -856,6 +898,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
         _compact_role(role, _yaml(path))
         if role == "CI_OFFHOST":
             _toolchain_measurement_contract(_yaml(path))
+            _control_custody_observation_contract(_yaml(path))
         require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
     return {"scope":"SOURCE_ONLY", "stage":stage,"configured_ref":None,
             "catalog_size":len(actual),"retired_count":len(rows),"compacted":29,

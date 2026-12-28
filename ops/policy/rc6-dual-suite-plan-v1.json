@@ -1008,14 +1008,14 @@
       "whole_historical": false
     },
     {
-      "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 30,
-      "declared_selector_sha256": "12c46ba01bf15b98389b06491238dc3e592fff5da49a88f474210d446b2fa45e",
-      "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_ci_scope.py",
-      "source_blob": "468cdbfaa79011f29d6691ccfd5cb9926c2f2fb6",
-      "source_sha256": "61e0deadd213be142bad3ace48052d80e8a3f4b00797bdf6275bb7bb1bcaaad7",
-      "whole_historical": false
+      "classification": "CONTROL_ONLY_SOURCE_BOUND",
+      "source_blob": "ef0cecb0661175c3a42c77d284d379767c486d88",
+      "source_sha256": "a1df6efe41807c7556c7d078eef1e6d3aaed47ef3be0873d55226ffda2b0edd5",
+      "declared_selector_count": 41,
+      "declared_selector_sha256": "b5235c474e1c2222340b50a15ed6ae6b0fcec10619f17247a88e66b0df5923e8",
+      "whole_historical": false,
+      "historical_exact_nodes": []
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
@@ -1351,10 +1351,10 @@
     {
       "path": "tests/test_rc6_workflow_authority_guard.py",
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "source_blob": "d152b98de33a9e1ec30e0c620be9a3ee922a7c63",
-      "source_sha256": "aa0d7e80fb6dfd4ef145fe79d4bd3a507b294fc184f76fde3cb77e4ae9083f0b",
-      "declared_selector_count": 61,
-      "declared_selector_sha256": "5699b75b35ca26a5d45738d86def2162ef4a45756bacf39c6f387ac4e6ad3d17",
+      "source_blob": "b8f3af7ce00bfb6d074725d14fcdbad37528dec6",
+      "source_sha256": "c13cc0d218b16c57067e15e05b1819549761f855dc361292a04c6fae19108ddc",
+      "declared_selector_count": 63,
+      "declared_selector_sha256": "ae8dfb01c4fe20e9df6e35d6c304c1b2473c3fc3b4ee0220aa8da0cb476a5f50",
       "whole_historical": false,
       "historical_exact_nodes": []
     },

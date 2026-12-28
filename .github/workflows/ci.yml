@@ -375,6 +375,51 @@ jobs:
           echo 'Release images are built and tested by Predeploy on the application candidate.' >> "$GITHUB_STEP_SUMMARY"
 
 
+  control-custody-observation:
+    name: Observe control dependency bytes only (HOLD)
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'push' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Observe exact CP311 release asset bytes (HOLD)
+        id: cp311-asset-observation
+        timeout-minutes: 9
+        continue-on-error: true
+        run: /usr/bin/python3.12 -B -m scripts.rc6_cp311_public_observation --output "$RUNNER_TEMP/rc6-cp311-public-asset-observation.json"
+      - name: Preserve non-authorizing CP311 asset observation
+        if: ${{ always() && steps.cp311-asset-observation.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-cp311-asset-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-cp311-public-asset-observation.json
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: false
+        continue-on-error: true
+      - name: Observe exact CP311 control wheel bytes (HOLD)
+        id: cp311-wheel-observation
+        timeout-minutes: 6
+        continue-on-error: true
+        run: /usr/bin/python3.12 -B -m scripts.rc6_control_ci_wheel_acquisition --output "$RUNNER_TEMP/rc6-cp311-wheel-observation.json"
+      - name: Preserve non-authorizing CP311 wheel observation
+        if: ${{ always() && steps.cp311-wheel-observation.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-cp311-wheel-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-cp311-wheel-observation.json
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: false
+        continue-on-error: true
+
   application:
     name: Repository tests / application when present
     runs-on: ubuntu-latest

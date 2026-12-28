@@ -821,3 +821,32 @@ def test_toolchain_measurement_cannot_expand_authority(repo, mutant):
         p.write_bytes(p.read_bytes()+b' ')
     with pytest.raises(guard.WorkflowAuthorityRed):
         guard.verify(repo)
+
+
+def test_control_custody_observation_exact_protected_main_only():
+    doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
+    guard._control_custody_observation_contract(doc)
+    assert "control-custody-observation" not in doc["jobs"]["application"]["needs"]
+
+
+@pytest.mark.parametrize("mutant", ["unprotected", "credentials", "host-environment",
+                                   "upload-directory", "install", "alter-ref", "aggregate-authority"])
+def test_control_custody_observer_boundary_rejects_mutation(mutant):
+    doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
+    job = doc["jobs"]["control-custody-observation"]
+    if mutant == "unprotected":
+        job["if"] = "${{ always() }}"
+    elif mutant == "credentials":
+        job["steps"][1]["env"] = {"GH_TOKEN": "${{ secrets.TEST_TOKEN }}"}
+    elif mutant == "host-environment":
+        job["environment"] = "production"
+    elif mutant == "upload-directory":
+        job["steps"][2]["with"]["path"] = "${{ runner.temp }}"
+    elif mutant == "install":
+        job["steps"][3]["run"] = "sudo apt-get install python3.11"
+    elif mutant == "alter-ref":
+        job["steps"][0]["with"]["ref"] = "main"
+    else:
+        doc["jobs"]["application"]["needs"].append("control-custody-observation")
+    with pytest.raises(guard.WorkflowAuthorityRed, match="CONTROL_CUSTODY_OBSERVATION_"):
+        guard._control_custody_observation_contract(doc)
