@@ -677,9 +677,22 @@ class SourceBridgeControlTests(unittest.TestCase):
             self.assertEqual(receipt["catalog_size"], 9)
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)
-            self.assertEqual(paths, {".github/workflows/" + name for name in
-                                    set(authority.COMPACT_CATALOG) | {authority.SECURITY_METADATA_NAME,
-                                                                      authority.CONTROL_CANARY_NAME}})
+            # Historical names remain pinned in COMPACT_CATALOG. Assert the
+            # independently reviewed effective coordinates, not that the
+            # historical catalogue has been rewritten to match the worktree.
+            migration = {
+                "porota-deploy-v2-promote.yml": ("porota-deploy-v2-promote-production.yml", 367852515),
+                "porota-rootless-host.yml": ("porota-rootless-host-production.yml", 418814242),
+                "rc6-paper-rearm.yml": ("rc6-paper-rearm-production.yml", 401188487),
+            }
+            self.assertEqual(authority.PRODUCTION_PATH_MIGRATION, migration)
+            self.assertTrue(set(migration) <= set(authority.COMPACT_CATALOG))
+            effective = (set(authority.COMPACT_CATALOG) - set(migration)) | {
+                target for target, _ in migration.values()} | {
+                    authority.SECURITY_METADATA_NAME, authority.CONTROL_CANARY_NAME}
+            self.assertEqual(len(effective), 9)
+            self.assertEqual(paths, {".github/workflows/" + name for name in effective})
+            self.assertFalse(paths & {".github/workflows/" + name for name in migration})
             self.assertEqual(receipt["remote_exclusivity"], "NO_VERIFICADO")
             self.assertFalse(receipt["automatic_go"])
             return

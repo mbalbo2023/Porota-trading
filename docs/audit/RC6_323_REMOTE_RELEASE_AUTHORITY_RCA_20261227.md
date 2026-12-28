@@ -152,3 +152,30 @@ esta auditoría.
 3. Sólo luego de fuente exacta, CI/controles aplicables y protección efectiva,
    obtener exclusividad DEPLOY_OWNER, Predeploy V2 único y Promote del mismo
    artefacto. No ejecutar rama antigua, no activar ruta release mientras HOLD.
+
+### 21:29 ART — consumidor de catálogo histórico vs efectivo tras migración
+
+Hosted CI `52194708873` / job `161402441464` en `e60d3c26` informó
+**RED**: 1 falla (`SourceBridgeControlTests::test_actual_worktree_catalog_and_hold_stage`),
+2058 tests y 1722 subcasos verdes; 2066 controles históricos verdes, 95
+selectores históricos seleccionados separadamente, cero fallo histórico. La
+aserción comparaba paths actuales con los siete nombres de COMPACT_CATALOG
+**histórico**, aun después de haber validado la extensión exacta de migración
+R100 de tres workflows. El guard actual sí verificó bytes, roles y HOLD.
+La suite focal de migración no cubrió esta comprobación independiente de árbol.
+
+Fix-forward: mantener el catálogo histórico de siete y todos sus pines; el
+consumidor independiente declara explícitamente las tres parejas path/ID
+históricas→nuevas, exige igualdad de la migración, compara los nueve paths
+**efectivos** y rechaza que cualquiera de los tres legacy siga rastreado.
+No se cambia guard productivo, rol, permiso, trigger, catálogo histórico,
+partición ni se añade exclusión. Repin del plan sólo por bytes de ese test.
+RED del mismo nodo OFFHOST, JUnit SHA256
+`c294da88577f02ad4b6f0b42315938ff97d9e5d7158b90dc268f8c4fa1c73e79`;
+GREEN 1/1 sin errores/fallos/skips, SHA256
+`7d2fb2cf484ccde1c40afd36a8dd57fd8fd8cdeefffdf14094fb0366d67bde5b`.
+Log hosted de control conservado SHA256
+`a059ca6e2138100b4fca9d197e8acaacd252f909a7c45015960556431a5fd079`.
+Plan repinado `23198f0af9ecad5a29886643c2498c989edcabcf7ebe16cd2ce56d9fa9e119d6`,
+sin activar exclusiones ni autoridad. Se deja completar producto del SHA
+`e60d3c26` antes de publicar el fix, para no cancelar y perder evidencia.
