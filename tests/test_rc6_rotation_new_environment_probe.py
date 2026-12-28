@@ -175,8 +175,16 @@ def test_probe_and_report_sanitize_strict_new_key_only(setup,monkeypatch):
     for key,value in p.NO_AUTHORITY.items():
         assert result[key]==value
     assert "synthetic" not in p.canonical(result) and "authorizations" not in result
+    # GitHub masks a job output if it contains any exact environment secret.
+    # The account has already been validated against the secret and expected UID.
+    assert result["host_account_matches_expected"] is True and "host_account" not in result
+    for name in p.SECRET_MAP.values():
+        assert probe_env(env,meta)[name] not in p.canonical(result)
     final=p.report({**env,p.METADATA_INPUT:p.canonical(meta),p.RESULT_INPUT:p.canonical(result)},client)
     assert final["probe_result_sha256"]==p.digest(result) and final["release_authority"] is False
+    with pytest.raises(p.ProbeHold):
+        p.report({**env,p.METADATA_INPUT:p.canonical(meta),
+                  p.RESULT_INPUT:p.canonical({**result,"host_account":"porotaadmin"})},client)
 
 
 @pytest.mark.parametrize("defect",["old_alias","token","missing_secret","provider","uid","extra","ssh_red",

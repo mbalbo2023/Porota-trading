@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import importlib.util
@@ -6,6 +7,7 @@ import json
 import tempfile
 import unittest
 import warnings
+import urllib.error
 from unittest import mock
 import zipfile
 from pathlib import Path
@@ -403,7 +405,7 @@ class ConfiguredPromoteEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, reason): self.verify_archive(f)
 
     def test_archive_wrapper_checks_external_pins_before_member_extraction(self):
-        from scripts import porota_actions_release
+        from scripts import rc6_configured_promote_evidence as promote
         for label, mutation in (
             ("manifest", lambda f: f["trust"].update(release_sha256="9"*64)),
             ("lineage", lambda f: f["comparison"].update(behind_by=1)),
@@ -411,7 +413,7 @@ class ConfiguredPromoteEvidenceTests(unittest.TestCase):
             with self.subTest(label=label):
                 _, f = self.archive_fixture()
                 mutation(f)
-                with mock.patch.object(porota_actions_release, "extract_artifact") as extract:
+                with mock.patch.object(promote, "_extract_snapshot") as extract:
                     with self.assertRaises(ValueError): self.verify_archive(f)
                 extract.assert_not_called()
 
@@ -429,6 +431,229 @@ class ConfiguredPromoteEvidenceTests(unittest.TestCase):
                 f["max_extracted_bytes"] = value
                 with self.assertRaisesRegex(ValueError, "ARCHIVE_EXTRACTION_BUDGET"):
                     self.verify_archive(f)
+
+
+    def acquisition_fixture(self):
+        from scripts import rc6_dual_suite_plan as dual
+        fixture, f = self.archive_fixture()
+        prefix = "/repos/" + REPO
+        pins = f["trust"]["topology"]
+        candidate = f["expected"]["candidate_sha"]
+        dispatch = pins["main_sha"]
+        promotion = f["trust"]["promotion_main_sha"]
+        run_path = prefix + f"/actions/runs/{f['expected']['run_id']}"
+        attempt_path = run_path + "/attempts/1"
+
+        def contents(path, raw):
+            return {"type":"file", "path":path, "name":path.rsplit("/", 1)[-1],
+                    "encoding":"base64", "size":len(raw),
+                    "sha":hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest(),
+                    "content":base64.b64encode(raw).decode("ascii")}
+
+        records = {
+            prefix + "/git/ref/heads/main": f["main_ref"],
+            prefix + "/git/commits/" + dispatch: f["commits"]["dispatch"],
+            prefix + "/git/commits/" + candidate: f["commits"]["candidate"],
+            prefix + "/git/commits/" + promotion: f["commits"]["promotion"],
+            prefix + f"/actions/workflows/{pins['workflow_id']}": {
+                "id":pins["workflow_id"], "state":"active", "name":dual.CONTROL_WORKFLOW_NAME,
+                "path":dual.CONTROL_WORKFLOW},
+            prefix + f"/contents/{dual.CONTROL_WORKFLOW}?ref={dispatch}": contents(
+                dual.CONTROL_WORKFLOW, f["workflow_source"]),
+            prefix + f"/contents/{dual.POLICY}?ref={candidate}": contents(
+                dual.POLICY, json.dumps(f["plan"], sort_keys=True).encode()),
+            prefix + f"/compare/{candidate}...{promotion}": f["comparison"],
+            run_path:f["run"], attempt_path:f["attempt"],
+            attempt_path + "/jobs?per_page=100": f["jobs"],
+            run_path + "/artifacts?per_page=100": f["artifact_listing"],
+            prefix + f"/actions/artifacts/{f['artifact']['id']}":f["artifact"],
+        }
+
+        class Client:
+            def __init__(self):
+                self.reads = []
+                self.downloads = []
+                self.raw = f["archive_path"].read_bytes()
+                self.final_change = None
+            def get_json(self, path):
+                result = copy.deepcopy(records[path])
+                if path in self.reads and self.final_change and self.final_change[0] == path:
+                    self.final_change[1](result)
+                self.reads.append(path)
+                return result
+            def download_zip_into(self, artifact_id, target, *, expected_size, max_bytes):
+                self.downloads.append((artifact_id, expected_size, max_bytes))
+                target.write(self.raw)
+
+        client = Client()
+        args = {k:f[k] for k in ("expected", "trust", "plan", "repository", "max_extracted_bytes")}
+        args.update(client=client, max_archive_bytes=4*1024*1024)
+        return fixture, f, records, client, args
+
+    def test_configured_acquisition_uses_rest_once_and_same_snapshot_without_go(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        fixture, f, records, client, args = self.acquisition_fixture()
+        before = set(fixture.root.iterdir())
+        real_zip = zipfile.ZipFile
+        with mock.patch.object(promote, "_snapshot_archive", side_effect=AssertionError("recopy")):
+            with mock.patch.object(promote.zipfile, "ZipFile", wraps=real_zip) as opened:
+                result = promote.acquire_configured_promote_archive(**args)
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(set(fixture.root.iterdir()), before)
+        self.assertEqual(client.downloads, [(f["artifact"]["id"], len(client.raw), args["max_archive_bytes"])])
+        self.assertEqual(set(client.reads), set(records))
+        self.assertTrue(all(client.reads.count(path) == 2 for path in records))
+        self.assertTrue(client.reads[-1].endswith("/git/ref/heads/main"))
+        self.assertEqual(result["status"], "CONFIGURED_PROMOTE_ARCHIVE_BYTES_MATCH_ONLY")
+        self.assertTrue(result["archive_bytes_verified"])
+        self.assertEqual(result["dispatch_main_sha"], f["trust"]["topology"]["main_sha"])
+        self.assertNotEqual(result["dispatch_main_sha"], result["candidate_sha"])
+        self.assertEqual(result["trusted_provenance"], "NO_VERIFICADO")
+        for key in ("physical_custody_certified", "same_run_artifact_verified", "artifact_admission",
+                    "release_authority", "runtime_authority", "automatic_go"):
+            self.assertIs(result[key], False)
+
+    def test_local_archive_snapshot_does_not_reopen_replaced_original(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        _, f = self.archive_fixture()
+        original = promote._snapshot_archive
+        real_zip = zipfile.ZipFile
+        def copy_and_replace(source, target, trust):
+            observed = original(source, target, trust)
+            source.unlink()
+            source.write_bytes(b"REPLACED_UNTRUSTED")
+            return observed
+        with mock.patch.object(promote, "_snapshot_archive", side_effect=copy_and_replace):
+            with mock.patch.object(promote.zipfile, "ZipFile", wraps=real_zip) as opened:
+                result = self.verify_archive(f)
+        self.assertEqual(opened.call_count, 1)
+        self.assertTrue(result["archive_bytes_verified"])
+        self.assertFalse(result["release_authority"])
+
+    def test_configured_acquisition_rejects_rest_drift_and_no_authority(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        cases = (
+            ("/git/ref/heads/main", lambda d:d["object"].update(sha="9"*40)),
+            ("/attempts/1", lambda d:d.update(run_attempt=2)),
+            ("/attempts/1", lambda d:d.update(run_attempt=True)),
+            ("/actions/runs/712", lambda d:d.update(run_attempt=2)),
+            ("/jobs?per_page=100", lambda d:d.update(total_count=7)),
+            ("/artifacts?per_page=100", lambda d:d.update(total_count=2)),
+            ("/actions/artifacts/7102", lambda d:d.update(expired=True)),
+        )
+        for suffix, mutate in cases:
+            with self.subTest(suffix=suffix):
+                _, _, records, client, args = self.acquisition_fixture()
+                path = next(p for p in records if p.endswith(suffix))
+                client.final_change = path, mutate
+                with self.assertRaisesRegex(ValueError, "REST_RACE"):
+                    promote.acquire_configured_promote_archive(**args)
+                self.assertEqual(len(client.downloads), 1)
+
+    def test_configured_acquisition_rejects_bad_pins_before_download(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        cases = (
+            ("/actions/runs/712", lambda d:d.update(head_sha="c"*40)),
+            ("/jobs?per_page=100", lambda d:d.update(total_count=7)),
+            ("/artifacts?per_page=100", lambda d:d.update(total_count=2)),
+            ("/actions/artifacts/7102", lambda d:d.update(expired=True)),
+            ("/actions/workflows/18", lambda d:d.update(state="disabled_manually")),
+        )
+        for suffix, mutate in cases:
+            with self.subTest(suffix=suffix):
+                _, _, records, client, args = self.acquisition_fixture()
+                path = next(p for p in records if p.endswith(suffix))
+                mutate(records[path])
+                with self.assertRaises(ValueError): promote.acquire_configured_promote_archive(**args)
+                self.assertEqual(client.downloads, [])
+
+    def test_configured_acquisition_measures_downloaded_bytes_not_client_claim(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        for mutation in (lambda b:b[:-1], lambda b:b+b"x", lambda b:bytes([b[0]^1])+b[1:]):
+            with self.subTest(mutation=mutation):
+                _, _, _, client, args = self.acquisition_fixture()
+                client.raw = mutation(client.raw)
+                with self.assertRaisesRegex(ValueError, "ARCHIVE_(SIZE|DIGEST)"):
+                    promote.acquire_configured_promote_archive(**args)
+
+    def test_configured_acquisition_enforces_archive_budget_before_rest(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        _, _, _, client, args = self.acquisition_fixture()
+        args["max_archive_bytes"] = 1
+        with self.assertRaisesRegex(ValueError, "ARCHIVE_DOWNLOAD_BUDGET"):
+            promote.acquire_configured_promote_archive(**args)
+        self.assertFalse(client.reads or client.downloads)
+
+
+class R163StreamingTransportTests(unittest.TestCase):
+    def run_transport(self, data, *, expected, max_bytes=100, redirect=None):
+        from scripts.rc6_r163_trusted_postrun_byte_audit import GitHubReadOnlyREST
+        client = GitHubReadOnlyREST("fake-unit-test-token")
+        response = io.BytesIO(data)
+        response.status = 200
+        target = io.BytesIO()
+        calls = []
+        def open_request(request, timeout):
+            calls.append(request)
+            if redirect and len(calls) == 1:
+                raise urllib.error.HTTPError(request.full_url, 302, "redirect",
+                                             {"Location":redirect}, None)
+            return response
+        with mock.patch.object(client._opener, "open", side_effect=open_request):
+            client.download_zip_into(7102, target, expected_size=expected, max_bytes=max_bytes)
+        return calls, target.getvalue()
+
+    def test_stream_direct_and_redirect_without_bearer_forwarding(self):
+        for location in (None, "https://objects.githubusercontent.com/opaque?sig=fake"):
+            with self.subTest(location=location):
+                calls, raw = self.run_transport(b"abcdef", expected=6, redirect=location)
+                self.assertEqual(raw, b"abcdef")
+                self.assertEqual(len(calls), 2 if location else 1)
+                self.assertEqual(calls[0].get_header("Authorization"), "Bearer fake-unit-test-token")
+                if location:
+                    self.assertEqual(calls[1].full_url, location)
+                    self.assertIsNone(calls[1].get_header("Authorization"))
+
+    def test_stream_truncated_oversized_or_unsafe_redirect_blocks(self):
+        for kwargs in (
+            {"data":b"abc", "expected":4},
+            {"data":b"abcd", "expected":3},
+            {"data":b"abcd", "expected":4, "max_bytes":3},
+            {"data":b"abcd", "expected":4,"redirect":"https://evil.example/path"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.run_transport(**kwargs)
+
+
+    def test_stream_never_reuses_nonempty_target_even_at_offset_zero(self):
+        from scripts.rc6_r163_trusted_postrun_byte_audit import GitHubReadOnlyREST
+        client = GitHubReadOnlyREST("fake-unit-test-token")
+        target = io.BytesIO(b"previous")
+        response = io.BytesIO(b"new")
+        response.status = 200
+        with mock.patch.object(client._opener, "open", return_value=response) as opened:
+            with self.assertRaisesRegex(ValueError, "STREAM_TARGET"):
+                client.download_zip_into(7102, target, expected_size=3, max_bytes=9)
+            opened.assert_not_called()
+
+    def test_large_stream_reads_bounded_chunks_never_get_zip(self):
+        from scripts.rc6_r163_trusted_postrun_byte_audit import GitHubReadOnlyREST
+        client = GitHubReadOnlyREST("fake-unit-test-token")
+        data = b"x" * (3*1024*1024+13)
+        class Response(io.BytesIO):
+            status = 200
+            calls = []
+            def read(self, size=-1):
+                self.calls.append(size)
+                return super().read(size)
+        response = Response(data)
+        target = io.BytesIO()
+        with mock.patch.object(client._opener, "open", return_value=response):
+            with mock.patch.object(client, "get_zip", side_effect=AssertionError("RAM path")):
+                client.download_zip_into(7102, target, expected_size=len(data), max_bytes=len(data))
+        self.assertEqual(target.getvalue(), data)
+        self.assertGreater(len(response.calls), 3)
+        self.assertTrue(all(0 < size <= 1024*1024 for size in response.calls))
 
 
 if __name__ == "__main__":

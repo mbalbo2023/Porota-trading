@@ -9,6 +9,7 @@ import rc6_iol_family_reference as reference
 from scripts import porota_rootless_jobs as jobs
 from scripts import rc6_iol_observation_collect as collector
 from tests.test_rc6_302_fci_eod import ATTEMPT, pending
+from tests.test_porota_rootless_jobs import frozen_scheduler_time
 from tests.test_rc6_iol_migration_offhost import _scheduled_reference_clients, iol_gateway
 from tests.test_rc6_iol_native_fund_history import bar, setup_collector
 from tests.test_rc6_paper_retrospective import _fund_history, native
@@ -33,7 +34,10 @@ def test_health_stays_failed_and_never_repeats_its_rpc(monkeypatch, tmp_path, re
     refresh = Mock(return_value={"state": "DEFERRED", "reason": "IOL_REST_AUTH_ON_HOLD"})
     monkeypatch.setattr(jobs, "run_iol_job", check)
     monkeypatch.setattr(jobs, "refresh_pending_fund_nav", refresh)
-    result = jobs.run_job(jobs.IOL_HEALTH, root=tmp_path, identity=object(), verify_rest=probe)
+    # This fixture isolates retry/NAV obligations, not the independent public
+    # reference-renewal window exercised in DispatcherTests.
+    with frozen_scheduler_time("2026-12-28T14:10:00+00:00"):
+        result = jobs.run_job(jobs.IOL_HEALTH, root=tmp_path, identity=object(), verify_rest=probe)
     assert result["commands"] == [check.return_value] and result["exit_code"] == 2
     assert check.call_count == 1 and refresh.call_count == int(eligible)
     assert ("fci_pending_nav" in result) == eligible

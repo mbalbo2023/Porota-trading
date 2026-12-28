@@ -45,7 +45,7 @@ LEASE_INPUT = "RC6_NEW_PROBE_LEASE_COMMENT_ID"
 METADATA_INPUT = "RC6_NEW_PROBE_METADATA_JSON"
 RESULT_INPUT = "RC6_NEW_PROBE_RESULT_JSON"
 META_SCHEMA = "rc6.rotation.new-key-probe-metadata.v1"
-OBS_SCHEMA = "rc6.rotation.manual-stage-new-key-observation.v1"
+OBS_SCHEMA = "rc6.rotation.manual-stage-new-key-observation.v2"
 MAX_RESULT = 16384
 HOLD = 79
 ENV_PATH = "/environments/production"
@@ -385,13 +385,18 @@ def observe(env,*,now=None):
     fps={r["fingerprint_sha256"] for r in rows}
     old=pin["provider_key_fingerprint_sha256"]
     require(old!=NEW_FINGERPRINT and {old,NEW_FINGERPRINT}<=fps)
-    return {"schema":OBS_SCHEMA,"state":"NEW_KEY_SSH_INVENTORY_OBSERVATION_MATCHED_HOLD",
+    result={"schema":OBS_SCHEMA,"state":"NEW_KEY_SSH_INVENTORY_OBSERVATION_MATCHED_HOLD",
         "metadata_sha256":digest(data),"host_identity_sha256":target,
         "new_key_fingerprint_sha256":NEW_FINGERPRINT,"provider_key_fingerprint_sha256":old,
-        "host_account":"porotaadmin","host_account_uid":1000,"key_auth_only":True,"read_only":True,
+        "host_account_matches_expected":True,"host_account_uid":1000,"key_auth_only":True,"read_only":True,
         "new_key_authentication_observed":True,"new_and_provider_key_present":True,
         "authorized_keys_inventory_sha256":digest(rows),"authorized_keys_file_sha256":host["authorized_keys_file_sha256"],
         "authorization_count":len(rows),"observed_at_utc":observed.strftime("%Y-%m-%dT%H:%M:%SZ"),**NO_AUTHORITY}
+    # Job outputs crossing the production environment boundary are evidence,
+    # not secrets. Emit only typed equality and digests. Never attempt to
+    # escape or bypass GitHub's secret masker. Reject accidental raw overlap.
+    require(not any(value in canonical(result) for value in values.values()))
+    return result
 
 
 def report(env,client,*,now=None):
@@ -402,7 +407,7 @@ def report(env,client,*,now=None):
     fixed={"schema":OBS_SCHEMA,"state":"NEW_KEY_SSH_INVENTORY_OBSERVATION_MATCHED_HOLD",
         "metadata_sha256":digest(previous),"new_key_fingerprint_sha256":NEW_FINGERPRINT,
         "provider_key_fingerprint_sha256":binding.provider_pin()["provider_key_fingerprint_sha256"],
-        "host_account":"porotaadmin","host_account_uid":1000,"key_auth_only":True,"read_only":True,
+        "host_account_matches_expected":True,"host_account_uid":1000,"key_auth_only":True,"read_only":True,
         "new_key_authentication_observed":True,"new_and_provider_key_present":True,**NO_AUTHORITY}
     digests={"host_identity_sha256","authorized_keys_inventory_sha256","authorized_keys_file_sha256"}
     require(set(result)==set(fixed)|digests|{"authorization_count","observed_at_utc"}

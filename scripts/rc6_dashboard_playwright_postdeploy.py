@@ -47,7 +47,6 @@ NAVIGATION_LABELS = {item.path: item.label for item in DESTINATIONS} | {
     view_path(item, tab): label for item in DESTINATIONS for tab, label in item.tabs if view_path(item, tab) != item.path}
 SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.visible_tabs) for item in DESTINATIONS}
 HISTORICAL_ANNUAL_PATH = "/analitica/anual"
-DETAIL_LIMIT = 60
 DETAIL_CHECKS = DASHBOARD_DETAIL_CHECKS
 FCI_SOURCE_FIELDS = ("source", "nav_valuation_date", "nav_value", "nav_provider_at", "nav_known_at",
                      "last_read_at", "redemption_business_days", "redemption_known_at",
@@ -558,7 +557,11 @@ def audit_row_details(page, deadline):
             except Error:
                 failure["after_click"] = None
 
-    for ordinal, target in enumerate(targets[:DETAIL_LIMIT], 1):
+    # Each rendered generic table is independently limited to ten rows by
+    # dashboard_table_details_complete. Never truncate a later table because
+    # earlier tables consumed an arbitrary route-wide count. The shared
+    # deadline remains fail-closed and preserves the first missing row.
+    for ordinal, target in enumerate(targets, 1):
         started = time.monotonic()
         if started >= deadline:
             failed("BEFORE_CLICK", "DEADLINE")

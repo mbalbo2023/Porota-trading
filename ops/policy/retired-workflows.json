@@ -3179,5 +3179,52 @@
       "scripts/rc6_genesis_launcher_authority.py": "488942e92b6ce85c4547891d614dab6f3eefaa9bc0dbdad79ab1ff4122eebe7b",
       "ops/policy/rc6-rotation-provider-pin-v1.json": "3cbfe4606d701f20fd6ca95cb635e9680aee4f53e0703bb4b2aa6f8eafe4cefe"
     }
+  },
+  "source_hold_post_probe_revision_20261228": {
+    "schema": "rc6.hold-post-probe-source-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "role": "DIRECT_NAMESPACE_OBSERVATION_HOLD",
+    "previous_new_key_probe_revision_sha256": "0aca09d6d148008981bb91872168724ddb6863328771af83cff24febb390a9e7",
+    "report_rca_run_id": 52297010823,
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "guest_access": false,
+    "direct_workflow_contract_sha256": "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26",
+    "direct_files_sha256": {
+      ".github/workflows/rc6-provider-direct-namespace-observation-readonly.yml": "801a14b65e7d0eea37c7e53fd091610a30392bebb47df3d66df994ea67ad5abf",
+      "scripts/rc6_provider_direct_namespace_observation.py": "93f3907f1639ed3d3670fe18f3a8deb893232189049909135f310935cf129720",
+      "tests/test_rc6_provider_direct_namespace_observation.py": "c9d8873575caabdc6a59000ec3aa2b6c7985a4db85aa08b881b4df1b588f59a5"
+    },
+    "previous_probe_sha256": {
+      "scripts/rc6_rotation_new_environment_probe.py": "0230e10eee3eb6e9144f1cbecbcb1b8e2998a3ff12a4f6ec5c2e483b792f27c3",
+      "tests/test_rc6_rotation_new_environment_probe.py": "5a72c891b9877e4bc82a28e7f8b41b5e7764ce22d383649206a27183f75e0ea5"
+    },
+    "current_probe_sha256": {
+      "scripts/rc6_rotation_new_environment_probe.py": "e3eaf5074455be257f851f2733c0e92b0022fa8d36e7628bc44e33fc5f6fdf93",
+      "tests/test_rc6_rotation_new_environment_probe.py": "3f20ec0fdf24ad99f73703c670db3a30c42e896635c418775f9a03bf449fcc2c"
+    },
+    "previous_catalog_test_sha256": "a140c2b44c941c1c8c4bea7ae21039d5e673bf6b01e31a4ce742d90e8a1354e3",
+    "current_catalog_test_sha256": "4d298aecf05a1972073bd35516964f7cda22c250a07b3a67e3cfcedb915de03e"
+  },
+  "source_hold_hosted_measurement_successor_20261228": {
+    "schema": "rc6.hold-hosted-measurement-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "automatic_go": false,
+    "release_authority": false,
+    "guest_access": false,
+    "previous_measurement_revision_sha256": "428b9c999c0ae9a11e1773524c728d529200261c85272c8f5b98b499242ff0ce",
+    "previous_post_probe_revision_sha256": "563a6b8cd2ac14a7a3a1c17584eeeedcc7f16094e8c1abe7ddfb6b44160a69cb",
+    "previous_sha256": {
+      "scripts/rc6_control_ci_wheel_acquisition.py": "c855c125cdf018c8f16a33dbc32295578df55a880ed394e4f8166755603e2efa",
+      "scripts/rc6_r163_trusted_postrun_byte_audit.py": "105fa842effe76830e5d6784aba9c67fadee4fcff196c99203650b3ec6215ab4"
+    },
+    "current_sha256": {
+      "scripts/rc6_control_ci_wheel_acquisition.py": "7873d8dcc9c63c7dedaee57711e97a0a8b6c8c91ba5008a56e60b9232334a459",
+      "scripts/rc6_r163_trusted_postrun_byte_audit.py": "dbb155348c00288c5d634ced26782d23fa60fc03fb55e35feac2ae0fe24c3ebe"
+    },
+    "previous_ci_sha256": "dbccc83decc1dcf1c07e49e44b1a78f81b1f5048ecd4a2f001a8c6e633a46ad1",
+    "current_ci_sha256": "cc1a2cf700f0644d41b4c48567cc7ecab2d31bb003b71e8cdcc1370c3111459f",
+    "role": "PROTECTED_MAIN_STATIC_WHEEL_ABI_AND_CONFIGURED_ACQUISITION_HOLD"
   }
 }

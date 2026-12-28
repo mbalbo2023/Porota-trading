@@ -145,7 +145,7 @@ def catalog(tmp_path):
         shutil.copyfile(root/"ops/policy"/name,tmp_path/"ops/policy"/name)
     (tmp_path/"scripts").mkdir()
     from scripts import rc6_workflow_authority_guard as guard
-    for name in (guard.SECURITY_METADATA_SCRIPT, *guard.CONTROL_HOSTED_FILES, *guard.LOCAL_BINDING_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES, *guard.NEW_KEY_PROBE_FILES):
+    for name in (guard.SECURITY_METADATA_SCRIPT, *guard.CONTROL_HOSTED_FILES, *guard.LOCAL_BINDING_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES, *guard.NEW_KEY_PROBE_FILES, *guard.DIRECT_NAMESPACE_FILES):
         destination = tmp_path / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, destination)
@@ -155,7 +155,7 @@ def catalog(tmp_path):
 def test_hosted_synthetic_canary_separate_ninth_pin(catalog):
     from scripts import rc6_workflow_authority_guard as guard
     evidence = guard.verify(catalog)
-    assert evidence["catalog_size"] == 11 and evidence["stage"] == "SOURCE_BRIDGE_HOLD"
+    assert evidence["catalog_size"] == 12 and evidence["stage"] == "SOURCE_BRIDGE_HOLD"
     assert evidence["automatic_go"] is False
     manifest = json.loads((catalog/"ops/policy/retired-workflows.json").read_text())
     assert manifest["post_bridge_compaction"]["retained_workflow_count"] == 7
