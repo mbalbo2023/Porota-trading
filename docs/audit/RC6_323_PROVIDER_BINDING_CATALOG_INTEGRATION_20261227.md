@@ -31,3 +31,24 @@ Independent review remains open on metadata approval/secret separation
 and hosted canary fixture commitment. Do not merge this review-stage
 snapshot or run the observation on credentials until review findings and
 scope-specific authority are resolved.
+
+## Follow-up: exact document authority census (PR #1459)
+
+Remote job 161428331344 on run 52202789038: workflow authority GREEN,
+then `DOC_AUTHORITY_UNCLASSIFIED` with 12 new audit Markdown paths. Local
+actual-tree invocation reproduced the exact RED. Root cause: successor
+integration updated the index for the preceding protected merge, but the
+later independent audit-document additions were not inserted into the
+explicit non-authoritative census. Focused workflow/SQL tests did not
+execute the actual documentation guard before publication. This is a
+source integration failure, not a guest or market-data incident.
+
+Fix-forward: classify exactly those 12 paths as EVIDENCE in the existing
+index, without treating proposed risk/portfolio policy as current operating
+authority or altering document guard semantics, tests, partition or workflow.
+Permanent guard already exists: `test_actual_repository_vigency_guard_is_green_and_does_not_assert_runtime`,
+`test_new_active_path_needs_index_and_backlink`, and explicit unclassified
+path rejection, all required in source/control CI. Lesson: run the exact
+actual-tree document guard and workflow authority guard as part of the
+freeze before publishing any parallel audit-document addition. Remote CI
+must validate the new SHA; the earlier job failure is retained.
