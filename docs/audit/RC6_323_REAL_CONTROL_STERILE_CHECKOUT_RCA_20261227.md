@@ -152,3 +152,39 @@ Same bundle hashes and 2076/252 files, same sanitized JSON bytes
 d374763a4d81a0c06055aea8fe294b6fabfe40cbcef81976b4482aeeb0b9f77d.
 No actual control test suites repeated, no hosted observation or credentials.
 All HOLD and release authority limitations unchanged.
+
+## Próximo ingreso real (precursor OFFHOST posterior al PR #1462)
+
+Coordenada pública exacta observada por el conector GitHub contra
+[actions/python-versions commit 955bee08215d4a64ebeed41119915bb55c1af231](https://github.com/actions/python-versions/commit/955bee08215d4a64ebeed41119915bb55c1af231),
+versions-manifest.json, blob Git da5c27bfed40eba9f756f8d76f547dc630820144:
+3.11.18 estable, [tag 3.11.18-40260280589](https://github.com/actions/python-versions/releases/tag/3.11.18-40260280589).
+Ubuntu 24.04 x64: python-3.11.18-linux-24.04-x64.tar.gz. La variante 26.04
+es distinta. Manifiesto confirma coordenada/nombre/URL, NO digest/tamaño/ID
+del asset, bytes, intérprete/stdlib/ABI ni custodia. Siguiente recibo:
+metadatos REST exactos y bytes acotados sin ejecutar descarga/instalador.
+
+Precursor de doble ingreso usa dos bundles completos distintos, pines
+separados del candidato/plan/plugins/namespace y directorios privados;
+no ejecuta pytest ni autoaprueba pines. Dos bundles Git reales miniatura,
+15 pruebas GREEN, 0 F/E/S, JUnit SHA256
+d5c44df4b5d2e85e445cc58bad8714507138d362acbb2f5c79530c13db07dae6.
+Falta runner protected 24.04, CPython/ruedas exactas, bundles autenticados
+y transporte/custodia independiente de los recibos reales.
+
+Verificador de ruedas cp311: con lock publicado exacto (SHA256
+672aeda74e3fc5ea3c02ce85f1648718f89978efe036db70b479b1a4a52a4e24)
+exige directorio privado con exactamente nueve nombres y bytes fijados,
+sin alias, faltantes, adicionales ni cambios durante lectura. Verifica
+identidad/ABI, METADATA/WHEEL/RECORD acotados, pertenencia y tamaños,
+sin extraer ni instalar paquetes. RED 2 ausencias de componente; GREEN
+6 tests/26 XML incluida arquitectura; final guard de enumeración
+5 tests/25 XML 0 F/E/S, SHA256
+c7afa4c2a4ba73c0c0b5d459504d73ca705ad756a4b5e38674f18f76d15aecc6.
+WHEEL_CONTENT_MATCH_ONLY; actual wheel bytes, closure, installation,
+interpreter, custodia y release siguen NO_VERIFICADO/no autorizados.
+No eliminar el guard original de dependencias actuales ni activar lock.
+
+Local integrated observation: CP311 official asset REST before/after, exact stream SHA/size, no extraction or execution; 57 JUnit 0 F/E/S. Nine exact PyPI wheel bytes, private staging, no redirect/install; 21 JUnit 0 F/E/S. Existing CI only gains independent protected-main push attempt1 receipt-only job, not a quorum input. 449 JUnit RED 1 obsolete exact job-name assertion, corrected while preserving required names and asserting observer outside quorum. GREEN 449, 0 F/E/S, SHA256 6f932069d349c3bd02edc8fbb19be87019a7b8fe6fcfe7b19a03d7756431fe2c. Plan b66b4963a1a887a53b1247fdc431a3f7f65886a37845080a36668233bb569c07 unchanged 78/19/95, no authentic bytes/install/closure/custody/release yet.
+
+Local CP311 private-root inventory verifier, exact nine wheel payload/RECORD, ELF headers/ABI and fixed CP311 markers closure; 25 JUnit 0 F/E/S SHA256 53d47de0dc27358745020fb0eb4b73e491b35c1c2fa3ff20aa43d283bf0e70b5. Real independent archive and inventory pins absent; dynamic linking, import isolation, custody, release NO_VERIFICADO. No executable/installer or download.

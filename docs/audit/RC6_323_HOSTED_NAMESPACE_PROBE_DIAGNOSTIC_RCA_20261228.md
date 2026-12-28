@@ -1,0 +1,64 @@
+# RC6 #323 — hosted canary diagnostic correction (no release authority)
+
+Base authenticated GitHub main `aa85798fb5271c50ca5eb5ffd1d1a375b20329cf`,
+local equivalent `4f68d11c1fbea0ce79bf9c304a84f662c1465d02`, tree
+`60182cf970d84ce1480cbc212e7cfc35e4c001e4`. Hosted run
+[52226236677](https://github.com/mbalbo2023/Porota-trading/actions/runs/52226236677),
+job 161503407578. Authenticated job log at 2026-12-28T04:43:54Z
+(2026-12-28 01:43:54 America/Argentina/Buenos_Aires):
+`SYNTHETIC_HOSTED_PREPARE_MATCH_ONLY`, then both actual kernel tests RED
+at the inert namespace probe with `CONTROL_NAMESPACE_SETUP_OR_EXECUTION_RED`.
+The old archive/installation RCA is not repeated; exact host tool pins
+and setup completed successfully before entering pytest.
+
+## ERROR → RCA (diagnostic gap)
+
+The original process discards its stderr and reports the same reason
+irrespective of outer unshare, bubblewrap, setpriv, Python startup, checked
+kernel predicates or post-setup program execution. The hosted log proves
+the failure but cannot identify which of these failed. Local independent
+synthetic invocation succeeds (bubblewrap 0.12.0, util-linux 2.41.5;
+hosted versions 0.9.0/2.39.3). This difference is not proof of tool
+incompatibility or AppArmor policy. Specific hosted setup root cause
+remains NO_VERIFICADO; no guesses, bypass or global sysctl change.
+
+## FIX → GUARD
+
+- Diagnostic mode is explicit and accepted only for exact inert `pass`,
+  no arguments and no plugin files. Arbitrary candidate stderr remains
+  discarded and its failure behavior unchanged.
+- Diagnostic pipe drains with the existing wall timeout, retaining at most
+  4 KiB, no unbounded disk or output; saturation has a fixed category.
+  Existing SIGKILL parent-death cleanup remains unchanged. No raw bytes,
+  paths, commands, credentials or exception strings appear in diagnostics.
+- Fixed stage/exit category distinguishes observed outer unshare permission
+  or setup, bwrap namespace permission or setup, setpriv setup and unknown
+  conditions. Separately allocate fixed exit numbers 82–86 to the five
+  existing checked kernel predicates with the same semantics. A fixed label
+  is an observation, not independent proof of deeper causality.
+- All four actual canary probe failures preserve strict failure and emit
+  only an allowlisted label when actually required. The isolated kernel
+  command, mounts, capabilities, namespace flags, pins, policies, workflow
+  and permission contract are otherwise unchanged. No guest or production
+  operations; no source-only test is interpreted as hosted authority.
+
+## TEST → EVIDENCE
+
+- Local RED diagnostic tests 2/2 failed before; XML SHA256
+  `48097ed5c7a024fd14988df670afdc3794c4951fddfd6c78dfca0bd5c2980e34`.
+- GREEN focal 2/2, eleven labels including saturated output, arbitrary
+  code rejection and no raw leakage, XML
+  `bb266991a4ad9bd7d6d677f1281271aef3c484e296552ca818b8fc3564c5339e`.
+- Actual local kernel tests with RC6_REQUIRE_NAMESPACE_CANARY=1: 2/2 PASS,
+  XML `165280c57a06f871d714da9aed83032593a7f58d4441ddc086a395de03a83072`.
+- Full affected runner 17/17 with RC6_REQUIRE_NAMESPACE_CANARY=1, includes
+  stderr saturation timeout and actual descendant drain, XML
+  `e106bd315efd6d838ca9ff72292f75da2930038fd580195ba8e4b7ad182ce679`.
+- Adjacent provenance suite 66/67 PASS; exact hosted source pin correctly
+  rejects this new unrepinned pair `CONTROL_CANARY_HOSTED_BYTES_DRIFT`.
+  XML `d23c86654be63a4f3dbb4d4d2315809f0d0e5544fbcd7b9b3c8466fd3f68252b`.
+  Integrator must review and repin the change, not weaken the guard.
+- Hosted exact-source successor test needed to observe actual failure
+  category or success; no physical hosted isolation, release evidence or
+  Predeploy/Deploy admission claimed here.
+Integrated exact namespace + dependency custody candidate tests: 597 JUnit 0 F/E/S with RC6_REQUIRE_NAMESPACE_CANARY=1, local actual namespace; XML SHA256 1b83702c100a2abd0e37b7d43e447a5dca91a0ad30ab9a672effc96eebb32a4a; source plan 661c11c760170002a34e9a6fd6b6183cb60ece6f1bb40c37939a1c9dbe0f6564. Hosted namespace/source and actual independent provenance remain NO_VERIFICADO.

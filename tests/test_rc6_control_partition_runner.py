@@ -174,11 +174,64 @@ class TestPhase(unittest.TestCase):
     def namespace_probe(self, pins, **options):
         out = self.base / "namespace-out"
         out.mkdir(mode=0o700, exist_ok=True)
+        python_code = options.pop("python_code", "pass")
+        args = options.pop("args", [])
+        diagnostic_probe = options.pop("diagnostic_probe", python_code == "pass" and not args)
         return namespace.run(
             pins=pins, root=self.source, plugin_files=[], writable=[out],
             env={"PATH": "/usr/bin:/bin", "HOME": str(out)}, timeout=options.pop("timeout", 10),
-            python_code=options.pop("python_code", "pass"),
-            args=options.pop("args", []), **options)
+            python_code=python_code, args=args, diagnostic_probe=diagnostic_probe, **options)
+
+    def test_namespace_probe_fixed_diagnostic_codes_never_export_stderr(self):
+        import sys
+        samples = (
+            ("unshare: unshare failed: Operation not permitted", 1, "UNSHARE_PERMISSION"),
+            ("bwrap: No permissions to create a new namespace", 1, "BWRAP_NAMESPACE_PERMISSION"),
+            ("bwrap: Can't mkdir /synthetic-private: Read-only file system", 1, "BWRAP_SETUP"),
+            ("setpriv: failed to execute /synthetic-private", 1, "SETPRIV_SETUP"),
+            ("unknown diagnostic synthetic-private", 1, "UNKNOWN"),
+            ("", 82, "PYTHON_CHECK_PID"),
+            ("", 83, "PYTHON_CHECK_IDENTITY"),
+            ("", 84, "PYTHON_CHECK_NAMESPACE"),
+            ("", 85, "PYTHON_CHECK_CAPABILITIES"),
+            ("", 86, "PYTHON_CHECK_NO_NEW_PRIVS"),
+            ("unshare: unshare failed: Operation not permitted\n" + "x" * 20000, 1, "STDERR_BOUND_EXCEEDED"),
+        )
+        for stderr, status, category in samples:
+            with self.subTest(category=category):
+                argv = [sys.executable, "-I", "-c",
+                        f"import sys; sys.stderr.write({stderr!r}); sys.exit({status})"]
+                with patch.object(namespace, "command", return_value=argv):
+                    with self.assertRaisesRegex(namespace.NamespaceHold,
+                                                "CONTROL_NAMESPACE_SETUP_OR_EXECUTION_RED") as err:
+                        self.namespace_probe(INERT_NAMESPACE_PINS, diagnostic_probe=True)
+                self.assertEqual(namespace.probe_failure_label(err.exception),
+                                 f"PROBE_{category}_EXIT_{status}")
+                self.assertNotIn("synthetic-private", str(err.exception))
+                self.assertNotIn("synthetic-private", repr(err.exception.__dict__))
+
+    def test_namespace_probe_stderr_saturation_keeps_wall_deadline(self):
+        import sys
+        argv = [sys.executable, "-I", "-c",
+                "import os, time; os.write(2, b'x'*20000); time.sleep(10)"]
+        start = time.monotonic()
+        with patch.object(namespace, "command", return_value=argv):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.namespace_probe(INERT_NAMESPACE_PINS, diagnostic_probe=True, timeout=0.3)
+        self.assertLess(time.monotonic() - start, 3)
+
+    def test_namespace_probe_rejects_arbitrary_code_and_never_classifies_it(self):
+        import sys
+        with patch.object(namespace, "command") as command:
+            with self.assertRaisesRegex(namespace.NamespaceHold, "CONTROL_NAMESPACE_DIAGNOSTIC_NOT_INERT"):
+                self.namespace_probe(INERT_NAMESPACE_PINS, diagnostic_probe=True, python_code="raise SystemExit(1)")
+            command.assert_not_called()
+        argv = [sys.executable, "-I", "-c",
+                "import sys; sys.stderr.write('unshare: unshare failed: Operation not permitted'); sys.exit(1)"]
+        with patch.object(namespace, "command", return_value=argv):
+            with self.assertRaisesRegex(namespace.NamespaceHold, "^CONTROL_NAMESPACE_SETUP_OR_EXECUTION_RED$") as err:
+                self.namespace_probe(INERT_NAMESPACE_PINS, diagnostic_probe=False, python_code="raise SystemExit(1)")
+        self.assertEqual(namespace.probe_failure_label(err.exception), "PROBE_UNCLASSIFIED")
 
     def test_strict_tool_pin_missing_wrong_and_overlap_hold_no_fallback(self):
         for pins in ({}, {"unshare": "a" * 64}, {"unshare": "a" * 64,
@@ -194,9 +247,10 @@ class TestPhase(unittest.TestCase):
         try:
             pins = self.namespace_pins()
             self.namespace_probe(pins)
-        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
+        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError) as error:
             if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
-                self.fail("actual Linux namespace canary required but setup failed")
+                self.fail("actual Linux namespace canary required but setup failed: "
+                          + namespace.probe_failure_label(error))
             # Source CI on hosts without this facility establishes only red
             # behavior; never skip and never treat that as hosted isolation.
             with self.assertRaises(runner.RunnerHold):
@@ -269,9 +323,10 @@ os.close(readfd)
         try:
             pins = self.namespace_pins()
             self.namespace_probe(pins)
-        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
+        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError) as error:
             if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
-                self.fail("actual Linux namespace canary required but setup failed")
+                self.fail("actual Linux namespace canary required but setup failed: "
+                          + namespace.probe_failure_label(error))
             with self.assertRaises(runner.RunnerHold):
                 self.run_phase(namespace_tool_pins=locals().get("pins", {}))
             return
@@ -307,9 +362,10 @@ time.sleep(10)
         try:
             pins = self.namespace_pins()
             self.namespace_probe(pins)
-        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
+        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError) as error:
             if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
-                self.fail("actual Linux namespace canary required but setup failed")
+                self.fail("actual Linux namespace canary required but setup failed: "
+                          + namespace.probe_failure_label(error))
             with patch.object(runner, "_run_pytest") as execute, self.assertRaises(runner.RunnerHold):
                 self.collect_phase(namespace_tool_pins={})
             execute.assert_not_called()
@@ -341,9 +397,10 @@ time.sleep(10)
         try:
             pins = self.namespace_pins()
             self.namespace_probe(pins)
-        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
+        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError) as error:
             if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
-                self.fail("actual Linux namespace canary required but setup failed")
+                self.fail("actual Linux namespace canary required but setup failed: "
+                          + namespace.probe_failure_label(error))
             with patch.object(runner, "_run_pytest") as execute, self.assertRaises(runner.RunnerHold):
                 self.collect_phase(phase="HISTORICAL", namespace_tool_pins={})
             execute.assert_not_called()
