@@ -137,3 +137,35 @@ def test_missing_immutable_is_not_inferred():
     rel.pop("immutable")
     after.pop("immutable")
     assert validate((rel, asset, after, asset_after))["release_immutable_observed"] is None
+
+
+def test_observed_exact_cp311_parameterized_metadata_label_is_not_payload_authority():
+    rel, asset, after, asset_after = objects()
+    pin = {'id': 676813336, 'url': API + '/assets/676813336',
+           'size': 92610561,
+           'digest': 'sha256:099ef30fc27f0d7067a67be5a5fb7fd66154cfa1e4186c88f71c3a3070c81abc',
+           'content_type': 'application/json; charset=utf-8'}
+    for row in (rel['assets'][1], asset, after['assets'][1], asset_after):
+        row.update(pin)
+    out = validate((rel, asset, after, asset_after), requested_asset_id=676813336)
+    assert out['asset_id'] == 676813336 and out['size'] == 92610561
+    assert out['digest'] == pin['digest']
+    assert out['asset_bytes_verified'] is False and out['runtime_verified'] is False
+    assert out['release_authority'] is False
+
+
+@pytest.mark.parametrize('mutation', [{'size':92610562}, {'digest':'sha256:'+'f'*64},
+    {'content_type':'application/json; charset=latin-1'},
+    {'content_type':'application/json; charset=utf-8\n'},
+    {'content_type':'application/json; charset=utf-8; extra=1'}])
+def test_parameterized_metadata_label_rejected_outside_observed_exact_pin(mutation):
+    from scripts import rc6_cp311_release_asset_metadata as metadata
+    rel, asset, after, asset_after = objects()
+    pin = {'id': 676813336, 'url': API + '/assets/676813336',
+           'size': 92610561,
+           'digest': 'sha256:099ef30fc27f0d7067a67be5a5fb7fd66154cfa1e4186c88f71c3a3070c81abc',
+           'content_type': 'application/json; charset=utf-8'}
+    for row in (rel['assets'][1], asset, after['assets'][1], asset_after):
+        row.update({**pin, **mutation})
+    with pytest.raises(metadata.AssetMetadataHold):
+        validate((rel, asset, after, asset_after), requested_asset_id=676813336)

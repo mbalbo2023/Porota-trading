@@ -25,6 +25,13 @@ MAX_RELEASE_ASSETS = 128
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 NAME = re.compile(r"[A-Za-z0-9_.+-]{1,255}\Z")
 MIME = re.compile(r"[A-Za-z0-9.+-]{1,80}/[A-Za-z0-9.+-]{1,80}\Z")
+# Authenticated public REST metadata has a parameterized label for this
+# exact historical asset. This label is NOT the downloaded media type.
+# Preserve the exact label and byte pin across all four observations.
+OBSERVED_PARAMETERIZED_LABEL = (676813336, 92610561,
+    "sha256:099ef30fc27f0d7067a67be5a5fb7fd66154cfa1e4186c88f71c3a3070c81abc",
+    "application/json; charset=utf-8")
+
 
 
 class AssetMetadataHold(ValueError):
@@ -62,7 +69,9 @@ def _asset(row, requested_id):
     require(type(size) is int and 0 < size <= MAX_ASSET_BYTES
             and type(digest) is str and DIGEST.fullmatch(digest) is not None
             and digest != "sha256:" + "0"*64
-            and type(mime) is str and MIME.fullmatch(mime) is not None, "ASSET_BYTES_PIN")
+            and type(mime) is str and (MIME.fullmatch(mime) is not None
+                or (requested_id, size, digest, mime) == OBSERVED_PARAMETERIZED_LABEL),
+            "ASSET_BYTES_PIN")
     return {"asset_id": requested_id, "name": FILENAME, "size": size, "digest": digest,
             "content_type": mime, **_time_window(row, "created_at", "updated_at")}
 

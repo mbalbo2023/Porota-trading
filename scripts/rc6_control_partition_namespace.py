@@ -17,6 +17,9 @@ import subprocess
 import sys
 import time
 from contextlib import suppress
+from dataclasses import dataclass
+
+from scripts import rc6_control_cp311_launch as cp311_launch
 
 
 TOOLS = tuple(Path('/usr/bin') / name for name in ('unshare', 'bwrap', 'setpriv'))
@@ -40,6 +43,14 @@ if any(int(status[name], 16) != 0 for name in ('CapEff', 'CapPrm','CapAmb','CapI
 if status['NoNewPrivs'].strip() != '1':
     raise SystemExit(86)
 '''
+
+
+@dataclass(frozen=True)
+class ProfileDrain:
+    """Local explicit-profile wait result, not authenticated custody."""
+    exit_code: int
+    contract_sha256: str
+    runtime_binding_sha256: str
 
 
 class NamespaceHold(ValueError):
@@ -73,7 +84,7 @@ def _overlap(a, b):
     return a == b or a in b.parents or b in a.parents
 
 
-def _runtime_mounts():
+def _runtime_mounts(launch_profile=None):
     system = [Path('/usr')]
     options = ['--ro-bind', '/usr', '/usr']
     for name in ('/bin', '/sbin', '/lib', '/lib64'):
@@ -86,6 +97,19 @@ def _runtime_mounts():
         elif path.is_dir():
             system.append(path)
             options += ['--ro-bind', name, name]
+    if launch_profile is not None:
+        require(type(launch_profile) is cp311_launch.CP311LaunchProfile,
+                'CONTROL_NAMESPACE_CP311_PROFILE_REQUIRED')
+        path = launch_profile.readonly_root
+        # The held verifier has already compared the complete private root.
+        # Never add the outer interpreter's prefixes in explicit mode.
+        require(path.is_absolute() and path.resolve(strict=True) == path and path.is_dir()
+                and path.stat().st_uid == os.getuid() and stat.S_IMODE(path.stat().st_mode) == 0o700
+                and {entry.name for entry in path.iterdir()} == {'python','site'},
+                'CONTROL_NAMESPACE_CP311_ROOT_UNVERIFIED')
+        require(not any(_overlap(path, mounted) for mounted in system),
+                'CONTROL_NAMESPACE_RUNTIME_OVERLAPS_SYSTEM')
+        return system + [path], options + ['--ro-bind',str(path),str(path)]
     runtime = []
     for prefix in (sys.base_prefix, sys.prefix):
         path = Path(prefix)
@@ -105,9 +129,9 @@ def _runtime_mounts():
     return system + runtime, options
 
 
-def command(*, pins, root, plugin_files, writable, python_code, args, env):
+def command(*, pins, root, plugin_files, writable, python_code, args, env, launch_profile=None):
     verify_tools(pins)
-    system, mounts = _runtime_mounts()
+    system, mounts = (_runtime_mounts() if launch_profile is None else _runtime_mounts(launch_profile))
     paths = [root, *plugin_files, *writable]
     for i, path in enumerate(paths):
         require(path.is_absolute() and path.resolve(strict=True) == path
@@ -133,9 +157,15 @@ def command(*, pins, root, plugin_files, writable, python_code, args, env):
         sandbox += ['--bind', str(path), str(path)]
     for key, value in env.items():
         sandbox += ['--setenv', key, value]
-    sandbox += ['--chdir', str(root), str(TOOLS[2]), '--no-new-privs',
-                sys.executable, '-I', '-B', '-c', CHECK + python_code,
-                json.dumps(parent), *args]
+    sandbox += ['--chdir', str(root), str(TOOLS[2]), '--no-new-privs']
+    if launch_profile is not None:
+        try:
+            sandbox += launch_profile.python_argv(namespace_check=CHECK,runner_bootstrap=python_code,
+                                                  parent_namespace_json=json.dumps(parent),runner_args=args)
+        except cp311_launch.LaunchHold:
+            raise NamespaceHold('CONTROL_NAMESPACE_CP311_PROFILE_UNVERIFIED') from None
+    else:
+        sandbox += [sys.executable, '-I', '-B', '-c', CHECK + python_code, json.dumps(parent), *args]
     return sandbox
 
 
@@ -208,7 +238,7 @@ def _wait_probe(proc, timeout):
 def run(*, timeout, env, diagnostic_probe=False, **options):
     require(type(diagnostic_probe) is bool and (not diagnostic_probe or
             (options.get('python_code') == 'pass' and not options.get('args')
-             and not options.get('plugin_files'))), 'CONTROL_NAMESPACE_DIAGNOSTIC_NOT_INERT')
+             and not options.get('plugin_files') and options.get('launch_profile') is None)), 'CONTROL_NAMESPACE_DIAGNOSTIC_NOT_INERT')
     argv = command(env=env, **options)
     proc = subprocess.Popen(argv, cwd='/', env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'},
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -238,4 +268,7 @@ def run(*, timeout, env, diagnostic_probe=False, **options):
     require(code == 0, 'CONTROL_NAMESPACE_SETUP_OR_EXECUTION_RED')
     # unshare waited for bwrap, bwrap waited for the PID namespace init.
     # Only after successful exit may outer collector read the sandbox output.
+    profile = options.get('launch_profile')
+    if profile is not None:
+        return ProfileDrain(code,profile.contract_sha256,profile.runtime_binding_sha256)
     return code

@@ -224,3 +224,121 @@ def test_cli_outside_runner_temp_rejected_before_any_gate_or_network(tmp_path, m
     fake = FakeOpener()
     assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(temp)}, opener=fake) == 2
     assert not out.exists() and fake.calls == []
+
+
+@pytest.mark.parametrize(("index", "kind", "stage", "status", "condition", "reason"), [
+    (0, "http_403", "RELEASE_BEFORE", 403, "HTTP_ERROR", "HTTP_IDENTITY"),
+    (1, "http_429", "ASSET_BEFORE", 429, "HTTP_ERROR", "HTTP_IDENTITY"),
+    (0, "http_wrong_url", "RELEASE_BEFORE", 403, "HTTP_ERROR_URL_MISMATCH", "HTTP_IDENTITY"),
+    (0, "status_mismatch", "RELEASE_BEFORE", 206, "STATUS_MISMATCH", "HTTP_IDENTITY"),
+    (0, "status_invalid", "RELEASE_BEFORE", None, "STATUS_MISMATCH", "HTTP_IDENTITY"),
+    (1, "url_mismatch", "ASSET_BEFORE", 200, "URL_MISMATCH", "HTTP_IDENTITY"),
+    (0, "encoding", "RELEASE_BEFORE", 200, "CONTENT_ENCODING_MISMATCH", "HTTP_IDENTITY"),
+    (4, "encoding_duplicate", "RELEASE_AFTER", 200, "CONTENT_ENCODING_DUPLICATE", "HTTP_IDENTITY"),
+    (5, "http_403", "ASSET_AFTER", 403, "HTTP_ERROR", "HTTP_IDENTITY"),
+    (2, "redirect_status", "DOWNLOAD_ORIGIN", 307, "REDIRECT_STATUS_MISMATCH", "REDIRECT"),
+    (2, "redirect_wrong_url", "DOWNLOAD_ORIGIN", 302, "REDIRECT_URL_MISMATCH", "REDIRECT"),
+    (2, "redirect_duplicate", "DOWNLOAD_ORIGIN", 302, "LOCATION_DUPLICATE", "HTTP_IDENTITY"),
+    (2, "redirect_location", "DOWNLOAD_ORIGIN", 302, "REDIRECT_LOCATION_UNAPPROVED", "REDIRECT"),
+    (3, "http_403", "DOWNLOAD_CDN", 403, "HTTP_ERROR", "REDIRECT"),
+    (3, "url_mismatch", "DOWNLOAD_CDN", 200, "URL_MISMATCH", "HTTP_IDENTITY"),
+    (3, "encoding", "DOWNLOAD_CDN", 200, "CONTENT_ENCODING_MISMATCH", "HTTP_IDENTITY"),
+    (3, "length_duplicate", "DOWNLOAD_CDN", 200, "CONTENT_LENGTH_DUPLICATE", "HTTP_IDENTITY"),
+])
+def test_http_failure_receipt_preserves_bounded_stage_status_and_condition(
+        tmp_path, monkeypatch, index, kind, stage, status, condition, reason):
+    from email.message import Message
+    from scripts import rc6_cp311_public_observation as observation
+
+    private_marker = "synthetic-private-raw-header-url"
+    wrong = f"https://evil.invalid/?signature={private_marker}"
+
+    class Mutant(FakeOpener):
+        def open(self, request, *, timeout):
+            if len(self.calls) != index:
+                return super().open(request, timeout=timeout)
+            url = request.full_url
+            if kind.startswith(("http_", "redirect_")):
+                self.calls.append(url)
+                code = {"http_403": 403, "http_429": 429, "http_wrong_url": 403,
+                        "redirect_status": 307, "redirect_wrong_url": 302,
+                        "redirect_duplicate": 302, "redirect_location": 302}[kind]
+                headers = Message()
+                headers["Location"] = wrong if kind == "redirect_location" else CDN
+                if kind == "redirect_duplicate":
+                    headers["Location"] = wrong
+                headers["X-Private-Header"] = private_marker
+                raise urllib.error.HTTPError(wrong if kind in {"http_wrong_url", "redirect_wrong_url"} else url,
+                                             code, private_marker, headers, None)
+            response = super().open(request, timeout=timeout)
+            if kind == "status_mismatch":
+                response.status = 206
+            if kind == "status_invalid":
+                response.status = private_marker
+            if kind == "url_mismatch":
+                response.url = wrong
+            if kind == "encoding":
+                response.headers["Content-Encoding"] = private_marker
+            if kind in {"encoding_duplicate", "length_duplicate"}:
+                headers = Message()
+                name = "Content-Encoding" if kind == "encoding_duplicate" else "Content-Length"
+                headers[name] = "identity" if kind == "encoding_duplicate" else str(len(PAYLOAD))
+                headers[name] = private_marker
+                response.headers = headers
+            return response
+
+    monkeypatch.setattr(observation.measurement, "context",
+                        lambda env: {"source_sha": "a"*40, "run_id": 7, "run_attempt": 1})
+    monkeypatch.setattr(observation.measurement, "gate_host", lambda work, context: None)
+    monkeypatch.setattr(observation, "_require_system_python", lambda: None)
+    out = tmp_path / "observation.json"
+    opener = Mutant()
+    assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(tmp_path)}, opener=opener) == 2
+    result = json.loads(out.read_bytes())
+    assert result["reason"] == "RC6_CP311_PUBLIC_OBSERVATION_" + reason
+    assert result["http_diagnostic"] == {"stage": stage, "status": status, "condition": condition}
+    assert result["status"] == "BLOQUEADO" and result["actual_github_observed"] is False
+    assert result["asset_bytes_verified"] is result["release_authority"] is result["automatic_go"] is False
+    assert len(opener.calls) == index + 1
+    assert private_marker not in out.read_text() and "signature=fixture" not in out.read_text()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["observation.json"]
+
+
+def test_hosted_gated_capability_receipt_survives_http_hold(tmp_path, monkeypatch):
+    from scripts import rc6_cp311_public_observation as observation
+    out = tmp_path / "actual-hold.json"
+    monkeypatch.setattr(observation, "_require_system_python", lambda: None)
+    monkeypatch.setattr(observation.measurement, "context", lambda env: {"source_sha": "a"*40})
+    calls = []
+    monkeypatch.setattr(observation.measurement, "gate_host", lambda work, coords: calls.append("gate"))
+    marker = {"state": "RUNNER_CAPABILITY_OBSERVATION_ONLY_HOLD", "release_authority": False, "automatic_go": False}
+    def capability():
+        calls.append("capability")
+        return marker
+    monkeypatch.setattr(observation.runner_capability, "observe", capability)
+    def blocked(**kwargs):
+        calls.append("public")
+        raise observation.ObservationHold("HTTP_IDENTITY")
+    monkeypatch.setattr(observation, "observe_public_cp311_asset", blocked)
+    assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(tmp_path)}) == 2
+    result = json.loads(out.read_bytes())
+    assert calls == ["gate", "capability", "public"]
+    assert result["runner_namespace_observation"] == marker
+    assert result["status"] == "BLOQUEADO" and result["release_authority"] is False
+    assert result["asset_bytes_verified"] is False and result["runtime_verified"] is False
+
+def test_synthetic_or_failed_gate_does_not_observe_live_runner(tmp_path, monkeypatch):
+    from scripts import rc6_cp311_public_observation as observation
+    monkeypatch.setattr(observation, "_require_system_python", lambda: None)
+    monkeypatch.setattr(observation.measurement, "context", lambda env: {"source_sha": "a"*40})
+    monkeypatch.setattr(observation.measurement, "gate_host", lambda work, coords: None)
+    monkeypatch.setattr(observation.runner_capability, "observe", lambda: pytest.fail("must not observe"))
+    out = tmp_path / "synthetic.json"
+    assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(tmp_path)}, opener=FakeOpener()) == 2
+    assert "runner_namespace_observation" not in json.loads(out.read_bytes())
+    def denied(work, coords):
+        raise ValueError("blocked gate")
+    monkeypatch.setattr(observation.measurement, "gate_host", denied)
+    out = tmp_path / "denied.json"
+    assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(tmp_path)}) == 2
+    assert "runner_namespace_observation" not in json.loads(out.read_bytes())

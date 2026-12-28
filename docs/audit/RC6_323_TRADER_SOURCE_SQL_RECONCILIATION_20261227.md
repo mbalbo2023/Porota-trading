@@ -52,3 +52,16 @@ corresponde. El CLI final de deploy no retorna éxito de auditoría por una
 evaluación incompleta. RED 3/3 reproducidos; GREEN 13/13 pruebas focalizadas,
 incluyendo persistencia CLI, etiquetas forjadas, migración y no-IOL.
 No equivale a obtener conciliación universal ni evidencia física de rueda.
+
+### Same-cut position table precursor (source-only, local)
+
+Commit b46abc76c342cb7d4304ac0b29a2707067d63183: canonical `/riesgo/posiciones`
+main-table and first min(10, count) details rendered with borrowed RO Store
+from the exact independent audit_open_positions SQLite transaction and clock.
+5 visible row and 15 detail fields bounded, exact identities/order and document
+SHA; no raw HTML persisted/exported. Tests real concurrent WAL writer between
+SQL and render (one snapshot), missing/empty, denied mismatch and denominator.
+12 JUnit 0 F/E/S SHA256 ea7446ccfca2edb09453eafc2e9fdae20244badda953c5c5162a3423c2822865.
+Coverage 1/50 canonical routes, one table and selected fields; PnL, lots,
+other routes/filters, actual Playwright same document and physical release
+binding NO_VERIFICADO. No universal positive claim; normal HTTP unchanged.

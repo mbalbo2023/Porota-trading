@@ -39,6 +39,10 @@ HOST_STEPS = {
 }
 HOST_KEYS = {"DO_HOST", "DO_USER", "DO_SSH_KEY", "DO_KNOWN_HOSTS"}
 PRODUCTION_HOST_SECRET_MAP = {key: "RC6_PRODUCTION_" + key.removeprefix("DO_") for key in HOST_KEYS}
+PROMOTE_IDENTITY_SECRET_MAP = {"RC6_EXPECTED_DO_ID": "RC6_PRODUCTION_EXPECTED_DO_ID",
+                               "RC6_EXPECTED_DO_REGION": "RC6_PRODUCTION_EXPECTED_DO_REGION"}
+PROMOTE_IDENTITY_REVISION = "source_hold_promote_identity_pin_revision_20261228"
+PROMOTE_IDENTITY_REVISION_SHA256 = "bb77c1f289006851e1937f036eb385a3eacf6c4cf09a5acf17c00a324e2da238"
 PRODUCTION_HOST_ROLES = {"PROMOTE", "HOST_MAINTENANCE", "PAPER_REARM"}
 LEGACY_HOST_SECRET_NAMES = HOST_KEYS | {"RC6_EXPECTED_DO_ID", "RC6_EXPECTED_DO_REGION"}
 PRODUCTION_SECRET_NAMES = set(PRODUCTION_HOST_SECRET_MAP.values()) | {
@@ -113,12 +117,13 @@ CONTROL_HOSTED_FILES = (
     f"{WORKFLOWS}/{CONTROL_CANARY_NAME}", CONTROL_CANARY_SCRIPT,
     "scripts/rc6_control_provenance_hosted.py", ".github/requirements-control-canary.txt",
     "scripts/rc6_control_partition_runner.py", "scripts/rc6_control_partition_namespace.py",
+    "scripts/rc6_control_cp311_launch.py",
     "scripts/rc6_control_partition_issuer.py", "scripts/rc6_dual_suite_plan.py",
     "tests/test_rc6_control_partition_runner.py",
     "scripts/rc6_hosted_binding_toolchain.py", "scripts/rc6_hosted_toolchain_measurement.py",
     "tests/test_rc6_control_provenance_canary.py",
 )
-SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "db0a95d2c2f98f1b3f25d1b1890b580a07f898bd0c638701df16b89654ea004b"
+SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "4a9c2107bb634c4cf317e4902992052071e3da6f7c1d2fd9801e57f6c9d9a8f9"
 
 TOOLCHAIN_MEASUREMENT_EXTENSION = "source_hold_hosted_toolchain_measurement_revision_20261227"
 TOOLCHAIN_MEASUREMENT_FILES = (
@@ -128,13 +133,15 @@ TOOLCHAIN_MEASUREMENT_FILES = (
     'scripts/rc6_cp311_public_observation.py',
     'scripts/rc6_cp311_release_asset_metadata.py',
     'scripts/rc6_hosted_toolchain_measurement.py',
+    'scripts/rc6_runner_apparmor_observation.py',
     'scripts/rc6_r163_trusted_postrun_byte_audit.py',
     'tests/test_rc6_cp311_public_observation.py',
     'tests/test_rc6_cp311_release_asset_metadata.py',
     'tests/test_rc6_hosted_toolchain_measurement.py',
+    'tests/test_rc6_runner_apparmor_observation.py',
     'tests/test_rc6_main_ci_scope.py',
 )
-TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "cc48c21fa4175dd730ce50dfae2c605d5802049574c775c3363b51d94a9e165d"
+TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "9e420af8c0027ab6e36eb057a76ec75aaaefa99464bc40c45b7b7a30b9e68cf3"
 TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
@@ -259,7 +266,7 @@ def _secrets_in(value):
 
 def _host_env_in(value):
     if isinstance(value, dict):
-        return (any(k.upper() in HOST_KEYS | PRODUCTION_SECRET_NAMES | {TEMPORARY_ROTATION_SECRET} for k in value)
+        return (any(k.upper() in LEGACY_HOST_SECRET_NAMES | PRODUCTION_SECRET_NAMES | {TEMPORARY_ROTATION_SECRET} for k in value)
                 or any(_host_env_in(v) for v in value.values()))
     if isinstance(value, list):
         return any(_host_env_in(v) for v in value)
@@ -296,12 +303,14 @@ def _inspect_jobs(role, document, *, compact=False):
                 _reject_unscoped(step)
                 continue
             env = step.get("env", {})
-            require(scope not in seen and set(env) >= HOST_KEYS, "HOST_STEP_SCOPE_INVALID")
-            for key in HOST_KEYS:
-                alias = PRODUCTION_HOST_SECRET_MAP[key] if compact else key
+            aliases = dict(PRODUCTION_HOST_SECRET_MAP) if compact else {key:key for key in HOST_KEYS}
+            if compact and role == "PROMOTE":
+                aliases.update(PROMOTE_IDENTITY_SECRET_MAP)
+            require(scope not in seen and set(env) >= set(aliases), "HOST_STEP_SCOPE_INVALID")
+            for key, alias in aliases.items():
                 require(env[key] == "${{ secrets." + alias + " }}", "HOST_STEP_SCOPE_INVALID")
             _reject_unscoped({k: v for k, v in step.items() if k != "env"})
-            _reject_unscoped({k: v for k, v in env.items() if k not in HOST_KEYS})
+            _reject_unscoped({k: v for k, v in env.items() if k not in aliases})
             seen.add(scope)
     require(seen == {scope for scope in host_steps if scope[0] == role},
             "HOST_STEP_SCOPE_INVALID")
@@ -890,10 +899,20 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in toolchain["files_sha256"].items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
     replacements["ci.yml"] = toolchain["current_ci_sha256"]
+    identity = manifest.get(PROMOTE_IDENTITY_REVISION)
+    require(isinstance(identity, dict) and _digest_rows(identity) == PROMOTE_IDENTITY_REVISION_SHA256
+            and identity.get("schema") == "rc6.hold-promote-identity-pin-revision.v1"
+            and identity.get("path") == migrated["porota-deploy-v2-promote.yml"]["path"]
+            and identity.get("previous_sha256") == migrated["porota-deploy-v2-promote.yml"]["sha256"]
+            and identity.get("automatic_go") is False and identity.get("release_authority") is False,
+            "PROMOTE_IDENTITY_REVISION_INVALID")
     for name, role in catalog.items():
         expected = replacements.get(name, pins[name])
         if name in migrated:
             require(migrated[name]["sha256"] == expected, "PRODUCTION_PATH_MIGRATION_INVALID")
+        if name == "porota-deploy-v2-promote.yml":
+            require(expected == identity["previous_sha256"], "PROMOTE_IDENTITY_REVISION_INVALID")
+            expected = identity["current_sha256"]
         path = root / WORKFLOWS / (migrated[name]["path"] if name in migrated else name)
         _compact_role(role, _yaml(path))
         if role == "CI_OFFHOST":

@@ -507,5 +507,117 @@ time.sleep(10)
         self.assertEqual(list(self.evidence.iterdir()), [])
 
 
+    def _cp311_profile_fixture(self):
+        from scripts import rc6_control_cp311_launch as launch
+        root=self.base/"private-cp311"
+        root.mkdir(mode=0o700)
+        (root/"python/bin").mkdir(parents=True)
+        executable=root/"python/bin/python3.11"
+        executable.write_bytes(b"synthetic, never execute")
+        executable.chmod(0o700)
+        (root/"python/lib/python3.11/lib-dynload").mkdir(parents=True)
+        (root/"site").mkdir()
+        return launch.CP311LaunchProfile(root,"d"*64)
+
+    def test_cp311_namespace_profile_readonly_mount_no_ambient_prefix_and_drain(self):
+        profile=self._cp311_profile_fixture()
+        ambient=self.base/"ambient"
+        ambient.mkdir()
+        options={"pins":dict(INERT_NAMESPACE_PINS),"root":self.source,"plugin_files":[],
+                 "writable":[self.evidence],"python_code":runner._BOOTSTRAP,
+                 "args":["plugin","{}","CURRENT","[]","[]"],"env":{},"launch_profile":profile}
+        with patch.object(namespace,"verify_tools"),patch.object(namespace.sys,"prefix",str(ambient)), \
+                patch.object(namespace.sys,"base_prefix",str(ambient)),patch.object(namespace.sys,"executable",str(ambient/"python")):
+            argv=namespace.command(**options)
+            ro=[argv[i+1:i+3] for i,flag in enumerate(argv) if flag=="--ro-bind"]
+            self.assertEqual(ro.count([str(profile.readonly_root)]*2),1)
+            self.assertNotIn([str(ambient)]*2,ro)
+            offset=argv.index("--no-new-privs")+1
+            self.assertEqual(argv[offset:offset+5],[str(profile.executable),"-I","-S","-B","-c"])
+            self.assertEqual(argv[offset+5],profile.startup_guard+namespace.CHECK+profile.overlay_guard+runner._BOOTSTRAP)
+            with self.assertRaisesRegex(namespace.NamespaceHold,"CONTROL_NAMESPACE_MOUNT_OVERLAP"):
+                namespace.command(**{**options,"writable":[profile.site_overlay]})
+            unexpected=profile.readonly_root/"unexpected"
+            unexpected.write_text("not part of runtime profile")
+            with self.assertRaisesRegex(namespace.NamespaceHold,"CONTROL_NAMESPACE_CP311_ROOT_UNVERIFIED"):
+                namespace.command(**options)
+            unexpected.unlink()
+            with patch.object(namespace.subprocess,"Popen") as popen:
+                popen.return_value.wait.return_value=0
+                observed=namespace.run(timeout=1,**options)
+                self.assertIs(type(observed),namespace.ProfileDrain)
+                self.assertEqual(observed.contract_sha256,profile.contract_sha256)
+                self.assertEqual(observed.runtime_binding_sha256,profile.runtime_binding_sha256)
+                popen.return_value.wait.return_value=82
+                with self.assertRaises(namespace.NamespaceHold):
+                    namespace.run(timeout=1,**options)
+            with self.assertRaises(namespace.NamespaceHold):
+                namespace.run(timeout=1,diagnostic_probe=True,**{**options,"python_code":"pass","args":[]})
+
+    def _fake_cp311_namespace(self, profile, calls, defect=None):
+        from xml.etree import ElementTree as ET
+        from scripts import rc6_ci_pytest_identity as identity
+        def fake(**kw):
+            self.assertEqual(kw["launch_profile"],profile)
+            self.assertEqual(kw["pins"],INERT_NAMESPACE_PINS)
+            path=Path(kw["env"]["RC6_CI_MANIFEST_PATH"])
+            calls.append(path.name)
+            manifest=shards.manifest(self.expected["candidate_sha"],self.expected["candidate_tree_sha"],NODES)
+            path.write_text(json.dumps(manifest));path.chmod(0o600)
+            if path.name=="executed.json":
+                root=ET.Element("testsuites")
+                suite=ET.SubElement(root,"testsuite",tests=str(len(NODES)),failures="0",errors="0",skipped="0")
+                for node in NODES:
+                    case=ET.SubElement(suite,"testcase",name="synthetic")
+                    props=ET.SubElement(case,"properties")
+                    ET.SubElement(props,"property",name=identity.PROPERTY,value=identity.nodeid_digest(node))
+                target=path.parent/"junit.xml"
+                target.write_bytes(ET.tostring(root,encoding="utf-8"));target.chmod(0o600)
+            if defect=="plain-zero" or defect=="second-plain-zero" and path.name=="executed.json":
+                return 0
+            return namespace.ProfileDrain(0,"f"*64 if defect=="wrong-contract" else profile.contract_sha256,
+                                          profile.runtime_binding_sha256)
+        return fake
+
+    def test_cp311_phase_hook_binds_every_drained_and_sealed_launch(self):
+        from scripts import rc6_control_cp311_launch as launch
+        profile=self._cp311_profile_fixture()
+        calls=[]
+        adapter=launch.make_runtime_adapter(runner.launch_control_phase)
+        common={"runtime_root":profile.runtime_root,"runtime_binding_sha256":profile.runtime_binding_sha256,
+                "phase":"CURRENT","plan":self.plan,"trusted_plan_sha256":dual.canonical_digest(self.plan),
+                "expected":self.expected,"source_root":self.source,"evidence_parent":self.evidence,
+                "trusted_plugin_pins":self.pins,"namespace_tool_pins":dict(INERT_NAMESPACE_PINS)}
+        with patch.object(namespace,"verify_tools"),patch.object(namespace,"run",side_effect=self._fake_cp311_namespace(profile,calls)):
+            collector=adapter(role="COLLECT",role_job_id=101,collector_job_id=101,**common)
+            executor=adapter(role="EXECUTE",role_job_id=102,
+                trusted_collection=shards.manifest(self.expected["candidate_sha"],self.expected["candidate_tree_sha"],NODES),**common)
+        self.assertEqual(calls,["collected.json","collected.json","executed.json"])
+        for result,job,count in ((collector,101,1),(executor,102,2)):
+            self.assertEqual(result["role_job_id"],job)
+            self.assertEqual(result["runtime_binding_sha256"],profile.runtime_binding_sha256)
+            self.assertEqual(result["cp311_launch_contract_sha256"],profile.contract_sha256)
+            self.assertEqual(result["cp311_launches_drained_sealed"],count)
+            self.assertFalse(result["release_authority"])
+            self.assertFalse(result["physical_custody_certified"])
+
+    def test_cp311_phase_refuses_unproven_drain_no_fallback_or_partial_receipt(self):
+        profile=self._cp311_profile_fixture()
+        with patch.object(runner,"_run_pytest") as launch:
+            for opts in ({"launch_profile":profile,"role_job_id":102},
+                         {"launch_profile":profile,"namespace_tool_pins":dict(INERT_NAMESPACE_PINS)},
+                         {"role_job_id":102,"namespace_tool_pins":dict(INERT_NAMESPACE_PINS)}):
+                with self.subTest(opts=opts),self.assertRaises(runner.RunnerHold):
+                    self.run_phase(**opts)
+            launch.assert_not_called()
+        for defect in ("plain-zero","wrong-contract","second-plain-zero"):
+            calls=[]
+            with self.subTest(defect=defect),patch.object(namespace,"verify_tools"),patch.object(
+                    namespace,"run",side_effect=self._fake_cp311_namespace(profile,calls,defect)),self.assertRaises(runner.RunnerHold):
+                self.run_phase(launch_profile=profile,role_job_id=102,namespace_tool_pins=dict(INERT_NAMESPACE_PINS))
+            self.assertEqual(len(calls),2 if defect=="second-plain-zero" else 1)
+            self.assertEqual(list(self.evidence.iterdir()),[])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -188,3 +188,105 @@ No eliminar el guard original de dependencias actuales ni activar lock.
 Local integrated observation: CP311 official asset REST before/after, exact stream SHA/size, no extraction or execution; 57 JUnit 0 F/E/S. Nine exact PyPI wheel bytes, private staging, no redirect/install; 21 JUnit 0 F/E/S. Existing CI only gains independent protected-main push attempt1 receipt-only job, not a quorum input. 449 JUnit RED 1 obsolete exact job-name assertion, corrected while preserving required names and asserting observer outside quorum. GREEN 449, 0 F/E/S, SHA256 6f932069d349c3bd02edc8fbb19be87019a7b8fe6fcfe7b19a03d7756431fe2c. Plan b66b4963a1a887a53b1247fdc431a3f7f65886a37845080a36668233bb569c07 unchanged 78/19/95, no authentic bytes/install/closure/custody/release yet.
 
 Local CP311 private-root inventory verifier, exact nine wheel payload/RECORD, ELF headers/ABI and fixed CP311 markers closure; 25 JUnit 0 F/E/S SHA256 53d47de0dc27358745020fb0eb4b73e491b35c1c2fa3ff20aa43d283bf0e70b5. Real independent archive and inventory pins absent; dynamic linking, import isolation, custody, release NO_VERIFICADO. No executable/installer or download.
+
+### 28 Dec 01:59 ART — authenticated public metadata, successor only
+
+Official GitHub connector release tag and direct asset repeated before/after
+(returned JSON exact SHA256 release d4580a9bc9a2c0304cb00002bddc91b21c1c330bd3e1fe7394cf00a58258c098,
+asset bc1ad30af161bb1a9186c0f7a54b1234fdbe829e25469bc5d1a107f56d610149).
+Release id 423814510, 9 assets, immutable=false; exact Ubuntu 24.04 CP311
+asset 676813336, 92610561 bytes, SHA256
+099ef30fc27f0d7067a67be5a5fb7fd66154cfa1e4186c88f71c3a3070c81abc.
+Metadata field content_type literally `application/json; charset=utf-8`,
+not an assertion of archive payload format. Prior strict MIME regex rejects
+actual metadata ASSET_BYTES_PIN (observed). Narrow exact tuple exception
+retains all four metadata observations and all identity/size/hash pins;
+reject parameterized labels elsewhere. No installer or asset bytes accessed.
+RED 6 JUnit 1 failure SHA256 0be5480671da19d1cc452a44bf2a5d28d74ae6766e7f454f602b48cd5d93532f;
+GREEN 63 JUnit 0 F/E/S SHA256 ea6b8de1dbce6fbdd7b9d8f6ade414dc21b57773713252bc7ce36a7be1329593.
+Actual connector metadata validated in local projection (not public download),
+receipt SHA256 fb34ea3bb9aacd6a54f005af27e16c33bfa2e83ef4c8539bae1e80952b8a2c05.
+All byte/runtime/custody/release flags remain false. Do not cancel PR1463
+source quorum; this correction is staged on a subsequent local scope.
+
+### Two-role ingress/collection/execution orchestration (source-only)
+
+Local commit 65eb51d10018f46dfbb61e1314f09538c17dc1ab: distinct collector and
+executor roles, both HISTORICAL/CURRENT fresh sterile roots, exact independent
+canonical anchor and both collections validated before either phase runs.
+Binds run/attempt, distinct job IDs, plan, ingress, private runtime, full
+collection and exact source pins. Requires explicit verified runtime adapter,
+no ambient pytest fallback; real CP311 runtime adapter absent. Private
+sealed output mode/files/hash/JUnit denominator and post-read identity guard,
+no raw artifact/public authority. Synthetic stubs only, 19 JUnit 0 F/E/S,
+SHA256 e1cdba3b53bdf13f6b12cf0d93994926828ad7730717a7a4d449572694fb286b.
+Actual hosted transport, distinct role identity and execution remain blocked,
+no issuer in execution domain. Not release evidence.
+
+## Observación protegida de main posterior a #1463 — 28/12 ART
+
+Merge exacto `473a437767af39d4987b112f1991495034ef543c`, tree
+`f153c9e8b2e5f287e3bb1f4ac53b104188d02717`. CI PR #1463 run 52227605319:
+14934 productivas + 5952 control, 0 F/E/S; ownership GREEN. No imagen ni
+artefacto de release. Protected-main run 52229953053 attempt 1; tres ZIP
+adquiridos y comprobados con los digests de GitHub:
+
+- Toolchain artifact 18024021188, 2049 bytes SHA256
+  `d520060f1f4f4b04f87a74958075783bc6476402ad3d92d214b46925746bb4d6`;
+  JSON `b4d71c6e1733dd495c1b12183366589966b13ce77070db6bccd51833e2c35618`.
+  OBSERVED COMPLETE, 4 paquetes firmados; pins coinciden con recibo anterior.
+  No confianza del keyring del runner ni autoridad.
+- Wheel artifact 18022349843, 3575 bytes SHA256
+  `0bebd8dbd0d96557b2199d891cc08ee42352f07def695db8f78d0c89de72bc7e`;
+  JSON `09208a49f3abda9bac9f28f720e24d0fc83fb2797118fd1d6197b9d6ee8ef24d`.
+  ACQUIRED_WHEEL_CONTENT_MATCH_ONLY, 9 wheels, 7656936 bytes, public PyPI
+  metadata verified. Extracción, instalación, cierre y custodia pendientes.
+- CP311 artifact 18024116662, 560 bytes SHA256
+  `f6075e21351beba87df61ed60a137465f44421d9ffab862617a217e624412c18`;
+  JSON `84a99a63d5930de5b9911886865a0e5185231d732c1a6780e67fd8f8a63fdfdb`.
+  BLOQUEADO `RC6_CP311_PUBLIC_OBSERVATION_HTTP_IDENTITY`; no adquisición de
+  bytes. Job success sólo acredita recibo. RCA inmediato: diagnóstico previo
+  no distinguía etapa/status/condición. Fix `9dd430d6` -> `1d5b710`: enums
+  acotados y HTTP status numérico, sin URLs, headers, error text; mismas
+  restricciones TLS/redirects/límites. RED 17/17 XML
+  `0262ad77709925f0fe60936b59c2cfeefe285b4a967f9812cdb1ac84d7babd01`;
+  GREEN 80/80 XML `5744d6feeae1198f403057af7e0691a659bed3d4cb49a5a21a70634908cd76b9`.
+  Causa HTTP externa NO_VERIFICADO hasta nueva observación exacta.
+
+Canario 52230298051 job 161516342228 sobre SHA exacto: preparación GREEN,
+ambos tests namespace RED `PROBE_UNSHARE_PERMISSION_EXIT_1`, current/issuer
+omitidos, consumer HOLD. Log sanitizado SHA
+`b238d36434ec7768ed7626b12c59eed4c782b5a00058a52aee5c418cae0df562`.
+El host rechazó unshare; política subyacente AppArmor/seccomp/otra todavía
+NO_VERIFICADO. No deshabilitar restricciones ni modificar el host; identificar
+soporte explícito de un perfil existente o VM autorizada con checks equivalentes.
+No repetir canario sin fix. Sin cambios en droplet ni autoridad de release.
+
+### Lanzamiento CP311 y diagnóstico de capacidad, candidato sucesor
+
+Se integró el perfil estricto (`db626eb`) y su hook (`5bf4155`): el runtime
+privado CPython 3.11.18 monta sólo la raíz aprobada RO, argc/flags exactos
+`-I -S -B`, stdlib antes del overlay, bootstrap y CHECK originales byte a
+byte. La etapa explícita no admite el intérprete ambiental como fallback;
+requiere un drain tipado y evidencia sellada por etapa, antes de ligar job,
+contrato y digest de runtime. La vía legacy permanece sólo no autorizante.
+Dos roles independientes siguen sujetos a custodia externa real, no a una
+aserción del adaptador. El CP311 descargado/relocado y el enlace dinámico
+no fueron ejecutados ni certificados. Regresión focal integrada 640 entradas
+0 F/E/S XML `3eb76c00ecd460dcef0c38f11c53ae5290cd39f6c01935a6d95776aa9db61c31`.
+
+RCA del canario: `unshare` se ejecuta antes de bwrap, por lo cual un perfil
+bwrap aislado no explica ni resuelve por sí solo el rechazo. No alterar
+AppArmor/sysctl/privilegios ni fallbacks. Se incorpora al mismo job
+read-only existente de observación de dependencias un recibo acotado de
+capacidad del runner (`bfa3df8`): escalares AppArmor, categoría etiqueta,
+metadatos y hash de tres archivos exactos, sólo coincidencias de nombres
+conocidos de perfiles activos; sin contenido raw ni cambios de configuración.
+El recibo se conserva incluso cuando falla HTTP, sólo tras gate de contexto
+protegido, nunca con transporte inyectado. No atribuye causalidad al LSM ni
+prueba identidad del perfil cargado o equivalencia de un runner diferente.
+55 entradas 0 F/E/S XML `146afde1228bb862503560f3a64288b6228afdbcd38b6a6218a641976041f26e`;
+guard/docs/observadores 438 entradas 0 F/E/S XML
+`61328e24b669828d7a4e4f5871f194a04da6443179c9248faaf93aea37354077`.
+Source-only, SOURCE_BRIDGE_HOLD, no release authority. Observaciones físicas
+pendientes y no repetición de canario hasta solución verificable.

@@ -20,10 +20,12 @@ import subprocess
 import sys
 import tempfile
 from contextlib import suppress
+from dataclasses import dataclass
 
 from scripts import rc6_ci_junit_quorum as junit
 from scripts import rc6_ci_shard_quorum as shards
 from scripts import rc6_control_partition_issuer as issuer
+from scripts import rc6_control_cp311_launch as cp311_launch
 from scripts import rc6_control_partition_namespace as namespace
 from scripts import rc6_dual_suite_plan as dual
 
@@ -182,7 +184,64 @@ def _plugin_root(pins):
     return root
 
 
-def _run_pytest(root, selected, plugin_root, pins, evidence, work, *, collect, namespace_tool_pins=None):
+@dataclass(frozen=True)
+class ProfileStageSeal:
+    stage: str
+    drain: namespace.ProfileDrain
+
+
+def _strict_profile_args(launch_profile, role_job_id, namespace_tool_pins):
+    if launch_profile is None:
+        require(role_job_id is None, "CONTROL_RUNNER_CP311_PROFILE_REQUIRED")
+        return
+    require(type(launch_profile) is cp311_launch.CP311LaunchProfile
+            and type(role_job_id) is int and 0 < role_job_id < 10**19
+            and type(namespace_tool_pins) is dict
+            and set(namespace_tool_pins) == {"unshare","bwrap","setpriv"}
+            and all(issuer._nonzero_hex(pin,dual.DIGEST) for pin in namespace_tool_pins.values()),
+            "CONTROL_RUNNER_CP311_PROFILE_REQUIRED")
+
+
+def _profile_paths(profile, root, parent):
+    if profile is not None:
+        require(not any(namespace._overlap(profile.readonly_root,path) for path in (root,parent)),
+                "CONTROL_RUNNER_CP311_PATH_OVERLAP")
+
+
+def _profile_drain(observed, profile):
+    require(type(observed) is namespace.ProfileDrain
+            and type(observed.exit_code) is int and observed.exit_code == 0
+            and observed.contract_sha256 == profile.contract_sha256
+            and observed.runtime_binding_sha256 == profile.runtime_binding_sha256,
+            "CONTROL_RUNNER_CP311_DRAIN_UNVERIFIED")
+
+
+def _phase_exit(observed, profile, stage):
+    if profile is None:
+        return observed
+    require(type(observed) is ProfileStageSeal and observed.stage == stage,
+            "CONTROL_RUNNER_CP311_STAGE_UNVERIFIED")
+    _profile_drain(observed.drain,profile)
+    return observed.drain.exit_code
+
+
+def _profile_receipt(profile, role_job_id, observations, stages):
+    if profile is None:
+        return {}
+    require(len(observations) == len(stages), "CONTROL_RUNNER_CP311_STAGE_UNVERIFIED")
+    for observed, stage in zip(observations,stages):
+        _phase_exit(observed,profile,stage)
+    # Only called after the complete evidence directory is sealed readonly.
+    # These fields bind local observations, NOT authenticated job identity,
+    # source provenance, runtime custody or release authority.
+    return {"role_job_id":role_job_id,"runtime_binding_sha256":profile.runtime_binding_sha256,
+            "cp311_launch_contract_sha256":profile.contract_sha256,"cp311_launches_drained_sealed":len(stages)}
+
+
+def _run_pytest(root, selected, plugin_root, pins, evidence, work, *, collect, namespace_tool_pins=None,
+                launch_profile=None):
+    require(launch_profile is None or (type(launch_profile) is cp311_launch.CP311LaunchProfile
+            and type(namespace_tool_pins) is dict), "CONTROL_RUNNER_CP311_PROFILE_REQUIRED")
     home = work / ("collection-home" if collect else "execution-home")
     tmp = work / ("collection-tmp" if collect else "execution-tmp")
     home.mkdir(mode=0o700)
@@ -220,7 +279,10 @@ def _run_pytest(root, selected, plugin_root, pins, evidence, work, *, collect, n
     if namespace_tool_pins is not None:
         code = namespace.run(timeout=TIMEOUT_SECONDS, env=env, pins=namespace_tool_pins,
                              root=root, plugin_files=[plugin_root / name for name in TRUSTED_PLUGIN_FILES],
-                             writable=[home, tmp, output], python_code=_BOOTSTRAP, args=args)
+                             writable=[home, tmp, output], python_code=_BOOTSTRAP, args=args,
+                             **({} if launch_profile is None else {"launch_profile":launch_profile}))
+        if launch_profile is not None:
+            _profile_drain(code,launch_profile)
         # Namespace PID 1 has exited, killing all descendants. The independent
         # outer process owns final evidence, never mounted into either stage.
         _same_directory(output, output_identity)
@@ -234,6 +296,8 @@ def _run_pytest(root, selected, plugin_root, pins, evidence, work, *, collect, n
             fd = os.open(evidence / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 require(stream.write(raw) == len(raw), "CONTROL_NAMESPACE_SEALED_WRITE_UNVERIFIED")
+        if launch_profile is not None:
+            return ProfileStageSeal("COLLECTION" if collect else "EXECUTION",code)
         return code
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", _BOOTSTRAP, *args],
@@ -299,7 +363,7 @@ def _discard_evidence(evidence, identity):
 
 def collect_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                               collector_job_id, source_root, evidence_parent,
-                              trusted_plugin_pins, namespace_tool_pins):
+                              trusted_plugin_pins, namespace_tool_pins, launch_profile=None, role_job_id=None):
     """Collect and seal one phase, without executing its tests or granting trust.
 
     Run this entrypoint only in the separately acquired collector domain,
@@ -317,18 +381,23 @@ def collect_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                 "CONTROL_COLLECTION_JOB_ID_REQUIRED")
         require(type(namespace_tool_pins) is dict,
                 "CONTROL_COLLECTION_NAMESPACE_REQUIRED")
+        _strict_profile_args(launch_profile,role_job_id,namespace_tool_pins)
+        require(launch_profile is None or collector_job_id == role_job_id, "CONTROL_COLLECTION_JOB_ID_REQUIRED")
         selected = phase_selection(plan=plan, expected=expected,
                                    trusted_plan_sha256=trusted_plan_sha256, phase=phase)
         root, parent, plugin_root = _phase_source_context(
             source_root, evidence_parent, selected, plan,
             trusted_plugin_pins, namespace_tool_pins)
+        _profile_paths(launch_profile,root,parent)
         namespace.verify_tools(namespace_tool_pins)
         evidence = Path(tempfile.mkdtemp(prefix="rc6-control-collection-", dir=parent))
         initial = evidence.lstat()
         evidence_identity = (initial.st_dev, initial.st_ino)
         with tempfile.TemporaryDirectory(prefix="rc6-control-scratch-", dir=parent) as scratch:
-            code = _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence,
-                               Path(scratch), collect=True, namespace_tool_pins=namespace_tool_pins)
+            collection_observed = _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence,
+                               Path(scratch), collect=True, namespace_tool_pins=namespace_tool_pins,
+                               **({} if launch_profile is None else {"launch_profile":launch_profile}))
+            code = _phase_exit(collection_observed,launch_profile,"COLLECTION")
             require(type(code) is int and code == 0, "CONTROL_RUNNER_COLLECTION_RED_OR_INCOMPLETE")
             _check_source(root, selected, plan)
             _same_directory(evidence, evidence_identity)
@@ -359,7 +428,8 @@ def collect_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                 "namespace_drain_observed": True, "isolated_output_sealed": True,
                 "network_isolation_certified": False, "physical_custody_certified": False,
                 "artifact_admission": False, "release_authority": False,
-                "runtime_authority": False, "automatic_go": False}
+                "runtime_authority": False, "automatic_go": False,
+                **_profile_receipt(launch_profile,role_job_id,[collection_observed],["COLLECTION"])}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, subprocess.SubprocessError) as exc:
         _discard_evidence(evidence, evidence_identity)
@@ -370,7 +440,7 @@ def collect_control_partition(*, phase, plan, trusted_plan_sha256, expected,
 
 def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                           source_root, evidence_parent, trusted_collection,
-                          trusted_plugin_pins, namespace_tool_pins=None):
+                          trusted_plugin_pins, namespace_tool_pins=None, launch_profile=None, role_job_id=None):
     """Execute one selected phase in a caller-isolated unprivileged QA runner.
 
     The independent full collection manifest is required before execution.
@@ -385,6 +455,7 @@ def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
     try:
         require(os.getuid() == os.geteuid() != 0 and os.getgid() == os.getegid() != 0
                 and 0 not in os.getgroups(), "CONTROL_RUNNER_UNPRIVILEGED_REQUIRED")
+        _strict_profile_args(launch_profile,role_job_id,namespace_tool_pins)
         selected = phase_selection(plan=plan, expected=expected,
                                    trusted_plan_sha256=trusted_plan_sha256, phase=phase)
         anchor = shards._validate_manifest(trusted_collection)
@@ -395,22 +466,29 @@ def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
         root, parent, plugin_root = _phase_source_context(
             source_root, evidence_parent, selected, plan,
             trusted_plugin_pins, namespace_tool_pins)
+        _profile_paths(launch_profile,root,parent)
+        if launch_profile is not None:
+            namespace.verify_tools(namespace_tool_pins)
         evidence = Path(tempfile.mkdtemp(prefix="rc6-control-proof-", dir=parent))
         initial = evidence.lstat()
         evidence_identity = (initial.st_dev, initial.st_ino)
         with tempfile.TemporaryDirectory(prefix="rc6-control-scratch-", dir=parent) as scratch:
             work = Path(scratch)
-            collection_exit_code = _run_pytest(
+            collection_observed = _run_pytest(
                 root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=True,
-                namespace_tool_pins=namespace_tool_pins)
+                namespace_tool_pins=namespace_tool_pins,
+                **({} if launch_profile is None else {"launch_profile":launch_profile}))
+            collection_exit_code = _phase_exit(collection_observed,launch_profile,"COLLECTION")
             require(type(collection_exit_code) is int and collection_exit_code == 0,
                     "CONTROL_RUNNER_COLLECTION_RED_OR_INCOMPLETE")
             _check_source(root, selected, plan)
             _same_directory(evidence, evidence_identity)
             collected = _manifest(evidence / "collected.json")
             require(collected == anchor, "CONTROL_RUNNER_COLLECTION_MISMATCH")
-            exit_code = _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=False,
-                                    namespace_tool_pins=namespace_tool_pins)
+            execution_observed = _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=False,
+                                    namespace_tool_pins=namespace_tool_pins,
+                                    **({} if launch_profile is None else {"launch_profile":launch_profile}))
+            exit_code = _phase_exit(execution_observed,launch_profile,"EXECUTION")
             _check_source(root, selected, plan)
             _same_directory(evidence, evidence_identity)
             require(_manifest(evidence / "collected.json") == anchor,
@@ -446,10 +524,22 @@ def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                 "namespace_drain_observed": namespace_tool_pins is not None,
                 "isolated_output_sealed": namespace_tool_pins is not None,
                 "network_isolation_certified": False, "release_authority": False,
-                "artifact_admission": False, "runtime_authority": False, "automatic_go": False}
+                "artifact_admission": False, "runtime_authority": False, "automatic_go": False,
+                **_profile_receipt(launch_profile,role_job_id,[collection_observed,execution_observed],
+                                   ["COLLECTION","EXECUTION"])}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, subprocess.SubprocessError) as exc:
         _discard_evidence(evidence, evidence_identity)
         if isinstance(exc, RunnerHold):
             raise
         raise RunnerHold("CONTROL_RUNNER_EVIDENCE_UNVERIFIED") from None
+
+
+def launch_control_phase(*, role, role_job_id, launch_profile, **kwargs):
+    """Explicit CP311 adapter hook. Never call the ambient legacy path."""
+    require(type(launch_profile) is cp311_launch.CP311LaunchProfile
+            and role in {"COLLECT","EXECUTE"}, "CONTROL_RUNNER_CP311_PROFILE_REQUIRED")
+    _strict_profile_args(launch_profile,role_job_id,kwargs.get("namespace_tool_pins"))
+    if role == "COLLECT":
+        return collect_control_partition(launch_profile=launch_profile,role_job_id=role_job_id,**kwargs)
+    return run_control_partition(launch_profile=launch_profile,role_job_id=role_job_id,**kwargs)

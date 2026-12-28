@@ -3,6 +3,8 @@
 Installed last so canonical pages never run an expensive legacy renderer and
 discard it. The existing bearer/cookie authorization remains authoritative.
 """
+from contextlib import nullcontext
+from pathlib import Path
 from time import perf_counter
 from urllib.parse import urlencode
 
@@ -28,7 +30,7 @@ def _reject_retired_family_view(value):
         raise HTTPException(410, "Vista experimental retirada. Consulte el seguimiento PAPER.")
 
 
-def build_page(path, params, database_path):
+def build_page(path, params, database_path, *, _store=None):
     destination, tab = resolve(path, params)
     if destination is None or tab is None:
         raise HTTPException(404, "Subview no disponible")
@@ -82,7 +84,14 @@ def build_page(path, params, database_path):
             "resultados", "momento", "profiles", "gates", "exits", "receipts", "receipt-history", "rendimiento", "comparaciones"}:
         filters.pop("channel")
     start = perf_counter()
-    with Store(database_path) as store:
+    # The internal same-cut source audit borrows its own fixed-clock RO
+    # transaction; ordinary authenticated HTTP never supplies this argument.
+    if _store is not None and (not isinstance(_store, Store) or _store.live_clock
+            or _store.connection is None or not _store.connection.in_transaction
+            or _store.path.resolve() != Path(database_path).resolve()
+            or _store.connection.execute("PRAGMA query_only").fetchone()[0] != 1):
+        raise ValueError("TRADER_RENDER_SNAPSHOT_UNVERIFIED")
+    with (Store(database_path) if _store is None else nullcontext(_store)) as store:
         projection = Projection(store, filters)
         content = VIEWS[destination.key].render(projection, destination, tab)
         if path in {"/observacion", "/testing"}:
