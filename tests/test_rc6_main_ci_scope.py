@@ -221,6 +221,66 @@ class MainCiScopeTests(unittest.TestCase):
                      'Run discovered control-plane tests'):
             self.assertNotIn('if', by_name[name])
 
+    def test_proposed_observed_control_wheel_lock_exact_published_metadata_only(self):
+        import hashlib
+        import re
+        from packaging.utils import parse_wheel_filename
+
+        project_root = Path(__file__).resolve().parents[1]
+        lock = project_root / ".github/requirements-control-ci-cp311-proposed.lock"
+        self.assertTrue(lock.is_file() and not lock.is_symlink())
+        raw = lock.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "672aeda74e3fc5ea3c02ce85f1648718f89978efe036db70b479b1a4a52a4e24")
+        self.assertIn(b"state=SOURCE_HOLD_PROPOSED_PUBLISHED_HASHES_ONLY", raw)
+        self.assertIn(b"actual_wheel_bytes=NO_VERIFICADO dependency_closure=NO_VERIFICADO", raw)
+        self.assertIn(b"python=CPython-3.11.18 platform=linux-x86_64", raw)
+        self.assertIn(b"automatic_go=false release_authority=false", raw)
+        pure = {"py3-none-any"}
+        manylinux_cp311 = {"cp311-cp311-manylinux2014_x86_64", "cp311-cp311-manylinux_2_17_x86_64"}
+        expected = {
+            "cffi": ("2.1.1", manylinux_cp311, "NOT_REPORTED"),
+            "cryptography": ("50.0.2", {"cp311-abi3-manylinux_2_34_x86_64"}, "PYPI_REPORTED"),
+            "iniconfig": ("2.3.1", pure, "PYPI_REPORTED"),
+            "packaging": ("26.4", pure, "PYPI_REPORTED"),
+            "pluggy": ("1.7.0", pure, "PYPI_REPORTED"),
+            "pycparser": ("3.12", pure, "NOT_REPORTED"),
+            "pygments": ("2.21.1", pure, "NOT_REPORTED"),
+            "pytest": ("9.1.1", pure, "PYPI_REPORTED"),
+            "pyyaml": ("6.0.3", manylinux_cp311 | {"cp311-cp311-manylinux_2_28_x86_64"}, "NOT_REPORTED"),
+        }
+        seen = {}
+        release = None
+        for line in raw.decode("ascii").splitlines():
+            if line.startswith("# release="):
+                self.assertIsNone(release)
+                release = re.fullmatch(
+                    r"# release=https://pypi\.org/project/([A-Za-z0-9_.-]+)/([0-9.]+)/ provenance=(PYPI_REPORTED|NOT_REPORTED)",
+                    line)
+                self.assertIsNotNone(release)
+                continue
+            if not line or line.startswith("#"):
+                self.assertIsNone(release)
+                continue
+            record = re.fullmatch(r"\./wheels/([A-Za-z0-9_.-]+\.whl) --hash=sha256:([0-9a-f]{64})", line)
+            self.assertIsNotNone(record)
+            filename, published_hash = record.groups()
+            self.assertNotEqual(published_hash, "0" * 64)
+            self.assertIsNotNone(release)
+            name, version, build, tags = parse_wheel_filename(filename)
+            release_name, release_version, provenance = release.groups()
+            self.assertEqual((release_name.lower(), release_version, build), (name, str(version), ()))
+            self.assertNotIn(name, seen)
+            seen[name] = (str(version), {str(tag) for tag in tags}, provenance)
+            release = None
+        self.assertIsNone(release)
+        self.assertEqual(seen, expected)
+        # Do not mistake the metadata proposal for the active dependency
+        # closure or authority; the existing three roots remain unchanged.
+        self.assertEqual(scope.validate_control_deps(project_root), 3)
+        for workflow in (project_root / ".github/workflows").glob("*.yml"):
+            self.assertNotIn(lock.name, workflow.read_text(encoding="utf-8"))
+
 
 class DiffAwareScopeTests(unittest.TestCase):
     REPO = "mbalbo2023/Porota-trading"

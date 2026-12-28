@@ -59,9 +59,12 @@ def test_postflight_technical_pass_never_certifies_trader_sql():
     runtime, dashboard = case.promotion_evidence()
     dashboard.update(fixtures.full_browser_receipt())
     visual.require_full_coverage(dashboard)
-    assert host.audit_promotion(runtime, dashboard, operation="deploy",
-                                host_succeeded=True, dashboard_succeeded=True)
+    assert not host.audit_promotion(runtime, dashboard, operation="deploy",
+                                    host_succeeded=True, dashboard_succeeded=True)
     integral = runtime["deployment_phases"]["integral_audit"]
+    assert integral["state"] == "NO_VERIFICADO"
+    assert integral["bounded_postflight_state"] == "VALIDADO_RUNTIME"
+    assert all(integral["checks"].values())
     assert integral["scope"] == "DEPLOY_V2_POSTFLIGHT"
     assert integral["trader_sql_reconciliation_state"] == "NO_VERIFICADO"
 

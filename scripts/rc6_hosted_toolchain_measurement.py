@@ -6,6 +6,8 @@ import hashlib
 import http.client
 import json
 import os
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import platform
 import re
@@ -33,6 +35,22 @@ METADATA_SCOPE = "PINNED_UBUNTU_ARCHIVE_METADATA_TOOLCHAIN_ONLY"
 ARCHIVES = (("https://archive.ubuntu.com/ubuntu", "noble"),
             ("https://archive.ubuntu.com/ubuntu", "noble-updates"),
             ("https://security.ubuntu.com/ubuntu", "noble-security"))
+# Official Ubuntu acceptance notices bracket this proposed historical coordinate.
+# Actual signed membership must still be observed; metadata pages alone never
+# admit an archive. No alternative timestamps or arbitrary installed versions.
+SNAPSHOT_ID = "20261001T000000Z"
+SNAPSHOT_URL = "https://snapshot.ubuntu.com/ubuntu/" + SNAPSHOT_ID
+SNAPSHOT_SUITE = "noble-security"
+SNAPSHOT_PINS = {
+    "util-linux": {"version":"2.39.3-9ubuntu6.6","candidate":"2.39.3-9ubuntu6.7",
+        "filename":"pool/main/u/util-linux/util-linux_2.39.3-9ubuntu6.6_amd64.deb",
+        "deb_sha256":"08eb17ba3b83378ed1e73d8335d0ce03b429c0bbeb07e374f536234edab02465",
+        "deb_size":1128326,"published_digest_url":"https://packages.ubuntu.com/en/noble/amd64/util-linux/download"},
+    "python3.12-minimal": {"version":"3.12.3-1ubuntu0.17","candidate":"3.12.3-1ubuntu0.19",
+        "filename":"pool/main/p/python3.12/python3.12-minimal_3.12.3-1ubuntu0.17_amd64.deb",
+        "deb_sha256":"d452689b9660845345a4c3e05e4ad82c082d5474e04031b7aa47f1a6d5610a6e",
+        "deb_size":2334634,"published_digest_url":"https://packages.ubuntu.com/noble/amd64/python3.12-minimal/download"},
+}
 TARGETS = {"util-linux": ("unshare", "setpriv"), "python3.12-minimal": ("python3.12",),
            "openssh-client": ("ssh-keygen",), "bubblewrap": ("bwrap",)}
 HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -231,15 +249,18 @@ def _path_literal(path):
     return value
 
 
-def isolated_apt(work,keyring):
+def isolated_apt(work,keyring,*,snapshot=False):
     work=work.resolve(strict=True)
     keyring=_path_literal(keyring)
     root=_path_literal(work)
     for directory in ("empty","lists","lists/partial","cache","cache/archives","cache/archives/partial"):
         (work/directory).mkdir(mode=0o700)
     (work/"status").touch(mode=0o600)
-    (work/"sources.list").write_text("".join(f"deb [arch=amd64 signed-by={keyring}] {url} {suite} main universe\n"
-                                             for url,suite in ARCHIVES))
+    require(type(snapshot) is bool,"APT_CONTEXT")
+    sources=((SNAPSHOT_URL,SNAPSHOT_SUITE),) if snapshot else ARCHIVES
+    components="main" if snapshot else "main universe"
+    (work/"sources.list").write_text("".join(f"deb [arch=amd64 signed-by={keyring}] {url} {suite} {components}\n"
+                                             for url,suite in sources))
     # APT_CONFIG is read before system fragments. Disable those fragments and
     # status/cache/sources from the host; only the signed-by archive is trusted.
     config=f"""
@@ -339,12 +360,64 @@ def catalog_metadata(raw,name,version,row):
     return _exact_record(exact,name,version)
 
 
+def snapshot_metadata(raw,name,pin,row):
+    records=_records(raw,METADATA_KEYS,allow_empty=True)
+    row["snapshot_catalog_record_count"]=len(records)
+    for record in records:
+        _metadata_identity(record,name,record["Version"])
+    exact=[record for record in records if record["Version"]==pin["version"]]
+    row["snapshot_exact_metadata_count"]=len(exact)
+    require(bool(exact),"SNAPSHOT_EXACT_VERSION_MISSING")
+    actual=_exact_record(exact,name,pin["version"])
+    require(exact[0]["Filename"]==pin["filename"] and
+            actual==(pin["deb_sha256"],pin["deb_size"]),"SNAPSHOT_PUBLISHED_PIN_MISMATCH")
+    return actual
+
+
+def snapshot_header(work):
+    # APT already authenticated this InRelease using the pinned keyring and
+    # unchanged date/validity checks. Capture its bounded actual header, not
+    # a response header or a self-asserted freshness claim.
+    path=work/"lists"/f"snapshot.ubuntu.com_ubuntu_{SNAPSHOT_ID}_dists_{SNAPSHOT_SUITE}_InRelease"
+    sha,size=digest_file(path,maximum=MAX_OUTPUT)
+    raw=path.read_bytes()
+    require(len(raw)==size and hashlib.sha256(raw).hexdigest()==sha,"SNAPSHOT_RELEASE_DRIFT")
+    text=raw.decode("utf-8")
+    require(text.startswith("-----BEGIN PGP SIGNED MESSAGE-----\n") and
+            "\n-----BEGIN PGP SIGNATURE-----\n" in text,"SNAPSHOT_RELEASE_SHAPE")
+    header=text.partition("\n\n")[2].partition("\n-----BEGIN PGP SIGNATURE-----\n")[0]
+    fields={}
+    for line in header.splitlines():
+        key,sep,value=line.partition(":")
+        if sep and key in {"Origin","Label","Suite","Codename","Date","Valid-Until"}:
+            require(key not in fields,"SNAPSHOT_RELEASE_SHAPE")
+            fields[key]=value.strip()
+    require(all(fields.get(key)==value for key,value in
+                (("Origin","Ubuntu"),("Label","Ubuntu"),("Suite",SNAPSHOT_SUITE),("Codename","noble"))),
+            "SNAPSHOT_RELEASE_IDENTITY")
+    def date(key):
+        if key not in fields:return None
+        value=parsedate_to_datetime(fields[key])
+        require(value.tzinfo is not None,"SNAPSHOT_RELEASE_DATE")
+        return value.astimezone(timezone.utc)
+    observed=date("Date")
+    valid=date("Valid-Until")
+    snapshot=datetime.strptime(SNAPSHOT_ID,"%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    require(observed is not None and observed<=snapshot and
+            (valid is None or (valid>=observed and valid>=datetime.now(timezone.utc))),"SNAPSHOT_RELEASE_DATE")
+    return {"inrelease_sha256":sha,"suite":SNAPSHOT_SUITE,"date_utc":observed.isoformat(),
+            "valid_until_utc":valid.isoformat() if valid is not None else None,
+            "freshness_override":False}
+
+
 def _new_diagnostics():
     return {"stage":"NOT_STARTED","package":None,"binary":None,"failed_packages":[],
+            "snapshot":{"snapshot_id":SNAPSHOT_ID,"url":SNAPSHOT_URL,"suite":SNAPSHOT_SUITE,
+                        "state":"NOT_ATTEMPTED","runtime_trust":"NO_VERIFICADO"},
             "packages":{name:{"installed_version":None,"candidate_version":None,"candidate_count":None,
                     "selected_version":None,"catalog_record_count":None,"exact_metadata_count":None,
                     "candidate_metadata_count":None,
-                    "deb_metadata_count":None,"state":"NO_VERIFICADO"} for name in TARGETS}}
+                    "deb_metadata_count":None,"catalog_source":None,"state":"NO_VERIFICADO"} for name in TARGETS}}
 
 
 def _extracted_binary(root,name):
@@ -384,6 +457,7 @@ def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, install
         # Complete the census on the one authenticated index before downloading
         # any target. This exposes the whole exact-version denominator in one run.
         selected={}
+        pending_snapshot={}
         first_failure=None
         for name in TARGETS:
             row=rows[name]
@@ -402,9 +476,27 @@ def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, install
                 stage("ARCHIVE_METADATA_CATALOG",name)
                 raw=cmd(["/usr/bin/apt-cache","-o","APT::Cache::AllVersions=true","show",f"{name}:amd64"])
                 expected,size=catalog_metadata(raw,name,version,row)
-                selected[name]=(version,expected,size)
+                selected[name]=(version,expected,size,False)
+                row["catalog_source"]="CURRENT_ARCHIVE"
                 row["state"]="CATALOG_OBSERVED"
             except MeasurementHold as exc:
+                pin=SNAPSHOT_PINS.get(name)
+                if (str(exc)=="HOSTED_TOOLCHAIN_ARCHIVE_EXACT_VERSION_MISSING" and pin is not None
+                        and row["installed_version"]==pin["version"] and row["selected_version"]==pin["version"]
+                        and row["candidate_version"]==pin["candidate"] and row["exact_metadata_count"]==0
+                        and row["candidate_metadata_count"]>0):
+                    # Do not turn a malformed/contradictory current catalog
+                    # into a fallback. Its observed successor must be exact.
+                    try:
+                        candidates=[r for r in _records(raw,METADATA_KEYS)
+                                    if r["Version"]==pin["candidate"]]
+                        _exact_record(candidates,name,pin["candidate"])
+                    except MeasurementHold as conflict:
+                        exc=conflict
+                    else:
+                        pending_snapshot[name]=pin
+                        row["state"]="CURRENT_EXACT_MISSING_SNAPSHOT_PENDING"
+                        continue
                 row.update(state="BLOQUEADO",failure_stage=diagnostics["stage"],reason=str(exc))
                 diagnostics["failed_packages"].append(name)
                 if first_failure is None:
@@ -417,20 +509,60 @@ def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, install
                     first_failure=MeasurementHold(reason)
         stage("ARCHIVE_CENSUS")
         if first_failure is not None:
+            for name in pending_snapshot:
+                rows[name].update(state="BLOQUEADO",failure_stage="ARCHIVE_CENSUS",
+                                  reason="HOSTED_TOOLCHAIN_SNAPSHOT_WITHHELD")
+                diagnostics["failed_packages"].append(name)
             raise first_failure
+        snapshot_work=work/"approved-snapshot"
+        if pending_snapshot:
+            snapshot_provenance=diagnostics["snapshot"]
+            snapshot_provenance["state"]="ATTEMPTED"
+            try:
+                stage("SNAPSHOT_APT_SETUP")
+                snapshot_work.mkdir(mode=0o700)
+                isolated_apt(snapshot_work,keyring,snapshot=True)
+                snapshot_env=clean_env(snapshot_work)
+                def snapshot_cmd(argv,timeout=30,cwd=snapshot_work):
+                    return run(argv,cwd=cwd,env=snapshot_env,timeout=timeout)
+                stage("SNAPSHOT_APT_UPDATE")
+                snapshot_cmd(["/usr/bin/apt-get","update"],timeout=180)
+                stage("SNAPSHOT_RELEASE_HEADER")
+                snapshot_provenance["release"]=snapshot_header(snapshot_work)
+                for name,pin in pending_snapshot.items():
+                    stage("SNAPSHOT_METADATA_CATALOG",name)
+                    row=rows[name]
+                    row["snapshot_published_pin"]={k:pin[k] for k in (
+                        "filename","deb_sha256","deb_size","published_digest_url")}
+                    raw=snapshot_cmd(["/usr/bin/apt-cache","-o","APT::Cache::AllVersions=true","show",f"{name}:amd64"])
+                    expected,size=snapshot_metadata(raw,name,pin,row)
+                    selected[name]=(pin["version"],expected,size,True)
+                    row.update(state="CATALOG_OBSERVED",catalog_source="DATED_SNAPSHOT")
+                snapshot_provenance["state"]="CATALOG_OBSERVED"
+            except (MeasurementHold,OSError,ValueError,TypeError,subprocess.SubprocessError) as exc:
+                reason=str(exc) if isinstance(exc,MeasurementHold) else "HOSTED_TOOLCHAIN_SNAPSHOT_UNAVAILABLE"
+                snapshot_provenance["state"]="BLOQUEADO"
+                for name in pending_snapshot:
+                    rows[name].update(state="BLOQUEADO",failure_stage=diagnostics["stage"],reason=reason)
+                    diagnostics["failed_packages"].append(name)
+                raise MeasurementHold(reason) from None
         for name,binaries in TARGETS.items():
-            version,expected,size=selected[name]
+            version,expected,size,from_snapshot=selected[name]
+            archive_cmd=snapshot_cmd if from_snapshot else cmd
+            archive_work=snapshot_work if from_snapshot else work
             selector=f"{name}:amd64={version}"
             stage("ARCHIVE_DOWNLOAD",name)
-            package_dir=work/name;package_dir.mkdir(mode=0o700)
-            cmd(["/usr/bin/apt-get","download",selector],timeout=60,cwd=package_dir)
+            package_dir=archive_work/name;package_dir.mkdir(mode=0o700)
+            archive_cmd(["/usr/bin/apt-get","download",selector],timeout=60,cwd=package_dir)
             members=list(package_dir.iterdir())
             require(len(members)==1 and members[0].suffix==".deb" and not members[0].is_symlink(),"DOWNLOADED_DEB")
             deb=members[0]
+            if from_snapshot:
+                require(deb.name==Path(pending_snapshot[name]["filename"]).name,"SNAPSHOT_DOWNLOAD_FILENAME")
             stage("ARCHIVE_DIGEST",name)
             require(digest_file(deb)==(expected,size),"ARCHIVE_DIGEST")
             stage("DEB_IDENTITY",name)
-            metadata=_records(cmd(["/usr/bin/dpkg-deb","-f",str(deb),"Package","Version","Architecture"]),
+            metadata=_records(archive_cmd(["/usr/bin/dpkg-deb","-f",str(deb),"Package","Version","Architecture"]),
                               ("Package","Version","Architecture"),allow_empty=True)
             rows[name]["deb_metadata_count"]=len(metadata)
             require(bool(metadata),"DEB_METADATA_MISSING")
@@ -438,7 +570,7 @@ def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, install
             stage("ARCHIVE_EXTRACTION",name)
             extracted=package_dir/"extracted"
             extracted.mkdir(mode=0o700)
-            cmd(["/usr/bin/dpkg-deb","-x",str(deb),str(extracted)],timeout=60)
+            archive_cmd(["/usr/bin/dpkg-deb","-x",str(deb),str(extracted)],timeout=60)
             measured={}
             for binary in binaries:
                 stage("BINARY_MATCH",name,binary)
@@ -453,6 +585,9 @@ def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, install
             rows[name]["state"]="BYTES_OBSERVED"
         stage("ANCHOR_RECHECK")
         require(digest_file(keyring,maximum=4*1024*1024)[0]==keyring_sha,"KEYRING_DRIFT")
+        if pending_snapshot:
+            stage("SNAPSHOT_RELEASE_RECHECK")
+            require(snapshot_header(snapshot_work)==diagnostics["snapshot"]["release"],"SNAPSHOT_RELEASE_DRIFT")
         for name in (name for name in TARGETS if name!="bubblewrap"):
             stage("INSTALLED_VERSION_RECHECK",name)
             observed_version=installed_version(name)
@@ -463,17 +598,24 @@ def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, install
                 require(digest_file(installed_bin/binary)[0]==measured["installed_sha256"],"INSTALLED_BINARY_DRIFT")
         for row in rows.values():
             row["state"]="OBSERVED"
+        if pending_snapshot:
+            diagnostics["snapshot"]["state"]="BYTES_OBSERVED"
         stage("COMPLETE")
+        archives=ARCHIVES+(((SNAPSHOT_URL,SNAPSHOT_SUITE),) if pending_snapshot else ())
         return {"schema":SCHEMA,"state":"OBSERVED","automatic_go":False,"release_authority":False,
-                "ubuntu_keyring_sha256":keyring_sha,"archives":[list(item) for item in ARCHIVES],
+                "ubuntu_keyring_sha256":keyring_sha,"archives":[list(item) for item in archives],
                 "packages":packages}
     except MeasurementHold as exc:
+        if diagnostics["snapshot"]["state"] in {"ATTEMPTED","CATALOG_OBSERVED"}:
+            diagnostics["snapshot"]["state"]="BLOQUEADO"
         name=diagnostics["package"]
         if name is not None and name not in diagnostics["failed_packages"]:
             rows[name].update(state="BLOQUEADO",failure_stage=diagnostics["stage"],reason=str(exc))
             diagnostics["failed_packages"].append(name)
         raise
     except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        if diagnostics["snapshot"]["state"] in {"ATTEMPTED","CATALOG_OBSERVED"}:
+            diagnostics["snapshot"]["state"]="BLOQUEADO"
         name=diagnostics["package"]
         reason="HOSTED_TOOLCHAIN_MEASUREMENT_UNAVAILABLE"
         if name is not None and name not in diagnostics["failed_packages"]:

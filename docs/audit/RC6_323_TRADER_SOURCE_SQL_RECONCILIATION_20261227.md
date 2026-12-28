@@ -37,3 +37,18 @@ Fixtures sintéticos existentes, no respaldos ni datos productivos: fuente con 1
 - **GUARD:** las contradicciones SQL independientes observadas son dominantes sobre las ausencias de evidencia/proyección; nunca se convierten en una auditoría admisible. El contador de seguridad primario se inspecciona antes de exigir cardinalidad única. Se exige transacción RO activa para atribuir paridad al mismo corte; su pérdida elimina las afirmaciones observadas. Se exige cobertura de todas las monedas canónicas y recibos asociados actuales antes de emitir reconciliación financiera `OBSERVED`. Los extremos numéricos fuera de los límites de cálculo exacto (128 dígitos y exponente/orden ±128) permanecen `NO_VERIFICADO`; la suma dentro del límite conserva diferencias pequeñas aun con importes grandes.
 - **CONTRATO CONSUMIDOR:** campos y tipos exactos por estado, razones de desconocimiento acotadas, SHA/tree canónicos y no se permiten recibos de reloj futuro ni afirmaciones de paridad sin transacción. La aceptación de un recibo técnicamente parcial no equivale a SQL integral ni autoriza cerrar ninguna de las seis brechas originales.
 - **TEST:** regresiones sintéticas adversariales de dominancia, errores de proyección, begin fallido/transacción perdida, moneda faltante, contrato contradictorio, reloj futuro y exactitud Decimal. Sin ejecución runtime ni mutación guest, sigue pendiente la evidencia del candidato físico.
+
+### Fix-forward del estado final (base exacta add45a8; fuente OFFHOST)
+
+RCA: audit_promotion podía emitir integral VALIDADO_RUNTIME aunque exigía
+y escribía trader_sql_reconciliation_state=NO_VERIFICADO. Las seis
+subpruebas fuente acotadas y la paridad DOM no permiten certificar el
+mismo corte universal. El cierre de promoción ahora conserva cada
+subprueba técnica, registra bounded_postflight_state por separado y
+devuelve NO_VERIFICADO con razón UNIVERSAL_TRADER_SQL_RECONCILIATION_UNVERIFIED
+si todas pasan pero la evidencia universal falta; no altera una
+instalación física válida ni impide la migración física-only cuando
+corresponde. El CLI final de deploy no retorna éxito de auditoría por una
+evaluación incompleta. RED 3/3 reproducidos; GREEN 13/13 pruebas focalizadas,
+incluyendo persistencia CLI, etiquetas forjadas, migración y no-IOL.
+No equivale a obtener conciliación universal ni evidencia física de rueda.

@@ -497,14 +497,20 @@ class HostTransportTests(unittest.TestCase):
             with self.assertRaisesRegex(host.IOLUnitFailure, '^IOL_UNIT_PREFLIGHT_UNVERIFIED$'):
                 host.iol_rest_units([], b'installer', 'preflight')
 
-    def test_closed_market_keeps_technical_audit_valid_with_complete_evidence(self):
+    def test_closed_market_keeps_bounded_audit_but_deploy_integral_sql_unverified(self):
         runtime, dashboard = self.promotion_evidence()
-        self.assertTrue(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
-                                            dashboard_succeeded=True))
+        self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
+                                             dashboard_succeeded=True))
         phases = runtime['deployment_phases']
-        self.assertEqual(phases['integral_audit']['state'], 'VALIDADO_RUNTIME')
+        self.assertEqual(phases['integral_audit']['state'], 'NO_VERIFICADO')
+        self.assertEqual(phases['integral_audit']['reason'], 'UNIVERSAL_TRADER_SQL_RECONCILIATION_UNVERIFIED')
+        self.assertEqual(phases['integral_audit']['bounded_postflight_state'], 'VALIDADO_RUNTIME')
+        self.assertEqual(phases['physical_installation']['state'], 'DESPLEGADO')
+        self.assertEqual(phases['initial_health']['state'], 'VALIDADO_RUNTIME')
         self.assertTrue(all(phases['integral_audit']['checks'].values()))
         self.assertEqual(runtime['installed_inventory']['scheduler']['scheduled_t10']['state'], 'NOT_DUE')
+        from scripts.rc6_rca_typed_receipts import integral_audit
+        self.assertEqual(integral_audit(runtime), ('NO_VERIFICADO', ()))
 
     def test_missing_worker_resource_metrics_blocks_integral_audit_even_closed(self):
         runtime, dashboard = self.promotion_evidence()
@@ -627,8 +633,28 @@ class HostTransportTests(unittest.TestCase):
         observer = runtime['installed_inventory']['runtime']['observer']
         observer['rows'].update(candle_versions=0, candle_series=0)
         observer.update(latest_candle_at=None, last_ingested_candle_at=None, candle_series_by_source=[])
-        self.assertTrue(host.audit_promotion(runtime, dashboard, operation='deploy',
+        self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
+                         host_succeeded=True, dashboard_succeeded=True))
+        self.assertTrue(runtime['deployment_phases']['integral_audit']['checks']['installed_inventory'])
+        self.assertEqual(runtime['deployment_phases']['integral_audit']['bounded_postflight_state'], 'VALIDADO_RUNTIME')
+
+    def test_migration_preserves_physical_only_outcome(self):
+        runtime, dashboard = self.promotion_evidence()
+        physical = copy.deepcopy(runtime['deployment_phases']['physical_installation'])
+        self.assertTrue(host.audit_promotion(runtime, dashboard, operation='migrate',
                         host_succeeded=True, dashboard_succeeded=True))
+        self.assertEqual(runtime['deployment_phases']['integral_audit']['state'], 'NO_VERIFICADO')
+        self.assertEqual(runtime['deployment_phases']['integral_audit']['bounded_postflight_state'], 'NO_VERIFICADO')
+        self.assertEqual(runtime['deployment_phases']['physical_installation'], physical)
+        self.assertFalse(host.audit_promotion(runtime, dashboard, operation='migrate',
+                         host_succeeded=False, dashboard_succeeded=True))
+
+    def test_non_iol_final_deploy_never_succeeds_without_integral_audit(self):
+        runtime, dashboard = self.promotion_evidence()
+        runtime['market_provider'] = 'PPI'
+        self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
+                         host_succeeded=True, dashboard_succeeded=True))
+        self.assertEqual(runtime['deployment_phases']['integral_audit']['state'], 'NO_VERIFICADO')
 
     def test_late_failures_retain_physical_receipt_and_block_the_integral_audit(self):
         runtime, dashboard = self.promotion_evidence()

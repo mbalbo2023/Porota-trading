@@ -157,3 +157,29 @@ Evidencia focal local:
 - GREEN kernel obligatorio + wiring CLI, 2 casos: SHA256 XML `19fec142e97ce13fee6073f1adbce373e2304d1b449d216590f1e7c132be2023`.
 - GREEN guard exacto de catálogo/revisión y 5 mutaciones semánticas de rutas de compromisos, 22 casos: SHA256 XML `7f4ce0a3fbe1c3fca588d3bb56f909a4af97ac2c8774e35adbd0eadca8c2d43a`.
 - Pin row hosted v2: `6bccbb4a6ef246a4560cae92cf32106c3a056a60e19bc57294e6b0309588f790`; retiene alcance y HOLD, distinto del hash histórico v1 anterior. No se alteraron roles ni paths operativos.
+
+## Fix-forward preparación de herramientas
+
+El canary sintético aún invocaba sudo apt-get update/install, incompatible
+con la procedencia independiente requerida del archivo Ubuntu. Ahora conserva
+las nueve entradas y verifica util-linux instalado, versión, bytes de
+namespace y Python exactos; obtiene bwrap de sólo el catálogo corriente
+firmado por el ancla fijada fuera del keyring del runner, comprueba DEB
+identidad/tamaño/digest y ejecutable, y únicamente instala el ejecutable
+ausente con la operación fija root:root 0755. Nunca hace instalación APT,
+ni reemplaza util-linux/Python ni toca secretos. El canary permanece HOLD.
+RED 10 fallos por ruta insegura; GREEN 25 pruebas focalizadas, 0 F/E/S
+(incluyendo el fixture namespace kernel local y drenaje), XML SHA256
+31ba9a8704e288c4cc45ebc7f563ee6fc98ef3e64d7e1ce4c315e0f9824c870e.
+No se ejecutó APT ni sudo reales ni un canary en Actions.
+
+Integración de los tres frentes: 869 JUnit entradas (868 PASS, 1 fallo,
+0 E/S), SHA256 d037f491fab59fe4f93e629581124555bf6c7be9740b449b15150448ec3485b5.
+La mutación de un helper compartido era rechazada por un guard distinto
+del esperado: el nuevo pin de canary era el primer guard en observarla.
+Fix-forward: exigir precisamente ese guard para el helper compartido y
+agregar mutación independiente del helper exclusivo de binding para
+mantener ambas defensas. Regresión focal subsiguiente: 24/24, 0 F/E/S,
+SHA256 44ea8459aa1e1d7403d84fd92f2eae7818a3b962ae5374cf09d2d1e43f028bd5.
+No se relajó política ni se alteró un workflow; próxima validación CI
+de la fuente exacta aún pendiente.
