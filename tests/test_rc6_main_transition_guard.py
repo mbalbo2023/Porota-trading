@@ -674,7 +674,7 @@ class SourceBridgeControlTests(unittest.TestCase):
         if "post_bridge_compaction" in manifest:
             receipt = authority.verify(root)
             self.assertEqual(receipt["stage"], "SOURCE_BRIDGE_HOLD")
-            self.assertEqual(receipt["catalog_size"], 10)
+            self.assertEqual(receipt["catalog_size"], 11)
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)
             # Historical names remain pinned in COMPACT_CATALOG. Assert the
@@ -690,8 +690,8 @@ class SourceBridgeControlTests(unittest.TestCase):
             effective = (set(authority.COMPACT_CATALOG) - set(migration)) | {
                 target for target, _ in migration.values()} | {
                     authority.SECURITY_METADATA_NAME, authority.CONTROL_CANARY_NAME,
-                    "rc6-security-local-provider-binding-readonly.yml"}
-            self.assertEqual(len(effective), 10)
+                    "rc6-security-local-provider-binding-readonly.yml", authority.NEW_KEY_PROBE_NAME}
+            self.assertEqual(len(effective), 11)
             self.assertEqual(paths, {".github/workflows/" + name for name in effective})
             self.assertFalse(paths & {".github/workflows/" + name for name in migration})
             self.assertEqual(receipt["remote_exclusivity"], "NO_VERIFICADO")

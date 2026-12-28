@@ -3,8 +3,10 @@
 No actual upstream asset or layout is embedded. The exact asset digest/size
 and independently expected canonical layout digest must be supplied. A
 reviewed layout names the literal runtime prefix, path style, basic tar
-format and exact excluded members. No inferred common-prefix stripping,
-extended tar metadata, extraction, installation or execution.
+format and exact excluded members. V1 remains strict; separately pinned
+V2 accepts only the observed flat GNU long-name and mode-normalization
+contract. No inferred prefix, general extended metadata, extraction,
+installation or execution.
 """
 from __future__ import annotations
 
@@ -22,6 +24,9 @@ from scripts import rc6_control_python_root as private_python
 from scripts import rc6_cp311_release_asset_metadata as metadata
 
 LAYOUT_SCHEMA = "rc6.cp311-archive-layout.v1"
+LAYOUT_SCHEMA_V2 = "rc6.cp311-archive-layout.v2"
+# 512-byte safe relative name, './', optional directory slash, and NUL.
+MAX_GNU_LONGNAME = 516
 MAX_LAYOUT = 64 * 1024
 MAX_EXCLUDED = 128
 MAX_EXPANDED_TAR = private_python.MAX_RUNTIME_BYTES + 128 * 1024 * 1024
@@ -58,12 +63,15 @@ def _layout(raw, expected_sha):
             and _digest(raw) == expected_sha, "LAYOUT_PIN")
     value = json.loads(raw,object_pairs_hook=private_python._json_object,parse_constant=private_python._json_constant)
     require(type(value) is dict and set(value)==LAYOUT_KEYS and _canonical(value)==raw
-            and value["schema"]==LAYOUT_SCHEMA and value["asset_filename"]==metadata.FILENAME
+            and value["schema"] in {LAYOUT_SCHEMA,LAYOUT_SCHEMA_V2} and value["asset_filename"]==metadata.FILENAME
             and value["tar_format"] in {"USTAR","GNU_BASIC"}
             and value["member_path_style"] in {"CANONICAL","DOT_PREFIXED"}, "LAYOUT_SCOPE")
     prefix, excluded = value["runtime_prefix"], value["excluded_entries"]
     require(type(prefix) is str and (prefix=="" or private_python._path(prefix))
             and type(excluded) is dict and len(excluded)<=MAX_EXCLUDED, "LAYOUT_ENTRIES")
+    if value["schema"]==LAYOUT_SCHEMA_V2:
+        require(value["tar_format"]=="GNU_BASIC" and value["member_path_style"]=="DOT_PREFIXED"
+                and prefix=="", "LAYOUT_V2_SCOPE")
     for name,row in excluded.items():
         require((private_python._path(name) or name=="" and value["member_path_style"]=="DOT_PREFIXED")
                 and type(row) is dict and set(row)=={"type","mode"} and row["type"] in {"dir","file"}
@@ -140,7 +148,16 @@ def _field(raw):
     return name.decode("ascii","strict")
 
 
-def _member(header, layout):
+def _normalized_mode(value, directory, layout):
+    # Only the three observed permissive source modes are normalized for V2;
+    # the independently pinned inventory and the physical root retain V1's
+    # strict mode guard. Never mask arbitrary high bits or other permissions.
+    if layout["schema"]==LAYOUT_SCHEMA_V2:
+        value=({0o777:0o755} if directory else {0o666:0o644,0o777:0o755}).get(value,value)
+    return value
+
+
+def _member(header, layout, longname=None):
     require(len(header)==BLOCK and header!=ZERO, "TAR_HEADER")
     magic=tarfile.POSIX_MAGIC if layout["tar_format"]=="USTAR" else tarfile.GNU_MAGIC
     require(header[257:265]==magic and not any(header[500:512]), "TAR_FORMAT")
@@ -165,6 +182,12 @@ def _member(header, layout):
     if directory and name.endswith("/"):
         name=name[:-1]
     require(name==item.name, "TAR_NAME")
+    if longname is not None:
+        require(layout["schema"]==LAYOUT_SCHEMA_V2 and item.type in {tarfile.REGTYPE,tarfile.DIRTYPE}
+                and header[:100]==longname[:100], "GNU_LONGNAME_NEXT")
+        name=longname.decode("ascii","strict")
+        if directory and name.endswith("/"):
+            name=name[:-1]
     style=layout["member_path_style"]
     if style=="DOT_PREFIXED":
         if name=="." and directory:
@@ -174,12 +197,14 @@ def _member(header, layout):
             name=name[2:]
     require((name=="" and directory and style=="DOT_PREFIXED") or private_python._path(name), "TAR_PATH")
     if item.isfile():
-        require(private_python._mode(item.mode) and 0<=item.size<=private_python.MAX_RUNTIME_FILE
+        mode=_normalized_mode(item.mode,False,layout)
+        require(private_python._mode(mode) and 0<=item.size<=private_python.MAX_RUNTIME_FILE
                 and link=="", "TAR_FILE")
-        row={"type":"file","mode":item.mode,"size":item.size}
+        row={"type":"file","mode":mode,"size":item.size}
     elif directory:
-        require(private_python._mode(item.mode,True) and item.size==0 and link=="", "TAR_DIR")
-        row={"type":"dir","mode":item.mode}
+        mode=_normalized_mode(item.mode,True,layout)
+        require(private_python._mode(mode,True) and item.size==0 and link=="", "TAR_DIR")
+        row={"type":"dir","mode":mode}
     else:
         require(item.issym() and item.mode==0o777 and item.size==0 and bool(link), "TAR_LINK")
         row={"type":"link","target":link}
@@ -202,6 +227,39 @@ def _payload(reader,size,write=None):
     return digest.hexdigest()
 
 
+def _logical_member(reader, raw, layout, read_header):
+    """One basic member, or one V2 GNU L record plus its exact next header.
+
+    The same bounded parser is used by census, inventory and materialization.
+    No GNU K/PAX/sparse/general extension processing or path guessing.
+    """
+    if raw[156:157]!=tarfile.GNUTYPE_LONGNAME or layout["schema"]!=LAYOUT_SCHEMA_V2:
+        return _member(raw,layout)
+    require(layout["tar_format"]=="GNU_BASIC" and layout["member_path_style"]=="DOT_PREFIXED"
+            and layout["runtime_prefix"]=="", "GNU_LONGNAME_SCOPE")
+    require(len(raw)==BLOCK and raw[257:265]==tarfile.GNU_MAGIC
+            and not any(raw[345:512]), "GNU_LONGNAME_FORMAT")
+    for start,end in ((100,108),(108,116),(116,124),(124,136),(136,148),(148,156),(329,337),(337,345)):
+        require(re.fullmatch(rb"[0-7]*[\0 ]*",raw[start:end]) is not None, "GNU_LONGNAME_NUMERIC")
+    item=tarfile.TarInfo.frombuf(raw,"ascii","strict")
+    require(_field(raw[:100])==item.name=="././@LongLink" and item.type==tarfile.GNUTYPE_LONGNAME
+            and _field(raw[157:257])==item.linkname=="" and item.mode==0o644
+            and item.uid==item.gid==item.devmajor==item.devminor==0 and item.mtime>=0,
+            "GNU_LONGNAME_METADATA")
+    require(102<=item.size<=MAX_GNU_LONGNAME, "GNU_LONGNAME_SIZE")
+    payload=bytearray()
+    def append(block):
+        payload.extend(block)
+        return len(block)
+    _payload(reader,item.size,append)
+    require(payload[-1:]==b"\0" and b"\0" not in payload[:-1]
+            and payload[:-1].isascii() and payload.startswith(b"./"), "GNU_LONGNAME_PAYLOAD")
+    literal=bytes(payload[:-1])
+    following=read_header()
+    require(following!=ZERO and following[156:157] in {tarfile.REGTYPE,tarfile.DIRTYPE}, "GNU_LONGNAME_NEXT")
+    return _member(following,layout,longname=literal)
+
+
 def _finish_tar(reader):
     require(reader.read(BLOCK)==ZERO, "TAR_END_MISSING")
     # GNU blocking padding only, through the authenticated gzip member's end.
@@ -217,13 +275,22 @@ def _inventory_members(reader,layout,member_sink=None):
     prefix = layout["runtime_prefix"]
     exclusions = layout["excluded_entries"]
     entries,excluded,seen = {},{},{}
-    while True:
+    headers=0
+    def read_header():
+        nonlocal headers
         raw=reader.read(BLOCK)
         require(len(raw)==BLOCK, "TAR_END_MISSING")
+        if raw!=ZERO:
+            headers+=1
+            if layout["schema"]==LAYOUT_SCHEMA_V2:
+                require(headers<=MAX_MEMBERS,"TAR_HEADER_BOUND")
+        return raw
+    while True:
+        raw=read_header()
         if raw==ZERO:
             _finish_tar(reader)
             break
-        name,row=_member(raw,layout)
+        name,row=_logical_member(reader,raw,layout,read_header)
         require(name not in seen and len(seen)<MAX_MEMBERS, "TAR_DUPLICATE_OR_BOUND")
         seen[name]=row["type"]
         if name in exclusions:

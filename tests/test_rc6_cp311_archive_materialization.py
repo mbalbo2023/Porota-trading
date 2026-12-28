@@ -22,7 +22,20 @@ def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
 
 
-def fixture(tmp_path, defect=None):
+def _gnu_record(name,kind,mode,raw=b"",link="",uid=0):
+    # Literal GNU basic header. Construct the exact first 100 bytes ourselves
+    # so the fixture never delegates long-name interpretation to tarfile.
+    info=tarfile.TarInfo("fixture")
+    info.type=kind;info.mode=mode;info.size=len(raw);info.linkname=link;info.uid=uid
+    header=bytearray(info.tobuf(format=tarfile.GNU_FORMAT))
+    assert len(header)==512 and len(name)<=100
+    header[:100]=name.ljust(100,b"\0")
+    header[148:156]=b" "*8
+    header[148:156]=f"{sum(header):06o}\0 ".encode("ascii")
+    return bytes(header)+raw+b"\0"*((-len(raw))%512)
+
+
+def fixture(tmp_path, defect=None, *, v2=False, raw_permissions=True):
     elf=bytearray(120)
     elf[:16]=b"\x7fELF\x02\x01\x01"+b"\0"*9
     struct.pack_into("<HHI",elf,16,3,62,1)
@@ -31,6 +44,9 @@ def fixture(tmp_path, defect=None):
     body={name:(bytes(elf) if name=="bin/python3.11" or name.endswith(".so") else b"# synthetic\n")
           for name in root.REQUIRED_RUNTIME}
     body["include/python3.11/patchlevel.h"]=b'#define PY_VERSION "3.11.18"\n'
+    long_file="lib/python3.11/"+"x"*110+"/data.py"
+    if v2:
+        body[long_file]=b"# synthetic long path, never execute\n"
     if defect=="bad_runtime_version":
         body["include/python3.11/patchlevel.h"]=b'#define PY_VERSION "3.11.17"\n'
     if defect=="bad_runtime_elf":
@@ -46,7 +62,7 @@ def fixture(tmp_path, defect=None):
               "setup.sh":{"type":"file","mode":0o755},
               "build_output.txt":{"type":"file","mode":0o644},
               "tools_structure.txt":{"type":"file","mode":0o644}}
-    layout=canonical({"schema":"rc6.cp311-archive-layout.v1","asset_filename":metadata.FILENAME,
+    layout=canonical({"schema":"rc6.cp311-archive-layout.v2" if v2 else "rc6.cp311-archive-layout.v1","asset_filename":metadata.FILENAME,
                       "tar_format":"GNU_BASIC","member_path_style":"DOT_PREFIXED",
                       "runtime_prefix":"","excluded_entries":excluded})
     buffer=io.BytesIO()
@@ -66,6 +82,51 @@ def fixture(tmp_path, defect=None):
             add(name,tarfile.REGTYPE,mode,raw)
         add("bin/python3",tarfile.SYMTYPE,0o777,link="../../outside" if defect=="asset_link_changes" else "python3.11")
         if defect=="extra_runtime_member":add("unexpected.py",tarfile.REGTYPE,0o644,b"not reviewed")
+    if v2:
+        buffer=io.BytesIO()
+        def add_v2(name,kind,mode,raw=b"",link=""):
+            literal=("./"+name+("/" if kind==tarfile.DIRTYPE and name else "")).encode("ascii")
+            if raw_permissions and kind in {tarfile.REGTYPE,tarfile.DIRTYPE}:
+                mode={0o644:0o666,0o755:0o777}.get(mode,mode)
+            if len(literal)<=100:
+                buffer.write(_gnu_record(literal,kind,mode,raw,link));return
+            payload=literal+b"\0";sentinel=b"././@LongLink";header_mode=0o644;uid=0;extension_kind=tarfile.GNUTYPE_LONGNAME
+            prefix=literal[:100];follow_kind=kind;follow_link=link
+            if name==long_file:
+                if defect=="traversal":
+                    payload=b"./lib/../"+b"x"*120+b"\0";prefix=payload[:100]
+                elif defect=="noncanonical":
+                    payload=b"./lib//"+b"x"*120+b"\0";prefix=payload[:100]
+                elif defect=="absolute":payload=b"/"+b"x"*120+b"\0"
+                elif defect=="short":payload=b"./short\0"
+                elif defect=="oversized":payload=b"./"+b"x"*516+b"\0"
+                elif defect=="embedded_nul":payload=literal+b"\0extra\0"
+                elif defect=="missing_nul":payload=literal
+                elif defect=="sentinel":sentinel=b"./other"
+                elif defect=="header_mode":header_mode=0o777
+                elif defect=="header_uid":uid=1001
+                elif defect=="prefix_mismatch":prefix=b"./different"
+                elif defect=="symlink_next":follow_kind=tarfile.SYMTYPE;follow_link="python3.11"
+                elif defect=="unsafe_mode":mode=0o4777
+                elif defect=="unreviewed_mode":mode=0o775
+                elif defect=="pax":extension_kind=tarfile.XHDTYPE
+            extension=_gnu_record(sentinel,extension_kind,header_mode,payload,uid=uid)
+            if name==long_file and defect=="padding":
+                mutated=bytearray(extension);mutated[512+len(payload)]=1;extension=bytes(mutated)
+            buffer.write(extension)
+            if name==long_file and defect=="consecutive":buffer.write(extension)
+            buffer.write(_gnu_record(prefix,follow_kind,mode,raw,follow_link))
+        add_v2("",tarfile.DIRTYPE,0o755)
+        for name in sorted(dirs):add_v2(name,tarfile.DIRTYPE,0o755)
+        for name,row in excluded.items():
+            if name:add_v2(name,tarfile.REGTYPE,row["mode"],b"synthetic sidecar, never execute")
+        for name,raw in body.items():add_v2(name,tarfile.REGTYPE,entries[name]["mode"],raw)
+        add_v2("bin/python3",tarfile.SYMTYPE,0o777,link="python3.11")
+        if defect=="duplicate":add_v2(long_file,tarfile.REGTYPE,0o644,body[long_file])
+        if defect=="dangling":
+            literal=("./"+long_file).encode("ascii")
+            buffer.write(_gnu_record(b"././@LongLink",tarfile.GNUTYPE_LONGNAME,0o644,literal+b"\0"))
+        buffer.write(b"\0"*1024)
     compressed=gzip.compress(buffer.getvalue(),mtime=0)
     asset=tmp_path/metadata.FILENAME
     asset.write_bytes(compressed)
@@ -210,3 +271,102 @@ def test_cp311_runtime_handoff_leaves_wheel_overlay_exclusive_site_creation(tmp_
         os.mkdir("site",0o700,dir_fd=fd)
         with pytest.raises(FileExistsError):
             os.mkdir("site",0o700,dir_fd=fd)
+
+
+def _inventory_args(args):
+    return {key:args[key] for key in ("asset_path","expected_asset_sha256","expected_asset_size",
+                                        "layout_json","expected_layout_sha256")}
+
+
+def test_v2_shared_parser_exact_independent_inventory_and_normalized_materialization(tmp_path):
+    from scripts import rc6_cp311_archive_inventory as archive
+    from scripts import rc6_cp311_archive_observation as observe
+    from scripts import rc6_cp311_archive_materialization as materialize
+    args,entries=fixture(tmp_path,v2=True)
+    census={"headers_seen":0,"complete":False,"observed_sidecars":{}}
+    layout,_=archive._scan_pinned_archive(asset_path=args["asset_path"],expected_asset_sha256=args["expected_asset_sha256"],
+        expected_asset_size=args["expected_asset_size"],scanner=lambda reader:observe._header_census(reader,census,archive.LAYOUT_SCHEMA_V2))
+    assert archive._canonical(layout)==args["layout_json"]
+    assert census["complete"] and census["gnu_longname_records"]==2
+    result=archive.produce_archive_inventory(**_inventory_args(args))
+    assert result["inventory_bytes"]==args["approved_inventory_bytes"]
+    assert result["inventory_sha256"]==args["expected_inventory_sha256"]
+    assert result["inventory_independently_approved"] is result["release_authority"] is False
+    physical=materialize.materialize_private_runtime(**args)
+    assert physical["runtime_inventory_content_match"] is True
+    assert physical["execution_performed"] is physical["release_authority"] is False
+    dest=args["destination_root"]/"python"
+    for name,row in entries.items():
+        path=dest/name
+        if row["type"]=="link":
+            assert os.readlink(path)==row["target"]
+        else:
+            assert path.stat().st_mode&0o7777==row["mode"]
+            assert not path.stat().st_mode&0o022
+            if row["type"]=="file":assert digest(path.read_bytes())==row["sha256"]
+    assert not os.path.lexists(args["destination_root"]/"site")
+
+
+@pytest.mark.parametrize("defect,reason",[
+    ("traversal","TAR_PATH"),("noncanonical","TAR_PATH"),("absolute","GNU_LONGNAME_PAYLOAD"),
+    ("short","GNU_LONGNAME_SIZE"),("oversized","GNU_LONGNAME_SIZE"),
+    ("embedded_nul","GNU_LONGNAME_PAYLOAD"),("missing_nul","GNU_LONGNAME_PAYLOAD"),
+    ("sentinel","GNU_LONGNAME_METADATA"),("header_mode","GNU_LONGNAME_METADATA"),
+    ("header_uid","GNU_LONGNAME_METADATA"),("prefix_mismatch","GNU_LONGNAME_NEXT"),
+    ("symlink_next","GNU_LONGNAME_NEXT"),("consecutive","GNU_LONGNAME_NEXT"),
+    ("dangling","GNU_LONGNAME_NEXT"),("duplicate","TAR_DUPLICATE_OR_BOUND"),
+    ("padding","TAR_PADDING"),("unsafe_mode","TAR_FILE"),("unreviewed_mode","TAR_FILE"),
+    ("pax","TAR_TYPE")])
+def test_v2_rejects_unreviewed_gnu_shapes_and_permissions(tmp_path,defect,reason):
+    from scripts import rc6_cp311_archive_inventory as archive
+    args,_=fixture(tmp_path,defect,v2=True)
+    with pytest.raises(archive.ArchiveHold,match="CONTROL_CP311_ARCHIVE_"+reason):
+        archive.produce_archive_inventory(**_inventory_args(args))
+    assert not list(args["destination_root"].parent.iterdir())
+
+
+@pytest.mark.parametrize("raw_permissions,reason",[(True,"TAR_DIR"),(False,"TAR_TYPE")])
+def test_v1_remains_strict_even_with_valid_v2_archive(tmp_path,raw_permissions,reason):
+    from scripts import rc6_cp311_archive_inventory as archive
+    args,_=fixture(tmp_path,v2=True,raw_permissions=raw_permissions)
+    layout=json.loads(args["layout_json"]);layout["schema"]=archive.LAYOUT_SCHEMA
+    raw=canonical(layout)
+    with pytest.raises(archive.ArchiveHold,match="CONTROL_CP311_ARCHIVE_"+reason):
+        archive.produce_archive_inventory(**{**_inventory_args(args),"layout_json":raw,"expected_layout_sha256":digest(raw)})
+
+
+@pytest.mark.parametrize("v2,reason",[(False,"TAR_DUPLICATE_OR_BOUND"),(True,"TAR_HEADER_BOUND")])
+def test_raw_header_bound_is_v2_only_and_preserves_v1_reason(tmp_path,monkeypatch,v2,reason):
+    from scripts import rc6_cp311_archive_inventory as archive
+    args,_=fixture(tmp_path,v2=v2)
+    monkeypatch.setattr(archive,"MAX_MEMBERS",1)
+    with pytest.raises(archive.ArchiveHold,match="CONTROL_CP311_ARCHIVE_"+reason):
+        archive.produce_archive_inventory(**_inventory_args(args))
+
+
+def test_v2_requires_independent_layout_pin_and_flat_exact_contract(tmp_path):
+    from scripts import rc6_cp311_archive_inventory as archive
+    from scripts import rc6_cp311_archive_materialization as materialize
+    args,_=fixture(tmp_path,v2=True)
+    with pytest.raises(archive.ArchiveHold,match="LAYOUT_PIN"):
+        archive.produce_archive_inventory(**{**_inventory_args(args),"expected_layout_sha256":"a"*64})
+    for changes in ({"tar_format":"USTAR"},{"member_path_style":"CANONICAL"},{"runtime_prefix":"python"}):
+        raw=canonical({**json.loads(args["layout_json"]),**changes})
+        with pytest.raises(archive.ArchiveHold,match="LAYOUT_V2_SCOPE"):
+            archive.produce_archive_inventory(**{**_inventory_args(args),"layout_json":raw,"expected_layout_sha256":digest(raw)})
+    inventory=json.loads(args["approved_inventory_bytes"])
+    inventory["entries"]["bin/python3.11"]["mode"]=0o777
+    raw=canonical(inventory)
+    with pytest.raises(materialize.MaterializationHold):
+        materialize.materialize_private_runtime(**{**args,"approved_inventory_bytes":raw,"expected_inventory_sha256":digest(raw)})
+    assert not list(args["destination_root"].parent.iterdir())
+
+
+def test_v2_materializer_rejects_traversal_and_cleans_only_owned_stage(tmp_path):
+    from scripts import rc6_cp311_archive_materialization as materialize
+    args,_=fixture(tmp_path,"traversal",v2=True)
+    outside=tmp_path/"external";outside.mkdir();sentinel=outside/"unchanged";sentinel.write_bytes(b"untouched")
+    with pytest.raises(materialize.MaterializationHold):
+        materialize.materialize_private_runtime(**args)
+    assert sentinel.read_bytes()==b"untouched"
+    assert not list(args["destination_root"].parent.iterdir())

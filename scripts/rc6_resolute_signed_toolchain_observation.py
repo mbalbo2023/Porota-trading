@@ -23,6 +23,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zipfile
 
 from scripts import rc6_hosted_toolchain_measurement as measurement
 from scripts import rc6_runner_resolute_observation as capability
@@ -259,6 +260,284 @@ def measure(work,*,run=measurement._run,prepare_anchor=measurement.prepare_pinne
     if report["all_prior_member_bytes_match"]:
         report["state"]="SIGNED_ARCHIVE_MEMBER_PRIOR_OBSERVATION_MATCH_ONLY"
     return report
+
+
+# Independent provider publication (not inferred from either runner receipt):
+# https://github.com/actions/runner-images/releases/tag/ubuntu26/20261214.36
+# Signed Ubuntu package bytes are still the separate comparison domain.
+PROVIDER_SBOM_ZIP_SHA256 = "c43cc5031dc9d5f5e3e69f3755e50eb41808a0f3a56819c18d5855039c23235c"
+PROVIDER_SBOM_ZIP_SIZE = 30052810
+PROVIDER_SBOM_JSON_SIZE = 265272768
+PROVIDER_IMAGE_VERSION = "20261214.36.1"
+PROVIDER_RELEASE = {
+    "repo": "actions/runner-images", "tag": "ubuntu26/20261214.36",
+    "commit": "8faf3b715938201a1f0c4dbacac8f4d5a848b875",
+    "release_id": 483113529, "asset_id": 900969066,
+    "asset_name": "sbom.ubuntu-26.04.json.zip",
+    "image_version": PROVIDER_IMAGE_VERSION,
+}
+PROVIDER_PACKAGE_IDS = {
+    "apparmor": "SPDXRef-Package-deb-apparmor-0fd451d947f467c1",
+    "bubblewrap": "SPDXRef-Package-deb-bubblewrap-b51d7d008f453f04",
+    "python3.14-minimal": "SPDXRef-Package-deb-python3.14-minimal-da8dde7293c4d1dc",
+    "util-linux": "SPDXRef-Package-deb-util-linux-f2dc2f74d61af390",
+}
+PROVIDER_FILE_IDS = {
+    "/etc/apparmor.d/bwrap-userns-restrict": "SPDXRef-File-etc-apparmor.d-bwrap-userns-restrict-0b124042991a6f95",
+    "/usr/bin/bwrap": "SPDXRef-File-usr-bin-bwrap-53239e3d1d194775",
+    "/usr/bin/python3.14": "SPDXRef-File-usr-bin-python3.14-b22a8935aab61e85",
+    "/usr/bin/setpriv": "SPDXRef-File-usr-bin-setpriv-bfc394e1df07c101",
+    "/usr/bin/unshare": "SPDXRef-File-usr-bin-unshare-99cf9f7946362abc",
+}
+PROVIDER_SCAN_CHUNK = 1024 * 1024
+PROVIDER_ROW_BOUND = 16384
+
+
+def _provider_hold():
+    return {
+        "schema": "rc6.resolute-provider-sbom-comparison.v1", "state": "BLOQUEADO",
+        "provider_release": dict(PROVIDER_RELEASE),
+        "provider_zip_identity_match": False, "all_provider_rows_observed": False,
+        "all_installed_match_provider": False, "all_installed_match_ubuntu": False,
+        "receipt_authentication": "NO_VERIFICADO", "loaded_policy_byte_identity": "NO_VERIFICADO",
+        "loaded_enforcing_transition": "NO_VERIFICADO", "namespace_capability": "NO_VERIFICADO",
+        "runtime": "NO_VERIFICADO", "binary_transformation_cause": "NO_VERIFICADO",
+        "provider_distribution_custody": "NO_VERIFICADO",
+        "namespace_execution_attempted": False, "release_authority": False, "automatic_go": False,
+    }
+
+
+def _provider_require(ok):
+    if not ok:
+        raise ValueError("PROVIDER_OBSERVATION_HOLD")
+
+
+def _provider_sha(value):
+    return type(value) is str and re.fullmatch("[a-f0-9]{64}", value) is not None and value != "0" * 64
+
+
+def _provider_unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        _provider_require(key not in result)
+        result[key] = value
+    return result
+
+
+def _provider_pattern_options(values):
+    return b"(?:" + b"|".join(re.escape(value.encode("ascii")) for value in values) + b")"
+
+
+def _provider_scan(stream):
+    """Scan just the fixed published records, after verifying the exact ZIP.
+
+    The pinned SPDX serialization uses object-first field markers. This is
+    intentionally not a generic SBOM parser or a trust source for another
+    asset. Scan the entire decompressed member with bounded chunks/overlap,
+    parse each selected bounded JSON object with duplicate-key rejection, and
+    require one exact row and one owner per target. No extraction or subprocess.
+    """
+    package_of = {path: name for name, rows in MEMBERS.items() for path in rows}
+    _provider_require(set(package_of) == set(PROVIDER_FILE_IDS))
+    relative_paths = {path[1:] for path in PROVIDER_FILE_IDS}
+    # Reject a second canonical/absolute/dot alias, even if all expected rows
+    # are present. Exact archive pin also rejects any alternative encoding.
+    file_options = _provider_pattern_options(sorted(relative_paths |
+        {"/" + path for path in relative_paths} | {"./" + path for path in relative_paths}))
+    package_options = _provider_pattern_options(sorted(PROVIDER_PACKAGE_IDS))
+    file_id_options = _provider_pattern_options(sorted(PROVIDER_FILE_IDS.values()))
+    all_id_options = _provider_pattern_options(sorted(set(PROVIDER_FILE_IDS.values())
+                                                       | set(PROVIDER_PACKAGE_IDS.values())))
+    # Match target field tokens even if an unexpected object reorders them:
+    # such a record must cause HOLD, not escape duplicate detection.
+    pattern = re.compile(rb'"fileName":"' + file_options + rb'"|"name":"' + package_options
+        + rb'"|"relatedSpdxElement":"' + file_id_options + rb'"|"SPDXID":"' + all_id_options + rb'"')
+    decoder = json.JSONDecoder(object_pairs_hook=_provider_unique_json)
+    files, packages, owners, id_counts = {}, {}, {}, {}
+    ids = {value: path for path, value in PROVIDER_FILE_IDS.items()}
+    hasher = hashlib.sha256()
+    tail = b""
+    total = 0
+    processed_until = 0
+    head = b""
+    while True:
+        chunk = stream.read(PROVIDER_SCAN_CHUNK)
+        offset = total - len(tail)
+        total += len(chunk)
+        _provider_require(total <= PROVIDER_SBOM_JSON_SIZE)
+        hasher.update(chunk)
+        if len(head) < 4096:
+            head += chunk[:4096 - len(head)]
+        data = tail + chunk
+        # Leave enough bytes for the entire target object before parsing it.
+        cutoff = len(data) if not chunk else max(0, len(data) - PROVIDER_ROW_BOUND)
+        for match in pattern.finditer(data):
+            start = match.start()
+            if offset + start < processed_until or start >= cutoff:
+                continue
+            token = match.group()
+            if token.startswith(b'"SPDXID":'):
+                identity = token[len(b'"SPDXID":"'):-1].decode("ascii")
+                id_counts[identity] = id_counts.get(identity, 0) + 1
+                _provider_require(id_counts[identity] == 1)
+                continue
+            if token.startswith(b'"relatedSpdxElement":'):
+                object_start = data.rfind(b"{", max(0,start-1024), start)
+                _provider_require(object_start >= 0 and re.fullmatch(
+                    rb'\{"spdxElementId":"[^"\\]{1,512}",', data[object_start:start]))
+            else:
+                _provider_require(start > 0 and data[start-1] == ord("{"))
+                object_start = start - 1
+            text = data[object_start:object_start + PROVIDER_ROW_BOUND].decode("utf-8", errors="surrogateescape")
+            row, end = decoder.raw_decode(text)
+            _provider_require(type(row) is dict)
+            # Reject an invalid UTF-8 sequence in the parsed object, rather
+            # than in unrelated trailing bytes of the bounded window.
+            text[:end].encode("utf-8", errors="strict")
+            if "fileName" in row:
+                name = row["fileName"]
+                _provider_require(name in relative_paths)
+                path = "/" + name
+                _provider_require(path not in files and row["SPDXID"] == PROVIDER_FILE_IDS[path])
+                checksums = row["checksums"]
+                _provider_require(type(checksums) is list and all(type(item) is dict for item in checksums))
+                _provider_require(len({item.get("algorithm") for item in checksums}) == len(checksums))
+                hashes = [item.get("checksumValue") for item in checksums if item.get("algorithm") == "SHA256"]
+                _provider_require(len(hashes) == 1 and _provider_sha(hashes[0]))
+                files[path] = hashes[0]
+            elif "name" in row:
+                name = row["name"]
+                _provider_require(name not in packages and row["SPDXID"] == PROVIDER_PACKAGE_IDS[name]
+                    and row["versionInfo"] == PINS[name]["version"] and row.get("filesAnalyzed") is True)
+                packages[name] = row["versionInfo"]
+            else:
+                path = ids[row["relatedSpdxElement"]]
+                _provider_require(path not in owners and row["relationshipType"] == "CONTAINS"
+                    and row["spdxElementId"] == PROVIDER_PACKAGE_IDS[package_of[path]])
+                owners[path] = package_of[path]
+        processed_until = offset + cutoff
+        if not chunk:
+            break
+        tail = data[-2*PROVIDER_ROW_BOUND:]
+    _provider_require(total == PROVIDER_SBOM_JSON_SIZE and head.startswith(b'{"spdxVersion":"SPDX-2.3"')
+        and b'"created":"2026-12-18T12:18:50Z"' in head
+        and set(files) == set(package_of) == set(owners)
+        and set(packages) == set(PROVIDER_PACKAGE_IDS)
+        and set(id_counts) == set(PROVIDER_FILE_IDS.values()) | set(PROVIDER_PACKAGE_IDS.values()))
+    return files, packages, owners, hasher.hexdigest()
+
+
+def _provider_archive(path):
+    """Verify the complete public release ZIP and inspect its one regular member."""
+    archive_path = Path(path)
+    fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        initial = os.fstat(stream.fileno())
+        _provider_require(stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1
+            and not initial.st_mode & 0o022 and initial.st_size == PROVIDER_SBOM_ZIP_SIZE)
+        digest = hashlib.sha256()
+        total = 0
+        while chunk := stream.read(PROVIDER_SCAN_CHUNK):
+            total += len(chunk)
+            _provider_require(total <= PROVIDER_SBOM_ZIP_SIZE)
+            digest.update(chunk)
+        _provider_require(total == PROVIDER_SBOM_ZIP_SIZE and digest.hexdigest() == PROVIDER_SBOM_ZIP_SHA256)
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as archive:
+            members = archive.infolist()
+            _provider_require(len(members) == 1 and not archive.comment)
+            member = members[0]
+            _provider_require(member.filename == "sbom.json" and not member.is_dir()
+                and member.create_system == 3 and stat.S_ISREG(member.external_attr >> 16)
+                and not member.flag_bits & 1 and member.compress_type == zipfile.ZIP_DEFLATED
+                and member.file_size == PROVIDER_SBOM_JSON_SIZE and 0 < member.compress_size <= total)
+            with archive.open(member, "r") as body:
+                result = _provider_scan(body)
+        _provider_require(capability._fingerprint(initial) == capability._fingerprint(os.fstat(stream.fileno()))
+            == capability._fingerprint(archive_path.lstat()))
+    return result
+
+
+def _provider_compare(files, packages, owners, cap, signed):
+    _provider_require(type(cap) is dict and type(signed) is dict
+        and cap.get("schema") == capability.SCHEMA and signed.get("schema") == SCHEMA
+        and cap.get("state") == "RUNNER_CAPABILITY_OBSERVATION_ONLY_HOLD"
+        and type(cap.get("run_id")) is int and cap["run_id"] > 0
+        and type(signed.get("run_id")) is int and signed["run_id"] == cap["run_id"]
+        and type(cap.get("run_attempt")) is int and type(signed.get("run_attempt")) is int
+        and cap["run_attempt"] == signed["run_attempt"] == 1
+        and type(cap.get("source_sha")) is str and re.fullmatch("[a-f0-9]{40}", cap["source_sha"])
+        and cap["source_sha"] != "0"*40 and signed.get("source_sha") == cap["source_sha"]
+        and cap["image"] == {"image_os": "UBUNTU26", "image_version": PROVIDER_IMAGE_VERSION,
+                              "os_release": "UBUNTU_26_04_RESOLUTE"}
+        and all(receipt.get(key) is False for receipt in (cap,signed)
+                for key in ("automatic_go","release_authority","namespace_execution_attempted"))
+        and signed.get("installation_performed") is False
+        and signed.get("all_signed_catalog_records_observed") is True
+        and signed.get("all_signed_package_bytes_match") is True)
+    rows = {}
+    for path, provider_sha in files.items():
+        name = owners[path]
+        package = signed["packages"][name]
+        installed_pkg = cap["packages"][name]
+        _provider_require(package["version"] == installed_pkg["version"] == packages[name]
+            and installed_pkg["state"] == "INSTALLED_DB_OBSERVED_ONLY"
+            and installed_pkg["architecture"] == "amd64"
+            and cap["package_membership"][path] == "LISTED"
+            and package["archive_bytes_match_signed_catalog"] is True)
+        installed = cap["files"][path]
+        ubuntu = package["members"][path]
+        mode = MEMBERS[name][path]["mode"]
+        _provider_require(installed["state"] == "FILESYSTEM_OBSERVED_ONLY"
+            and installed["mode"] == ubuntu["mode"] == mode
+            and type(installed["owner_uid"]) is int and installed["owner_uid"] == 0
+            and type(ubuntu["uid"]) is int and type(ubuntu["gid"]) is int
+            and ubuntu["uid"] == ubuntu["gid"] == 0
+            and type(installed["size"]) is int and type(ubuntu["size"]) is int
+            and 0 < installed["size"] <= MAX_MEMBER and 0 < ubuntu["size"] <= MAX_MEMBER
+            and _provider_sha(installed["sha256"]) and _provider_sha(ubuntu["sha256"])
+            and ubuntu["prior_observed_sha256"] == provider_sha)
+        rows[path] = {
+            "package": name, "version": packages[name],
+            "provider_sha256": provider_sha, "installed_sha256": installed["sha256"],
+            "signed_ubuntu_member_sha256": ubuntu["sha256"],
+            "provider_matches_installed": provider_sha == installed["sha256"],
+            "provider_matches_ubuntu": provider_sha == ubuntu["sha256"],
+            "ubuntu_matches_installed": (ubuntu["sha256"],ubuntu["size"]) ==
+                (installed["sha256"],installed["size"]),
+        }
+    return rows
+
+
+def compare_provider_sbom(archive_path, capability_receipt, signed_receipt):
+    """Offhost comparison of the exact independently published provider SBOM.
+
+    The caller must separately authenticate receipt custody and the remote
+    publication coordinate. Even exact provider bytes matching observations do
+    not prove Ubuntu archive identity, loaded enforcement, transformation cause,
+    execution or authority. No executable launches, network, installation,
+    namespace setup, or workflow changes.
+    """
+    report = _provider_hold()
+    try:
+        files, packages, owners, json_sha = _provider_archive(archive_path)
+        rows = _provider_compare(files, packages, owners, capability_receipt, signed_receipt)
+        count = len(PROVIDER_FILE_IDS)
+        provider_matches = sum(row["provider_matches_installed"] for row in rows.values())
+        ubuntu_matches = sum(row["ubuntu_matches_installed"] for row in rows.values())
+        provider_differs = sum(not row["provider_matches_ubuntu"] for row in rows.values())
+        return {**report, "reason": "PROVIDER_PIN_RECONCILED_HOLD",
+            "provider_zip_identity_match": True, "all_provider_rows_observed": True,
+            "provider_zip_sha256": PROVIDER_SBOM_ZIP_SHA256, "provider_json_sha256": json_sha,
+            "run_id": capability_receipt["run_id"], "run_attempt": capability_receipt["run_attempt"],
+            "source_sha": capability_receipt["source_sha"], "members": rows,
+            "provider_rows_matching_installed": provider_matches,
+            "ubuntu_rows_matching_installed": ubuntu_matches,
+            "provider_rows_differing_from_ubuntu": provider_differs,
+            "all_installed_match_provider": provider_matches == count,
+            "all_installed_match_ubuntu": ubuntu_matches == count}
+    except Exception:
+        return {**report, "reason": "PROVIDER_SBOM_OR_RECEIPT_UNAVAILABLE"}
 
 
 def main(argv=None):

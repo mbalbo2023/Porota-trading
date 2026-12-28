@@ -3,7 +3,8 @@
 The reviewed upstream builder creates a flat tar of "." with exactly three
 sidecars (tag commit 9834b4e4911ca2950ff6c3b7547f09eacc006848). Header
 census first observes literal framing/style/sidecar modes; it does not guess
-a wrapper or interpret extended metadata. The separate strict inventory pass
+a wrapper. Explicit V2 observation uses the same bounded GNU L parser as the
+independently pinned V2 layout; V1 still refuses extended metadata. The separate strict inventory pass
 shares the existing archive parser, and the existing ELF parser reads only the
 bounded main-executable bytes in memory. None of these outputs is an approval.
 """
@@ -33,25 +34,35 @@ def require(ok, reason):
         raise CandidateHold(reason)
 
 
-def _header_census(reader, census):
-    """No extraction, inferred prefix or interpretation of extended records."""
+def _header_census(reader, census, layout_schema=archive.LAYOUT_SCHEMA):
+    """No extraction or inferred prefix; V2 is an explicit candidate only."""
     seen=set()
     exclusions={}
-    layout={"schema":archive.LAYOUT_SCHEMA,"asset_filename":archive.metadata.FILENAME,
+    layout={"schema":layout_schema,"asset_filename":archive.metadata.FILENAME,
             "tar_format":None,"member_path_style":None,"runtime_prefix":"","excluded_entries":exclusions}
-    while True:
+    last_raw=None
+    def read_header():
+        nonlocal last_raw
         raw=reader.read(archive.BLOCK)
         archive.require(len(raw)==archive.BLOCK,"TAR_END_MISSING")
         if raw==archive.ZERO:
-            archive._finish_tar(reader)
-            break
+            return raw
         require(census["headers_seen"]<archive.MAX_MEMBERS,"HEADER_COUNT_BOUND")
         census["headers_seen"]+=1
         form=FORMATS.get(raw[257:265])
         census["last_header_format"]=form or "OTHER"
         require(form is not None,"UNSUPPORTED_TAR_FORMAT")
+        last_raw=raw
+        return raw
+    while True:
+        raw=read_header()
+        if raw==archive.ZERO:
+            archive._finish_tar(reader)
+            break
+        form=FORMATS.get(raw[257:265])
         kind=raw[156:157]
-        if kind not in {tarfile.REGTYPE,tarfile.DIRTYPE,tarfile.SYMTYPE}:
+        longname=layout_schema==archive.LAYOUT_SCHEMA_V2 and kind==tarfile.GNUTYPE_LONGNAME
+        if not longname and kind not in {tarfile.REGTYPE,tarfile.DIRTYPE,tarfile.SYMTYPE}:
             # The archive has already matched an independently observed raw
             # digest. Report only a fixed header-type category, not its data.
             try:
@@ -71,7 +82,27 @@ def _header_census(reader, census):
         if layout["tar_format"] is None:
             layout["tar_format"],layout["member_path_style"]=form,style
         require(form==layout["tar_format"] and style==layout["member_path_style"],"MIXED_HEADER_SHAPE")
-        name,row=archive._member(raw,layout)
+        if layout_schema==archive.LAYOUT_SCHEMA_V2:
+            require(form=="GNU_BASIC" and style=="DOT_PREFIXED","V2_LAYOUT_SHAPE")
+            if longname:
+                census["gnu_longname_records"]=census.get("gnu_longname_records",0)+1
+        try:
+            name,row=archive._logical_member(reader,raw,layout,read_header)
+        except archive.ArchiveHold as exc:
+            if str(exc)=="CONTROL_CP311_ARCHIVE_TAR_DIR" and last_raw[156:157]==tarfile.DIRTYPE:
+                # _member already verified framing, checksum, type, metadata
+                # and path before reaching its directory predicate. Record
+                # only the exact failing predicate inputs/classes, never the
+                # path, link value or payload. Do not admit the member.
+                item=tarfile.TarInfo.frombuf(last_raw,"ascii","strict")
+                census["directory_rejection"]={
+                    "header_ordinal":census["headers_seen"],
+                    "mode":item.mode if 0<=item.mode<=0o7777 else None,
+                    "mode_allowed":root._mode(archive._normalized_mode(item.mode,True,layout),True),
+                    "size_zero":item.size==0,
+                    "link_empty":item.linkname=="",
+                }
+            raise
         require(name not in seen,"HEADER_DUPLICATE")
         seen.add(name)
         if name=="" or name in archive.FLAT_SIDECARS:
@@ -121,7 +152,8 @@ def _dynamic_profile(binary):
             "candidate_absolute_prefix":next(iter(prefixes),None),"dynamic_linkage":"NO_VERIFICADO"}
 
 
-def observe_candidate_archive(*,asset_path,expected_asset_sha256,expected_asset_size):
+def observe_candidate_archive(*,asset_path,expected_asset_sha256,expected_asset_size,
+                              candidate_layout_schema=archive.LAYOUT_SCHEMA):
     """Return only bounded sanitized observations, never archive/member bytes."""
     census={"headers_seen":0,"complete":False,"observed_sidecars":{}}
     result={"schema":SCHEMA,"status":"BLOQUEADO","stage":"HEADER_CENSUS","header_census":census,
@@ -132,7 +164,10 @@ def observe_candidate_archive(*,asset_path,expected_asset_sha256,expected_asset_
     args={"asset_path":asset_path,"expected_asset_sha256":expected_asset_sha256,
           "expected_asset_size":expected_asset_size}
     try:
-        layout,expanded=archive._scan_pinned_archive(**args,scanner=lambda reader:_header_census(reader,census))
+        require(candidate_layout_schema in {archive.LAYOUT_SCHEMA,archive.LAYOUT_SCHEMA_V2},"UNSUPPORTED_LAYOUT_SCHEMA")
+        if candidate_layout_schema==archive.LAYOUT_SCHEMA_V2:
+            result["requested_layout_schema"]=candidate_layout_schema
+        layout,expanded=archive._scan_pinned_archive(**args,scanner=lambda reader:_header_census(reader,census,candidate_layout_schema))
         raw_layout=archive._canonical(layout)
         layout_sha=archive._digest(raw_layout)
         layout=archive._layout(raw_layout,layout_sha)

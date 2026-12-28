@@ -3088,22 +3088,22 @@
   },
   "source_hold_hosted_toolchain_measurement_revision_20261227": {
     "automatic_go": false,
-    "current_ci_sha256": "77a0df6afb8b24e2ad4a83325c7b9f28c088bcd511e7c3bbd27c70114d9fe0de",
+    "current_ci_sha256": "dbccc83decc1dcf1c07e49e44b1a78f81b1f5048ecd4a2f001a8c6e633a46ad1",
     "files_sha256": {
       ".github/requirements-control-ci-cp311-proposed.lock": "672aeda74e3fc5ea3c02ce85f1648718f89978efe036db70b479b1a4a52a4e24",
       "scripts/rc6_control_ci_wheel_acquisition.py": "c855c125cdf018c8f16a33dbc32295578df55a880ed394e4f8166755603e2efa",
       "scripts/rc6_control_ci_wheelhouse.py": "0352204b9713a3134afd7b3c0a3e1ea2ae5aac145e2e3cc8bce973a5be86eac0",
       "scripts/rc6_control_python_root.py": "34945f340aac97fc06214fef3b01d4773b76c9e3ac32dbf8724dc1d55a4b8ac8",
-      "scripts/rc6_cp311_archive_inventory.py": "91c05aae128a04d6e33fbbc176d14a3ed9e14fd247f622619e7ea42cd769caa1",
-      "scripts/rc6_cp311_archive_observation.py": "d5138c492923b9ca96461e4aec7285a7640a549780311dd917e5077b2fd2d980",
-      "scripts/rc6_cp311_public_observation.py": "fdde827c05c0933ee5942e1fa0edba47ad64c7aa4fd2e66276138a535c0bd195",
+      "scripts/rc6_cp311_archive_inventory.py": "df82580cf6911fbf05df6156bb4546481fbe15c7fc4b69014f55eca60c011281",
+      "scripts/rc6_cp311_archive_observation.py": "ec831e3208cb0b58d7bc46c03af798888b2ef863f7c4289658871c333c49efdc",
+      "scripts/rc6_cp311_public_observation.py": "6e6f0423f4211e1af344aed91570dd1ec3198175f2bfe857d28054aaf9d55e31",
       "scripts/rc6_cp311_release_asset_metadata.py": "bb0aab0d9c28d5721a17f88f6b12b430a03b5868977167ab4a3942cc4054b5b0",
       "scripts/rc6_hosted_toolchain_measurement.py": "f6765007fe54da3c74c03a1446f074ecea6a0f93e4c787323c18048cf4d73986",
       "scripts/rc6_r163_trusted_postrun_byte_audit.py": "105fa842effe76830e5d6784aba9c67fadee4fcff196c99203650b3ec6215ab4",
       "scripts/rc6_resolute_signed_toolchain_observation.py": "ad5c03841ff05386d708e1e11b28f9a7c518d5e1920d6d5047fefc7e56c2108c",
       "scripts/rc6_runner_apparmor_observation.py": "a5a3fc0555bf0405e8486927ee6a74d8fd105acb9f28d6e1d59c6176d36c234b",
       "scripts/rc6_runner_resolute_observation.py": "f9d2950dd514f5a82bb9939e1f7fea3ad39c1d2e4e5eb7d9a5c6b1132a52499d",
-      "tests/test_rc6_cp311_public_observation.py": "9876cfc2bd0e4eef18f36893ecfd6df572c63f835be722fb0f294c733a32d7ac",
+      "tests/test_rc6_cp311_public_observation.py": "877dbbc96dd63284e59a1f45ed3c008fef7c3fcb00b5a8f8f9db26915179b011",
       "tests/test_rc6_cp311_release_asset_metadata.py": "649044d1a373a3d91a6a9157864beb70ed1b8afefbe622263ce4e15c6beb2ac6",
       "tests/test_rc6_hosted_toolchain_measurement.py": "22d0453f059869841c91de13daa772afd82b3947a11814b663f160c8c35c43d7",
       "tests/test_rc6_main_ci_scope.py": "62b3a9ab64280b800859631169fe79acb6994343a68199594e7458bb670b7517",
@@ -3123,5 +3123,61 @@
     "current_sha256": "f00b69c972bf1cb19d80fce6ff163bf62360ca991cee4c942bed56bd01d0cd39",
     "automatic_go": false,
     "release_authority": false
+  },
+  "source_hold_p0ab_source_revision_20261228": {
+    "schema": "rc6.hold-p0ab-source-revision.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "automatic_go": false,
+    "release_authority": false,
+    "hosted": {
+      "previous_revision_sha256": "01dd7d705d4349825e026732ecb86f054612a1cdf6bc13091e9ea6fb14585fae",
+      "previous_sha256": {
+        "scripts/rc6_control_cp311_launch.py": "1a91f4864ed1104afb355b4e0b8aacd47007a2e26bf1da0792a68c6640362c7e",
+        "scripts/rc6_control_partition_namespace.py": "13a42d01aa6c243d0cf237ff134fd6511cb31604056edbe095862c31dd286704",
+        "tests/test_rc6_control_partition_runner.py": "18b15e055c83e7847c32f72acf246663f35b01e8bc8b395d23e071a0773a8ab1"
+      },
+      "current_sha256": {
+        "scripts/rc6_control_cp311_launch.py": "7b6224ea151fa363c30ddb4799e34566ef2e81060fe664b831938c01d478bb5a",
+        "scripts/rc6_control_partition_namespace.py": "261b0b29687c4c9aae9974182f2f27e5d025688e5d59d18906499b47f82091d5",
+        "tests/test_rc6_control_partition_runner.py": "6753e3c6d1b41b3a7aae59724f938ef52cfd66e188ae0af1b3e31e8e50232de8"
+      }
+    },
+    "measurement": {
+      "previous_revision_sha256": "1431bd83f340b87ce1a00cefa8597a1ebdaf8bdf56de9b6cead640e9b8cbaa35",
+      "previous_sha256": {
+        "scripts/rc6_resolute_signed_toolchain_observation.py": "ad5c03841ff05386d708e1e11b28f9a7c518d5e1920d6d5047fefc7e56c2108c",
+        "tests/test_rc6_resolute_signed_toolchain_observation.py": "5e38632955a682d583670e87501a81f517f1b65066e269b16a90ea970d540543"
+      },
+      "current_sha256": {
+        "scripts/rc6_resolute_signed_toolchain_observation.py": "e7e5ea23cff6c85bc3ed7c933a70b6046fe421419800ee6d2839eae3a82a59a3",
+        "tests/test_rc6_resolute_signed_toolchain_observation.py": "310c10dc73b0d1373e6dc3735115d1bc009c31a4f24efd3c84daec585626bc11"
+      }
+    }
+  },
+  "source_hold_new_key_probe_revision_20261228": {
+    "schema": "rc6.hold-new-production-key-probe-extension.v1",
+    "role": "NEW_PRODUCTION_KEY_READ_ONLY_PROBE_HOLD",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "automatic_go": false,
+    "release_authority": false,
+    "rotation_authority": false,
+    "mutation_authority": false,
+    "previous_hosted_revision_sha256": "01dd7d705d4349825e026732ecb86f054612a1cdf6bc13091e9ea6fb14585fae",
+    "previous_catalog_test_sha256": "f301d4fed1e45023f01525fa3c754b599335fa1538a0a69631a21ee9178564b2",
+    "current_catalog_test_sha256": "a140c2b44c941c1c8c4bea7ae21039d5e673bf6b01e31a4ce742d90e8a1354e3",
+    "files_sha256": {
+      ".github/workflows/rc6-security-new-key-probe-readonly.yml": "e219e676f513f898f0bfc74e08f799dfb318a6b4709ab690bb425550c67add76",
+      "scripts/rc6_rotation_new_environment_probe.py": "0230e10eee3eb6e9144f1cbecbcb1b8e2998a3ff12a4f6ec5c2e483b792f27c3",
+      "tests/test_rc6_rotation_new_environment_probe.py": "5a72c891b9877e4bc82a28e7f8b41b5e7764ce22d383649206a27183f75e0ea5",
+      "scripts/porota_actions_host.py": "d54df147f526db74c1be11b923d35b5bf8a198be7d1e5d4f82f47dfa3c0e5606",
+      "scripts/rc6_droplet_identity_guard.py": "b5be41ce88e21f9b11c2d130385a148159c90609ca8a58dd71b320926bfa0ccc",
+      "scripts/rc6_rotation_guest_inventory.py": "9133b7ae1e8379fcd9aea6375363beaf439980e399c81be3a78ca59be0274af9",
+      "scripts/rc6_rotation_local_binding.py": "933382114f559c7350492f3951bd18ed6280c2f677426347a6cf596042477383",
+      "scripts/rc6_rotation_metadata_observer.py": "b3d4d90c8e71a981153c383352c9faaa7b4d01f3e4871dd3170a7da394909085",
+      "scripts/rc6_rotation_security_precheck.py": "66ca73bd16234ae002fc78d78f1381858a99d9f10e46c49b12d9c70265971009",
+      "scripts/rc6_host_credential_rotation.py": "3aad1543bb200b14c5baffe87a282d09db73650511c4b7027f09f0f88d0c13a9",
+      "scripts/rc6_genesis_launcher_authority.py": "488942e92b6ce85c4547891d614dab6f3eefaa9bc0dbdad79ab1ff4122eebe7b",
+      "ops/policy/rc6-rotation-provider-pin-v1.json": "3cbfe4606d701f20fd6ca95cb635e9680aee4f53e0703bb4b2aa6f8eafe4cefe"
+    }
   }
 }

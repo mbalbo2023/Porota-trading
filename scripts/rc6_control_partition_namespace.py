@@ -107,9 +107,18 @@ def _runtime_mounts(launch_profile=None):
                 and path.stat().st_uid == os.getuid() and stat.S_IMODE(path.stat().st_mode) == 0o700
                 and {entry.name for entry in path.iterdir()} == {'python','site'},
                 'CONTROL_NAMESPACE_CP311_ROOT_UNVERIFIED')
-        require(not any(_overlap(path, mounted) for mounted in system),
+        compiled_prefix = launch_profile.python_prefix
+        require(compiled_prefix == cp311_launch.COMPILED_PREFIX
+                and not any(_overlap(candidate,mounted)
+                            for candidate in (path,compiled_prefix) for mounted in system)
+                and not _overlap(path,compiled_prefix),
                 'CONTROL_NAMESPACE_RUNTIME_OVERLAPS_SYSTEM')
-        return system + [path], options + ['--ro-bind',str(path),str(path)]
+        # The ELF objects' RUNPATH uses this build prefix. Bind only exact
+        # private, previously checked Python bytes, never the host /opt tree.
+        # Treat source AND alias target as occupied for all later mounts.
+        return system + [path,compiled_prefix], options + [
+            '--ro-bind',str(path),str(path),
+            '--ro-bind',str(launch_profile.python_source),str(compiled_prefix)]
     runtime = []
     for prefix in (sys.base_prefix, sys.prefix):
         path = Path(prefix)
@@ -132,6 +141,12 @@ def _runtime_mounts(launch_profile=None):
 def command(*, pins, root, plugin_files, writable, python_code, args, env, launch_profile=None):
     verify_tools(pins)
     system, mounts = (_runtime_mounts() if launch_profile is None else _runtime_mounts(launch_profile))
+    if launch_profile is not None:
+        # Dynamic loader env must be denied before launching native code.
+        require(type(env) is dict and all(type(key) is str
+                    and not key.startswith(("LD_","DYLD_","PYTHON","PIP_","CONDA_"))
+                    and key not in ("VIRTUAL_ENV","__PYVENV_LAUNCHER__") for key in env),
+                'CONTROL_NAMESPACE_CP311_AMBIENT_ENV')
     paths = [root, *plugin_files, *writable]
     for i, path in enumerate(paths):
         require(path.is_absolute() and path.resolve(strict=True) == path

@@ -358,6 +358,7 @@ def _cp311_fake_root(tmp_path):
     executable.write_bytes(b"not an executable, synthetic fixture only")
     executable.chmod(0o700)
     (root/"python/lib/python3.11/lib-dynload").mkdir(parents=True)
+    (root/"python/lib/libpython3.11.so.1.0").write_bytes(b"synthetic libpython, never execute")
     (root/"site").mkdir()
     for name in ("pytest","_pytest"):
         directory=root/"site"/name
@@ -376,7 +377,14 @@ def test_cp311_launch_profile_composes_exact_existing_guard_and_bootstrap(tmp_pa
     argv=profile.python_argv(namespace_check=namespace.CHECK,runner_bootstrap=runner._BOOTSTRAP,
                              parent_namespace_json=parent,runner_args=args)
     assert profile.readonly_root == root
-    assert argv[:5]==[str(root/"python/bin/python3.11"),"-I","-S","-B","-c"]
+    assert profile.python_source == root/"python"
+    assert profile.libpython_sha256 == digest(profile.private_libpython.read_bytes())
+    profile.private_libpython.write_bytes(b"tampered synthetic library")
+    with pytest.raises(launch.LaunchHold,match="LIBPYTHON_SOURCE_DRIFT"):
+        profile.python_argv(namespace_check=namespace.CHECK,runner_bootstrap=runner._BOOTSTRAP,
+                            parent_namespace_json=parent,runner_args=args)
+    profile.private_libpython.write_bytes(b"synthetic libpython, never execute")
+    assert argv[:5]==["/opt/hostedtoolcache/Python/3.11.18/x64/bin/python3.11","-I","-S","-B","-c"]
     code=argv[5]
     assert code==profile.startup_guard+namespace.CHECK+profile.overlay_guard+runner._BOOTSTRAP
     assert argv[6:]==[parent,*args]
@@ -392,10 +400,31 @@ def test_cp311_launch_profile_composes_exact_existing_guard_and_bootstrap(tmp_pa
         launch.CP311LaunchProfile(root,"a"*64)
 
 
+@pytest.mark.parametrize("defect",["missing","symlink","writable","hardlink"])
+def test_cp311_launch_profile_rejects_unsafe_private_library(tmp_path, defect):
+    from scripts import rc6_control_cp311_launch as launch
+    import os
+    root=_cp311_fake_root(tmp_path)
+    library=root/"python/lib/libpython3.11.so.1.0"
+    if defect=="missing":
+        library.unlink()
+    elif defect=="symlink":
+        library.unlink()
+        library.symlink_to("/usr/lib/libpython3.11.so.1.0")
+    elif defect=="writable":
+        library.chmod(0o666)
+    elif defect=="hardlink":
+        os.link(library,library.parent/"other.so")
+    with pytest.raises(launch.LaunchHold):
+        launch.CP311LaunchProfile(root,"a"*64)
+
+
 def _fake_cp311_bootstrap(profile, defect=None):
     """Execute trusted guard text only, with fake modules and local dummy paths."""
     import builtins
     import os
+    import io
+    import hashlib
     from types import SimpleNamespace as NS
     prefix=str(profile.python_prefix)
     overlay=str(profile.site_overlay)
@@ -407,8 +436,30 @@ def _fake_cp311_bootstrap(profile, defect=None):
     from collections import namedtuple
     Version=namedtuple("Version","major minor micro releaselevel serial")
     fake_sys.version_info=Version(3,11,18,"final",0)
+    library=str(profile.mapped_libpython)
+    private_library=str(profile.private_libpython)
+    info=os.stat(private_library)
+    def fake_stat(path,**kwargs):
+        if path == library and defect=="inode_alias":
+            return NS(st_dev=info.st_dev,st_ino=info.st_ino+1,st_size=info.st_size,
+                      st_mtime_ns=info.st_mtime_ns,st_ctime_ns=info.st_ctime_ns)
+        return os.stat(private_library if path==library else path,**kwargs)
     fake_os=NS(path=os.path,statvfs=lambda path:NS(f_flag=os.ST_RDONLY),ST_RDONLY=os.ST_RDONLY,
-               environ={"PYTEST_DISABLE_PLUGIN_AUTOLOAD":"1"})
+               environ={"PYTEST_DISABLE_PLUGIN_AUTOLOAD":"1"},stat=fake_stat,fstat=os.fstat,
+               major=os.major,minor=os.minor)
+    maps=f"7f00-7f10 r-xp 00000000 {os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x} {info.st_ino} {library}\n".encode()
+    if defect=="missing_mapping":maps=b"7f00-7f10 r-xp 00000000 00:00 0 [vdso]\n"
+    if defect=="ambient_mapping":maps=maps.replace(library.encode(),b"/usr/lib/libpython3.11.so.1.0")
+    if defect=="deleted_mapping":maps=maps.rstrip()+b" (deleted)\n"
+    if defect=="duplicate_ambient_mapping":maps+=maps.replace(library.encode(),b"/usr/lib/libpython3.11.so.1.0")
+    if defect=="wrong_mapping_inode":maps=maps.replace(str(info.st_ino).encode(),str(info.st_ino+1).encode())
+    if defect=="wrong_mapping_device":maps=maps.replace(f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}".encode(),b"fe:ff")
+    if defect=="mapping_bound":maps=b"x"*(2*1024*1024+1)
+    if defect=="lib_digest":profile.private_libpython.write_bytes(b"synthetic changed library bytes")
+    def fake_open(path,*args,**kwargs):
+        if path=="/proc/self/maps":
+            return io.BytesIO(maps)
+        return builtins.open(private_library if path==library else path,*args,**kwargs)
     fake_config=NS(get_platform=lambda:"linux-x86_64",get_config_var=lambda key:{
         "SOABI":"cpython-311-x86_64-linux-gnu","EXT_SUFFIX":".cpython-311-x86_64-linux-gnu.so",
         "MULTIARCH":"x86_64-linux-gnu"}.get(key))
@@ -423,11 +474,11 @@ def _fake_cp311_bootstrap(profile, defect=None):
     if defect=="ambient_pytest":fake_pytest.__file__="/usr/lib/python3.11/site-packages/pytest/__init__.py"
     if defect=="wrong_abi":fake_config.get_config_var=lambda key:"wrong"
     if defect=="python_env":fake_os.environ["PYTHONPATH"]="/tmp/untrusted"
-    modules={"sys":fake_sys,"os":fake_os,"sysconfig":fake_config,"pytest":fake_pytest,"_pytest":fake_internal}
+    modules={"sys":fake_sys,"os":fake_os,"sysconfig":fake_config,"hashlib":NS(sha256=hashlib.sha256),"pytest":fake_pytest,"_pytest":fake_internal}
     def fake_import(name,*args,**kwargs):
         fake_sys.modules[name]=modules[name]
         return modules[name]
-    state={"__builtins__":{**vars(builtins),"__import__":fake_import}}
+    state={"__builtins__":{**vars(builtins),"__import__":fake_import,"open":fake_open}}
     exec(compile(profile.startup_guard,"<synthetic-startup>","exec"),state)
     # The real integration must execute namespace.CHECK here. No namespace
     # probe or executable is launched by this synthetic guard fixture.
@@ -436,13 +487,18 @@ def _fake_cp311_bootstrap(profile, defect=None):
 
 
 @pytest.mark.parametrize("defect",[None,"version","site_enabled","ambient_path","wrong_prefix","ambient_import",
-                                    "runtime_writable","ambient_pytest","wrong_abi","python_env"])
+                                    "runtime_writable","ambient_pytest","wrong_abi","python_env",
+                                    "missing_mapping","ambient_mapping","deleted_mapping","duplicate_ambient_mapping",
+                                    "wrong_mapping_inode","wrong_mapping_device","mapping_bound","inode_alias","lib_digest"])
 def test_cp311_launch_binding_guard_rejects_ambient_imports_and_writable_runtime(tmp_path, defect):
     from scripts import rc6_control_cp311_launch as launch
     profile=launch.CP311LaunchProfile(_cp311_fake_root(tmp_path),"a"*64)
     if defect:
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as error:
             _fake_cp311_bootstrap(profile,defect)
+        if defect in {"missing_mapping","ambient_mapping","deleted_mapping","duplicate_ambient_mapping",
+                      "wrong_mapping_inode","wrong_mapping_device","mapping_bound","inode_alias","lib_digest"}:
+            assert error.value.code==90
     else:
         state=_fake_cp311_bootstrap(profile)
         assert state.path==[*profile.stdlib_paths,str(profile.site_overlay)]

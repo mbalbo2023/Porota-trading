@@ -290,3 +290,193 @@ def test_unmodified_control_crypto_pin():
     else:
         with pytest.raises(v1.EnvelopeHold, match='CRYPTO_VERSION_UNVERIFIED'):
             v1._crypto_version()
+
+
+# V2 tests deliberately construct independent synthetic anchor bytes rather
+# than trusting the envelope implementation's own context or receipt helpers.
+@pytest.fixture
+def edge_specimen(specimen):
+    old, key, files = specimen
+    args = {k: old[k] for k in ('plan', 'expected', 'trusted_plan_sha256')}
+    args['expected'] = {**args['expected'], 'run_attempt': 1}
+    args.update(edge='COLLECTOR_TO_CUSTODIAN', collection_origin_job_id=111,
+                sender_job_id=111, expected_recipient_public_sha256=sha(public(key)))
+    return args, key, files
+
+
+def edge_context(args, phase):
+    source, tree = ((dual.HISTORY, dual.HISTORY_TREE) if phase == 'HISTORICAL' else
+                    (args['expected']['candidate_sha'], args['expected']['candidate_tree_sha']))
+    roles = {'COLLECTOR_TO_CUSTODIAN': ('COLLECTOR', 'CUSTODIAN'),
+             'CUSTODIAN_TO_EXECUTOR': ('CUSTODIAN', 'EXECUTOR')}
+    sender, recipient = roles[args['edge']]
+    return {'schema': 'rc6.control.collection-edge-context.v2', 'identity': args['expected'],
+            'phase': phase, 'edge': args['edge'], 'sender_role': sender, 'recipient_role': recipient,
+            'collection_origin_job_id': args['collection_origin_job_id'], 'sender_job_id': args['sender_job_id'],
+            'source_sha': source, 'source_tree_sha': tree, 'plan_sha256': args['trusted_plan_sha256'],
+            'scope_sha256': dual._scope_digest(args['plan'], phase),
+            'recipient_public_sha256': args['expected_recipient_public_sha256']}
+
+
+def edge_context_pins(args, phase):
+    raw = canonical(edge_context(args, phase))
+    return {'context_anchor_bytes': raw, 'expected_context_anchor_sha256': sha(raw)}
+
+
+def edge_seal(specimen, phase='CURRENT', **overrides):
+    args, key, files = specimen
+    return collection.seal_collection_edge(**{**args, 'phase': phase, **edge_context_pins(args, phase),
+                                              'files': files[phase], 'recipient_public_key': public(key),
+                                              'ephemeral_private_key': X25519PrivateKey.generate(), **overrides})
+
+
+def edge_receipt(args, phase, raw, data, recipient_job_id):
+    ctx = edge_context(args, phase)
+    return {'schema': 'rc6.control.collection-edge-custody.v2',
+            'context_anchor_sha256': edge_context_pins(args, phase)['expected_context_anchor_sha256'],
+            'edge': ctx['edge'], 'sender_role': ctx['sender_role'], 'recipient_role': ctx['recipient_role'],
+            'collection_origin_job_id': ctx['collection_origin_job_id'], 'sender_job_id': ctx['sender_job_id'],
+            'recipient_job_id': recipient_job_id, 'artifact_id': 987, 'artifact_sha256': 'c'*64,
+            'envelope_sha256': sha(raw), 'envelope_size': len(raw),
+            'collected_sha256': sha(data), 'collected_size': len(data)}
+
+
+def edge_receipt_pins(args, phase, raw, data, recipient_job_id):
+    row = edge_receipt(args, phase, raw, data, recipient_job_id)
+    anchor = canonical(row)
+    return {'custody_anchor_bytes': anchor, 'expected_custody_anchor_sha256': sha(anchor),
+            'expected_artifact_id': row['artifact_id'], 'expected_artifact_sha256': row['artifact_sha256'],
+            'expected_collected_sha256': row['collected_sha256'], 'expected_recipient_job_id': recipient_job_id}
+
+
+def edge_open(specimen, raw, phase='CURRENT', recipient_job_id=222, **overrides):
+    args, key, files = specimen
+    return collection.open_collection_edge(**{**args, 'phase': phase, **edge_context_pins(args, phase),
+            **edge_receipt_pins(args, phase, raw, files[phase]['collected.json'], recipient_job_id),
+            'envelope_bytes': raw, 'recipient_private_key': key, **overrides})
+
+
+@pytest.mark.parametrize('phase', ['HISTORICAL', 'CURRENT'])
+def test_v2_role_stable_roundtrip_both_edges_without_future_job_id(edge_specimen, phase):
+    args, _, files = edge_specimen
+    first = edge_seal(edge_specimen, phase)
+    assert first.startswith(collection.EDGE_MAGIC) and not first.startswith(collection.MAGIC)
+    assert b'test_private' not in first
+    context_bytes = canonical(edge_context(args, phase))
+    assert collection.collection_edge_context_bytes(**args, phase=phase) == context_bytes
+    assert 'recipient_job_id' not in json.loads(context_bytes)
+    # Recipient ID becomes known only on open from independent actual custody.
+    assert edge_open(edge_specimen, first, phase, recipient_job_id=222) == files[phase]
+    new_key = X25519PrivateKey.generate()
+    next_args = {**args, 'edge': 'CUSTODIAN_TO_EXECUTOR', 'sender_job_id': 222,
+                 'expected_recipient_public_sha256': sha(public(new_key))}
+    next_specimen = (next_args, new_key, files)
+    second = edge_seal(next_specimen, phase)
+    assert edge_open(next_specimen, second, phase, recipient_job_id=333) == files[phase]
+
+
+def test_v2_wrong_fabricated_recipient_id_fails_despite_matching_anchor_hash(edge_specimen):
+    args, _, files = edge_specimen
+    raw = edge_seal(edge_specimen)
+    row = {**edge_receipt(args, 'CURRENT', raw, files['CURRENT']['collected.json'], 222),
+           'recipient_job_id': 444}
+    anchor = canonical(row)
+    with pytest.raises(v1.EnvelopeHold, match='EDGE_CUSTODY'):
+        edge_open(edge_specimen, raw, custody_anchor_bytes=anchor, expected_custody_anchor_sha256=sha(anchor))
+    # A future recipient ID cannot be inserted into the seal context (or set
+    # to zero/placeholder); it simply does not belong in the V2 schema.
+    anchor = canonical({**edge_context(args, 'CURRENT'), 'recipient_job_id': 0})
+    with pytest.raises(v1.EnvelopeHold, match='EDGE_CONTEXT_ANCHOR'):
+        edge_seal(edge_specimen, context_anchor_bytes=anchor, expected_context_anchor_sha256=sha(anchor))
+
+
+@pytest.mark.parametrize('role,origin,sender,recipient', [
+    ('COLLECTOR_TO_CUSTODIAN', 111, 111, 111), ('COLLECTOR_TO_CUSTODIAN', 111, 111, True),
+    ('COLLECTOR_TO_CUSTODIAN', 111, 111, 0), ('CUSTODIAN_TO_EXECUTOR', 111, 222, 111),
+    ('CUSTODIAN_TO_EXECUTOR', 111, 222, 222), ('CUSTODIAN_TO_EXECUTOR', 111, 222, 2**63),
+])
+def test_v2_actual_recipient_must_be_distinct_live_numeric_role(edge_specimen, role, origin, sender, recipient):
+    args, key, files = edge_specimen
+    moved = ({**args, 'edge': role, 'collection_origin_job_id': origin, 'sender_job_id': sender}, key, files)
+    raw = edge_seal(moved)
+    with pytest.raises(v1.EnvelopeHold, match='EDGE_RECIPIENT_JOB_ID'):
+        edge_open(moved, raw, recipient_job_id=recipient)
+
+
+@pytest.mark.parametrize('change', [{'sender_job_id': True}, {'sender_job_id': 0},
+                                    {'sender_job_id': 112}, {'collection_origin_job_id': 0},
+                                    {'collection_origin_job_id': 222}, {'edge': 'EXECUTOR_TO_ISSUER'}])
+def test_v2_reject_impossible_or_unknown_sender_edge(edge_specimen, change):
+    args, key, files = edge_specimen
+    # Generate original valid descriptor; pass only changed arguments so a
+    # bad role fails even before independently pinned context is consulted.
+    with pytest.raises(v1.EnvelopeHold, match='EDGE_(JOB|ROLE)'):
+        edge_seal(edge_specimen, **change)
+    with pytest.raises(v1.EnvelopeHold, match='EDGE_JOB'):
+        edge_seal(edge_specimen, edge='CUSTODIAN_TO_EXECUTOR', sender_job_id=111)
+
+
+def test_v2_edge_phase_attempt_and_source_replay_is_rejected(edge_specimen):
+    args, key, files = edge_specimen
+    raw = edge_seal(edge_specimen)
+    # Use same key intentionally; reject moved ciphertext by context, not key difference.
+    cross = ({**args, 'edge': 'CUSTODIAN_TO_EXECUTOR', 'sender_job_id': 222}, key, files)
+    with pytest.raises(v1.EnvelopeHold):
+        edge_open(cross, raw, recipient_job_id=333)
+    with pytest.raises(v1.EnvelopeHold):
+        edge_open(edge_specimen, raw, 'HISTORICAL')
+    changed = ({**args, 'expected': {**args['expected'], 'run_attempt': 2}}, key, files)
+    with pytest.raises(v1.EnvelopeHold, match='EDGE_FIRST_ATTEMPT'):
+        edge_seal(changed)
+    for identity in ({'run_id': 913}, {'candidate_sha': 'd'*40}, {'candidate_tree_sha': 'e'*40}):
+        moved = ({**args, 'expected': {**args['expected'], **identity}}, key, files)
+        with pytest.raises(v1.EnvelopeHold):
+            edge_open(moved, raw)
+
+
+@pytest.mark.parametrize('field,value', [('collection_origin_job_id', 777), ('sender_job_id', 555),
+     ('sender_role', 'CUSTODIAN'), ('recipient_role', 'EXECUTOR'), ('edge', 'CUSTODIAN_TO_EXECUTOR'),
+     ('artifact_id', 988), ('artifact_sha256', 'd'*64), ('envelope_sha256', 'e'*64),
+     ('envelope_size', 1), ('collected_sha256', 'd'*64), ('collected_size', 1)])
+def test_v2_custody_exact_role_container_payload_pins(edge_specimen, field, value):
+    args, _, files = edge_specimen
+    raw = edge_seal(edge_specimen)
+    anchor = canonical({**edge_receipt(args, 'CURRENT', raw, files['CURRENT']['collected.json'], 222), field: value})
+    with pytest.raises(v1.EnvelopeHold):
+        edge_open(edge_specimen, raw, custody_anchor_bytes=anchor, expected_custody_anchor_sha256=sha(anchor))
+
+
+def test_v2_context_custody_wire_protocol_and_public_encryption_do_not_prove_authority(edge_specimen, specimen):
+    args, key, files = edge_specimen
+    raw = edge_seal(edge_specimen)
+    anchor = edge_receipt(args, 'CURRENT', raw, files['CURRENT']['collected.json'], 222)
+    for bad in (canonical({**anchor, 'trusted_provenance': True}), json.dumps(anchor).encode(),
+                canonical(anchor)[:-1] + b',"recipient_job_id":222}'):
+        with pytest.raises(v1.EnvelopeHold):
+            edge_open(edge_specimen, raw, custody_anchor_bytes=bad, expected_custody_anchor_sha256=sha(bad))
+    for changes in ({'expected_context_anchor_sha256': 'd'*64}, {'expected_custody_anchor_sha256': 'd'*64},
+                    {'recipient_private_key': X25519PrivateKey.generate()}, {'expected_artifact_id': 988},
+                    {'expected_artifact_sha256': 'd'*64}):
+        with pytest.raises(v1.EnvelopeHold):
+            edge_open(edge_specimen, raw, **changes)
+    with pytest.raises(v1.EnvelopeHold):
+        open_collection(specimen, raw)
+    with pytest.raises(v1.EnvelopeHold):
+        edge_open(edge_specimen, seal(specimen))
+    # A separate key-holder can encrypt arbitrary in-scope content, so a
+    # matching independent collected digest is still mandatory.
+    forged = canonical(shards.manifest(args['expected']['candidate_sha'], args['expected']['candidate_tree_sha'],
+                                      ['tests/test_current.py::test_forged']))
+    forged_raw = edge_seal(edge_specimen, files={'collected.json': forged})
+    with pytest.raises(v1.EnvelopeHold):
+        edge_open(edge_specimen, forged_raw)
+    # Same-context duplicate proof is explicitly NOT provided by decryption.
+    assert edge_open(edge_specimen, raw) == edge_open(edge_specimen, raw) == files['CURRENT']
+
+
+@pytest.mark.parametrize('offset', [0, 8, 40, -1])
+def test_v2_ciphertext_mutation_fails_even_with_recomputed_external_envelope_pin(edge_specimen, offset):
+    raw = bytearray(edge_seal(edge_specimen))
+    raw[offset] ^= 1
+    with pytest.raises(v1.EnvelopeHold):
+        edge_open(edge_specimen, bytes(raw))

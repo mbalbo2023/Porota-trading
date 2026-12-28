@@ -26,6 +26,7 @@ import urllib.request
 
 from scripts import rc6_cp311_release_asset_metadata as metadata
 from scripts import rc6_cp311_archive_observation as archive_observation
+from scripts import rc6_cp311_archive_inventory as archive_inventory
 from scripts import rc6_hosted_toolchain_measurement as measurement
 from scripts import rc6_runner_apparmor_observation as runner_capability
 
@@ -47,7 +48,7 @@ CDN_PATHS = {
 }
 REASONS = {"CONTEXT", "PRIVATE_SCRATCH", "DEADLINE", "HTTP_IDENTITY", "METADATA_BOUND",
            "METADATA_IDENTITY", "METADATA_RECHECK", "REDIRECT", "DOWNLOAD_BOUND", "DOWNLOAD_DIGEST",
-           "PRIVATE_FILE", "ARCHIVE_PRIOR_PIN", "UNAVAILABLE", "AUTH_METADATA_TOKEN",
+           "PRIVATE_FILE", "ARCHIVE_PRIOR_PIN", "ARCHIVE_LAYOUT_SCOPE", "UNAVAILABLE", "AUTH_METADATA_TOKEN",
            "AUTH_METADATA_CONTEXT", "AUTH_METADATA_SCOPE"}
 
 
@@ -300,7 +301,7 @@ def _download(opener, path, pin):
         return _stream(response, url, path, size=pin["size"], digest=pin["digest"], stage=stage)
 
 
-def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=False,
+def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=False, archive_layout_v2=False,
                                _metadata_authorization=None):
     """Read public HTTPS metadata and one exact asset; never qualifies CP311.
 
@@ -311,6 +312,7 @@ def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=F
     """
     synthetic = opener is not None
     try:
+        require(type(archive_layout_v2) is bool and (not archive_layout_v2 or inspect_archive), "ARCHIVE_LAYOUT_SCOPE")
         parent = Path(private_parent).absolute()
         info = parent.lstat()
         require(parent.resolve(strict=True) == parent and stat.S_ISDIR(info.st_mode)
@@ -362,7 +364,8 @@ def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=F
                 # metadata observations and sealed byte match.
                 extra["archive_observation"] = archive_observation.observe_candidate_archive(
                     asset_path=path, expected_asset_sha256=ARCHIVE_OBSERVATION_PIN[3][7:],
-                    expected_asset_size=ARCHIVE_OBSERVATION_PIN[2])
+                    expected_asset_size=ARCHIVE_OBSERVATION_PIN[2],
+                    **({"candidate_layout_schema": archive_inventory.LAYOUT_SCHEMA_V2} if archive_layout_v2 else {}))
         return {**matched, **downloaded, **extra, "schema": SCHEMA,
                 "status": ("SYNTHETIC_CP311_PUBLIC_BYTE_MATCH_ONLY" if synthetic
                            else "PUBLIC_CP311_ASSET_BYTE_MATCH_ONLY"),
@@ -392,6 +395,8 @@ def main(argv=None, *, env=os.environ, opener=None):
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--inspect-archive", action="store_true",
                         help="Read-only candidate layout/inventory/ELF of prior exact observed asset")
+    parser.add_argument("--archive-layout-v2", action="store_true",
+                        help="Explicit read-only V2 candidate layout; requires --inspect-archive")
     parser.add_argument("--authenticated-metadata", action="store_true",
                         help="Use the protected Actions token only for exact prior asset metadata GETs")
     args = parser.parse_args(argv)
@@ -421,6 +426,7 @@ def main(argv=None, *, env=os.environ, opener=None):
     grant = None
     context_gate_passed = False
     try:
+        require(not args.archive_layout_v2 or args.inspect_archive, "ARCHIVE_LAYOUT_SCOPE")
         if args.authenticated_metadata:
             # Actual CLI environment only; injected transport cannot use an
             # ambient credential or claim an authenticated hosted observation.
@@ -444,6 +450,7 @@ def main(argv=None, *, env=os.environ, opener=None):
                 token = None
             result = observe_public_cp311_asset(private_parent=work, opener=opener,
                                                  **({"inspect_archive": True} if args.inspect_archive else {}),
+                                                 **({"archive_layout_v2": True} if args.archive_layout_v2 else {}),
                                                  **({"_metadata_authorization": grant} if grant is not None else {}))
         result["protected_main_context_gate_passed"] = context_gate_passed
         # Local environment/checkout gates are not independent REST identity.

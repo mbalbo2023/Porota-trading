@@ -378,10 +378,14 @@ def _archive_observation_payload(*, defect=None):
     dirs={p for name in body for p in root._parents(name)}
     buffer=io.BytesIO()
     with tarfile.open(fileobj=buffer,mode="w",format=tarfile.GNU_FORMAT) as archive:
-        def add(name,kind,mode,content=b""):
-            info=tarfile.TarInfo("./"+name);info.type=kind;info.mode=mode;info.size=len(content)
+        def add(name,kind,mode,content=b"",link=""):
+            info=tarfile.TarInfo("./"+name);info.type=kind;info.mode=mode;info.size=len(content);info.linkname=link
             archive.addfile(info,io.BytesIO(content) if content else None)
         add("",tarfile.DIRTYPE,0o755)
+        if defect in {"dir_mode","dir_size","dir_link","dir_all"}:
+            add("private-directory-fixture",tarfile.DIRTYPE,0o777 if defect in {"dir_mode","dir_all"} else 0o755,
+                b"private-payload-fixture" if defect in {"dir_size","dir_all"} else b"",
+                "private-link-fixture" if defect in {"dir_link","dir_all"} else "")
         if defect=="extension":
             add("private-"+"x"*120,tarfile.REGTYPE,0o644,b"fixture")
         for name in sorted(dirs):add(name,tarfile.DIRTYPE,0o755)
@@ -449,6 +453,100 @@ def test_archive_observation_holds_unsupported_shape(tmp_path,monkeypatch,defect
     if defect=="relative":
         assert len(candidate["inventory_sha256"])==64
         assert "private/unapproved" not in json.dumps(candidate)
+
+
+@pytest.mark.parametrize("defect,mode,mode_allowed,size_zero,link_empty",[
+    ("dir_mode",0o777,False,True,True),
+    ("dir_size",0o755,True,False,True),
+    ("dir_link",0o755,True,True,False),
+    ("dir_all",0o777,False,False,False)])
+def test_archive_observation_directory_rejection_predicates_are_sanitized(
+        tmp_path,monkeypatch,defect,mode,mode_allowed,size_zero,link_empty):
+    observation,parent,fake,payload=_inspect_fixture(tmp_path,monkeypatch,defect)
+    result=observation.observe_public_cp311_asset(private_parent=parent,opener=fake,inspect_archive=True)
+    candidate=result["archive_observation"]
+    assert candidate["status"]=="BLOQUEADO" and candidate["stage"]=="HEADER_CENSUS"
+    assert candidate["reason"]=="CONTROL_CP311_ARCHIVE_TAR_DIR"
+    assert candidate["header_census"]["directory_rejection"]=={
+        "header_ordinal":2,"mode":mode,"mode_allowed":mode_allowed,
+        "size_zero":size_zero,"link_empty":link_empty}
+    assert candidate["header_census"]["complete"] is False
+    assert "layout_sha256" not in candidate and "inventory_sha256" not in candidate
+    for flag in ("layout_independently_approved","inventory_independently_approved","prefix_independently_approved",
+                 "runtime_verified","extraction_performed","execution_performed","release_authority","automatic_go"):
+        assert candidate[flag] is False
+    serialized=json.dumps(candidate)
+    assert all(value not in serialized for value in ("private-directory-fixture","private-link-fixture","private-payload-fixture"))
+    assert not list(parent.iterdir())
+
+
+def test_archive_candidate_v2_must_be_explicit_and_never_self_approves(tmp_path):
+    from scripts import rc6_cp311_archive_inventory as archive
+    from scripts import rc6_cp311_archive_observation as observation
+    payload=_archive_observation_payload(defect="dir_mode")
+    asset=tmp_path/metadata.FILENAME;asset.write_bytes(payload)
+    args={"asset_path":asset,"expected_asset_sha256":hashlib.sha256(payload).hexdigest(),
+          "expected_asset_size":len(payload)}
+    default=observation.observe_candidate_archive(**args)
+    assert default["status"]=="BLOQUEADO" and default["reason"]=="CONTROL_CP311_ARCHIVE_TAR_DIR"
+    candidate=observation.observe_candidate_archive(**args,candidate_layout_schema=archive.LAYOUT_SCHEMA_V2)
+    assert candidate["status"]==observation.SUCCESS
+    assert candidate["layout"]["schema"]==archive.LAYOUT_SCHEMA_V2
+    for flag in ("layout_independently_approved","inventory_independently_approved","prefix_independently_approved",
+                 "runtime_verified","extraction_performed","execution_performed","release_authority","automatic_go"):
+        assert candidate[flag] is False
+    unknown=observation.observe_candidate_archive(**args,candidate_layout_schema="unreviewed")
+    assert unknown["status"]=="BLOQUEADO" and unknown["reason"]=="UNSUPPORTED_LAYOUT_SCHEMA"
+
+
+def test_public_archive_v2_is_explicit_and_requires_inspection(tmp_path,monkeypatch):
+    observation,parent,fake,payload=_inspect_fixture(tmp_path,monkeypatch,"dir_mode")
+    with pytest.raises(observation.ObservationHold,match="ARCHIVE_LAYOUT_SCOPE"):
+        observation.observe_public_cp311_asset(private_parent=parent,opener=fake,archive_layout_v2=True)
+    assert not fake.calls and not list(parent.iterdir())
+    legacy=observation.observe_public_cp311_asset(private_parent=parent,opener=fake,inspect_archive=True)
+    assert legacy["archive_observation"]["reason"]=="CONTROL_CP311_ARCHIVE_TAR_DIR"
+    candidate=observation.observe_public_cp311_asset(private_parent=parent,opener=FakeOpener(redirect=False),
+                                                     inspect_archive=True,archive_layout_v2=True)
+    assert candidate["archive_observation"]["status"]==observation.archive_observation.SUCCESS
+    assert candidate["archive_observation"]["layout"]["schema"]==observation.archive_inventory.LAYOUT_SCHEMA_V2
+    assert candidate["archive_observation"]["release_authority"] is candidate["asset_bytes_verified"] is False
+    assert not list(parent.iterdir())
+
+
+@pytest.mark.parametrize("v2",[False,True])
+def test_cli_archive_v2_is_forwarded_only_when_explicit(tmp_path,monkeypatch,v2):
+    from scripts import rc6_cp311_public_observation as observation
+    monkeypatch.setattr(observation,"_require_system_python",lambda:None)
+    monkeypatch.setattr(observation.measurement,"context",lambda env:{"source_sha":"a"*40})
+    monkeypatch.setattr(observation.measurement,"gate_host",lambda work,coords:None)
+    def source(**kwargs):
+        assert kwargs["inspect_archive"] is True
+        assert ("archive_layout_v2" in kwargs) is v2
+        if v2:assert kwargs["archive_layout_v2"] is True
+        return {"actual_github_observed":False,"archive_observation":{"status":observation.archive_observation.SUCCESS},
+                "release_authority":False,"automatic_go":False}
+    monkeypatch.setattr(observation,"observe_public_cp311_asset",source)
+    output=tmp_path/"observation.json"
+    args=["--output",str(output),"--inspect-archive"]+(["--archive-layout-v2"] if v2 else [])
+    assert observation.main(args,env={"RUNNER_TEMP":str(tmp_path)},opener=FakeOpener())==2
+    result=json.loads(output.read_bytes())
+    assert result["release_authority"] is result["automatic_go"] is False
+
+
+def test_cli_v2_without_inspect_holds_before_context_or_transport_and_scrubs_token(tmp_path,monkeypatch):
+    from scripts import rc6_cp311_public_observation as observation
+    monkeypatch.setattr(observation,"_require_system_python",lambda:pytest.fail("unexpected context gate"))
+    monkeypatch.setattr(observation,"observe_public_cp311_asset",lambda **kwargs:pytest.fail("unexpected transport"))
+    monkeypatch.setenv(observation.METADATA_TOKEN_ENV,"synthetic-fixture")
+    env={"RUNNER_TEMP":str(tmp_path),observation.METADATA_TOKEN_ENV:"synthetic-fixture"}
+    output=tmp_path/"held.json"
+    assert observation.main(["--output",str(output),"--archive-layout-v2"],env=env)==2
+    result=json.loads(output.read_bytes())
+    assert result["reason"]=="RC6_CP311_PUBLIC_OBSERVATION_ARCHIVE_LAYOUT_SCOPE"
+    assert result["actual_github_observed"] is result["release_authority"] is False
+    assert observation.METADATA_TOKEN_ENV not in env and observation.METADATA_TOKEN_ENV not in observation.os.environ
+    assert "synthetic-fixture" not in output.read_text()
 
 
 def test_archive_observation_prior_pin_required_before_download(tmp_path,monkeypatch):
