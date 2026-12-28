@@ -4,7 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       candidate_sha:
-        description: Exact reviewed source SHA (release execution remains in HOLD)
+        description: Exact reviewed protected-main source SHA
+        type: string
+        required: true
+      ci_run_id:
+        description: Exact successful protected-main push CI run ID
         type: string
         required: true
       base_sha:
@@ -16,21 +20,57 @@ permissions:
   contents: read
 
 concurrency:
-  group: porota-predeploy-v2-hold-${{ github.run_id }}
+  group: porota-predeploy-v2-managed-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
+  admit:
+    name: Managed protected-main CI admission
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.candidate_sha == github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      receipt: ${{ steps.control.outputs.receipt }}
+    steps:
+      - name: Checkout exact reviewed main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact protected-main CI quorum
+        id: control
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          python3 -B -m scripts.rc6_managed_release control \
+            --candidate-sha "$CANDIDATE_SHA" --ci-run-id "$CI_RUN_ID" \
+            --predeploy-run-id "$GITHUB_RUN_ID" --output "$RUNNER_TEMP/managed-ci.json"
+          echo "receipt=$(jq -c . "$RUNNER_TEMP/managed-ci.json")" >> "$GITHUB_OUTPUT"
+
   artifact-gate:
     name: Exact artifact predeploy gate
     permissions:
       contents: read
       actions: read
-    if: false
+    needs: admit
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.candidate_sha == github.sha && needs.admit.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       BASE_SHA: ${{ inputs.base_sha }}
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      MANAGED_CI_RECEIPT: ${{ needs.admit.outputs.receipt }}
       IMAGE: porota-predeploy-v2:${{ inputs.candidate_sha }}
     outputs:
       candidate_sha: ${{ steps.impact.outputs.head_sha }}
@@ -42,19 +82,33 @@ jobs:
     steps:
       - name: Checkout exact candidate
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 5
         with:
           ref: ${{ env.CANDIDATE_SHA }}
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Select the release Python version
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12.16'
 
       - name: Classify the exact base and candidate trees
         id: impact
         run: |
+          set -Eeuo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$(git remote get-url origin)" in
+            https://github.com/mbalbo2023/Porota-trading|https://github.com/mbalbo2023/Porota-trading.git) ;;
+            *) exit 2 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            timeout --kill-after=15s 180s git fetch --no-tags --depth=1 -- origin "$BASE_SHA"
+          fi
+          test "$(git rev-parse --verify "$BASE_SHA^{commit}")" = "$BASE_SHA"
+          git update-ref "refs/rc6-custody/$BASE_SHA" "$BASE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
           python3 -B scripts/porota_predeploy_impact.py --base-sha "$BASE_SHA" \
             --head-sha "$CANDIDATE_SHA" --output "$RUNNER_TEMP/predeploy-impact.json" \
             --github-output "$GITHUB_OUTPUT"
@@ -126,7 +180,7 @@ jobs:
 
       - name: Set up reusable dependency layers
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
           driver-opts: image=${{ steps.buildkit_origin.outputs.image }}
           buildkitd-config-inline: |
@@ -136,7 +190,7 @@ jobs:
       - name: Build candidate exactly once
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         env:
           DOCKER_BUILD_RECORD_UPLOAD: false
         with:
@@ -185,6 +239,8 @@ jobs:
           echo "IMAGE_ID=$IMAGE_ID" >> "$GITHUB_ENV"
           STAGE="$(mktemp -d "$RUNNER_TEMP/porota-predeploy-XXXXXXXX")"
           mkdir "$STAGE/release" "$STAGE/application"
+          printf '%s\n' "$MANAGED_CI_RECEIPT" > "$STAGE/managed-ci.json"
+          chmod 0444 "$STAGE/managed-ci.json"
           echo "RELEASE_DIR=$STAGE/release" >> "$GITHUB_ENV"
           OWNED_CIDS=()
           replay_workspace=""
@@ -287,6 +343,7 @@ jobs:
           # Metadata omitted from the image is mounted read-only. Runtime source,
           # dependencies and the native backend are always the immutable image.
           code="$(docker create "${common[@]}" \
+            --mount "type=bind,src=$STAGE/managed-ci.json,dst=/run/rc6-managed-ci.json,readonly" \
             --mount "type=bind,src=$ARCHIVE_SDK_OVERLAY,dst=/run/rc6-archive-sdk,readonly" \
             --mount "type=bind,src=$PWD/tests/fixtures/archive,dst=/app/tests/fixtures/archive,readonly" \
             --mount "type=bind,src=$PWD/.git,dst=/app/.git,readonly" \
@@ -300,7 +357,8 @@ jobs:
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/app \
             --entrypoint python "$IMAGE_ID" -B scripts/porota_ci.py \
             --output /tmp/code-tests.json --source-sha "$CANDIDATE_SHA" \
-            --source-tree "$CANDIDATE_TREE_SHA" --image-id "$IMAGE_ID")"
+            --source-tree "$CANDIDATE_TREE_SHA" --image-id "$IMAGE_ID" \
+            --managed-ci-receipt /run/rc6-managed-ci.json)"
           OWNED_CIDS+=("$code")
           owned "$code"
           set +e
@@ -389,7 +447,7 @@ jobs:
       - name: Preserve sanitized RCA diagnostic (not a release artifact)
         if: always() && steps.impact.outputs.classification == 'APPLICATION_RELEASE'
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rc6-predeploy-rca-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-rca-observation/rca.json
@@ -398,7 +456,7 @@ jobs:
 
       - name: Preserve exact-image Python runtime parity receipt
         if: always() && env.PYTHON_PARITY_RECEIPT != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: porota-python-runtime-parity-${{ env.CANDIDATE_SHA }}
           path: ${{ env.PYTHON_PARITY_RECEIPT }}
@@ -407,7 +465,7 @@ jobs:
 
       - name: Preserve exact-image archival SDK parity receipt
         if: always() && env.ARCHIVE_PARITY_RECEIPT != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: porota-python-archive-parity-${{ env.CANDIDATE_SHA }}
           path: ${{ env.ARCHIVE_PARITY_RECEIPT }}
@@ -416,7 +474,7 @@ jobs:
 
       - name: Preserve the dashboard coverage receipt
         if: always() && steps.trader_browser.outputs.ran == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: porota-dashboard-browser-${{ env.CANDIDATE_SHA }}
           path: ${{ runner.temp }}/porota-browser-proof/browser-gate.json
@@ -440,7 +498,7 @@ jobs:
       - name: Upload one validated artifact
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
         id: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: porota-predeploy-v2-${{ env.CANDIDATE_SHA }}
           path: ${{ env.RELEASE_DIR }}/*
@@ -463,13 +521,14 @@ jobs:
 
   release-evidence-required:
     name: RC6 required release evidence (offhost)
-    needs: artifact-gate
+    needs: [admit, artifact-gate]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Require the evidence appropriate to the verified change
         env:
+          ADMISSION_RESULT: ${{ needs.admit.result }}
           RESULT: ${{ needs.artifact-gate.result }}
           SOURCE_SHA: ${{ needs.artifact-gate.outputs.candidate_sha }}
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
@@ -481,6 +540,7 @@ jobs:
           ARTIFACT_DIGEST: ${{ needs.artifact-gate.outputs.artifact_digest }}
         run: |
           set -Eeuo pipefail
+          test "$ADMISSION_RESULT" = success
           test "$RESULT" = success
           test "$SOURCE_SHA" = "$EXPECTED_SHA"
           test "$BASE_SHA" = "$EXPECTED_BASE_SHA"

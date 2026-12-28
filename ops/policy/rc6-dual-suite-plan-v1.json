@@ -340,22 +340,22 @@
   "source_inventory": [
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 50,
-      "declared_selector_sha256": "b5267e5340d1b7ef072ddf480df48a81f1c33bb23849b041cd5f30a9181573f7",
+      "declared_selector_count": 52,
+      "declared_selector_sha256": "493aa129f749f5887dbec733965bc4c030d7a47691a070030642b2d2d4dd8064",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_actions_host.py",
-      "source_blob": "d18eed1f5e679b1bdca07ad13701fd6e86da1d0f",
-      "source_sha256": "426a7963642317c0199ecabff4dc2d2798bc002bb024964472b907fc86849948",
+      "source_blob": "cc6571c17d7de455d626214109be6b24612b5cf8",
+      "source_sha256": "037c8dc5faeb63f6cda6c424e4fdea8b71526762d4af49715865b8b67baaadc3",
       "whole_historical": true
     },
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 24,
-      "declared_selector_sha256": "b9640812254d6bb9815f86ff3c89ff59968d3316065c85c90d19155a76b11177",
+      "declared_selector_count": 27,
+      "declared_selector_sha256": "a9c8f384474b82195424114ad39d0adcae7727692d95c25b33e80e115de215a4",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_docs_authority.py",
-      "source_blob": "dfe97c047743f700122d6e9e6b27d7106a881e9f",
-      "source_sha256": "ec36d87ddc630cd3446e27944815c874e085f2842f8dd1f65fee4bdb998cfa70",
+      "source_blob": "660bd3bfa5efbe40e5a0c4e5491e4191b2a261bb",
+      "source_sha256": "b08b9a21ac25a9c2b05e8d9d5e545371bdd46ca4ea627ae367585a9ce5b702ff",
       "whole_historical": false
     },
     {
@@ -828,11 +828,11 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 10,
-      "declared_selector_sha256": "10222ed84f1ad1462190a61e0f45751bb2f997b99765597fbd907cbabdec32f0",
+      "declared_selector_sha256": "abf15a6020ebb4b17161806102ef8dd580099d1cc46693fd7d37dca9b7eda23a",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ci_release_required_guard.py",
-      "source_blob": "023baa3fab1dac9e6b2660d75a8a41da9fe064e1",
-      "source_sha256": "52f3f7e32f41ea5f4c096d7c7bc1d1d20ccf6659d5f1920ca96ee0a867de4707",
+      "source_blob": "98fbf5cc621d02a58162d708c7070d7047c123e7",
+      "source_sha256": "341126f5f1559c657b545f27a8d034a99c0b49911ceceb4ed88196c8bf5c5a9c",
       "whole_historical": true
     },
     {
@@ -1030,11 +1030,11 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 51,
-      "declared_selector_sha256": "a0eca11f78fa9220859235f72a6365b703a5f826445aee44da30ee723bb4ecdf",
+      "declared_selector_sha256": "79fff4cfc981dd0c3384c12ba04766c255413597059d0ecaf600857499eafaf8",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "70b54c14cce7ec9b5ac638b867581befd4dc41cf",
-      "source_sha256": "1290a4cfccd1afb9304c17d6ae3acabf5520ad2a0da9939d4d9fc5806070b81b",
+      "source_blob": "e801a71e55bef6afddd2f99b8af02f5162f387ad",
+      "source_sha256": "328604e0ff178279caac87949285264c9528221b919f94e5c394301c048de9a7",
       "whole_historical": false
     },
     {
@@ -1350,12 +1350,12 @@
     },
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 88,
-      "declared_selector_sha256": "a507da81e5de8114b74459089f9454931c3fd75e94a7ab8f495e8c37d0f3cbda",
+      "declared_selector_count": 90,
+      "declared_selector_sha256": "43be09f70262c0fcc5a1a390f6a9e7436618c9be2d2da67a3d5ad7064de8cc61",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "c40fc7ad19f753f155bfe3fdcc1dc2ae54f92b63",
-      "source_sha256": "0e21465ec44e1d59d465697454a0e7aa43619a0088741999232fc305d3a07457",
+      "source_blob": "81e275d606eee65ab3151fa58af0acf0aeb1996a",
+      "source_sha256": "bbea2df90cc9c0ffd663ad305a18e9ef2619b2d06f043a0c376e864730e48085",
       "whole_historical": false
     },
     {

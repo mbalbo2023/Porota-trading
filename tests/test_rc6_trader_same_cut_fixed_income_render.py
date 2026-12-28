@@ -40,8 +40,8 @@ def db(tmp_path,monkeypatch):
     return path
 
 
-def capture(db):
-    return audit.capture_fixed_income_render(db,now=fixture.NOW)
+def capture(db,**kwargs):
+    return audit.capture_fixed_income_render(db,now=fixture.NOW,**kwargs)
 
 
 def test_real_first_ten_combined_fixed_income_catalogue_and_persisted_details(db):
@@ -84,8 +84,10 @@ def test_actual_html_mutations_cannot_hide_source_discrepancy(db,monkeypatch,def
         else:fact(items[-1],"Convención nominal").dd.append(" INVENTED")
         return str(soup),headers
     monkeypatch.setattr(routes,"build_page",faulty)
-    receipt,raw=capture(db)
-    assert receipt["state"]=="BLOQUEADO" and raw is None
+    captured=[]
+    receipt,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                        private_fields_sink=captured.append)
+    assert receipt["state"]=="BLOQUEADO" and raw is None and captured==[]
 
 
 def test_projection_and_real_render_agree_on_wrong_nominal_label_but_sql_blocks(db,monkeypatch):
@@ -96,20 +98,26 @@ def test_projection_and_real_render_agree_on_wrong_nominal_label_but_sql_blocks(
             page.rows[0]["metadata"]["nominal_unit"]="INVENTED"
         return page
     monkeypatch.setattr(Projection,"catalog",faulty)
-    receipt,raw=capture(db)
-    assert receipt["state"]=="BLOQUEADO" and raw is None
+    captured=[]
+    receipt,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                        private_fields_sink=captured.append)
+    assert receipt["state"]=="BLOQUEADO" and raw is None and captured==[]
 
 
 def test_measured_empty_and_missing_schema_are_distinct(db):
     with sqlite3.connect(db) as c:
         c.execute("DELETE FROM financial_instrument_catalog")
-    receipt,raw=capture(db)
+    captured=[]
+    kwargs=dict(expected_release_sha='a'*40,expected_release_tree='b'*40,private_fields_sink=captured.append)
+    receipt,raw=capture(db,**kwargs)
     assert receipt["state"]=="OBSERVED" and raw is not None
-    assert receipt["sampled_rows"]==receipt["total_rows"]==0
+    assert receipt["sampled_rows"]==receipt["total_rows"]==0 and receipt["detail_field_counts"]==[]
+    assert captured==[{"main-table":[]}]
     with sqlite3.connect(db) as c:
         c.execute("DROP TABLE financial_instrument_catalog")
-    receipt,raw=capture(db)
+    receipt,raw=capture(db,**kwargs)
     assert receipt["state"]=="NO_VERIFICADO" and raw is None and receipt["total_rows"] is None
+    assert captured==[{"main-table":[]}]
 
 
 def test_duplicate_exact_identity_outside_first_ten_blocks_global_denominator(db):
@@ -136,9 +144,12 @@ def test_concurrent_wal_row_change_stays_with_original_guarded_cut(db,monkeypatc
             writer.execute("UPDATE financial_instrument_catalog SET metadata_json='{}' WHERE ticker='PRIVATE0'")
         return original(*a,**kw)
     monkeypatch.setattr(routes,"build_page",concurrent)
-    receipt,raw=capture(db)
+    captured=[]
+    receipt,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                        private_fields_sink=captured.append)
     assert receipt["state"]=="OBSERVED" and raw is not None
     assert receipt["nominal_convention_matches"]==3
+    assert dict(captured[0]["main-table"][0]["detail_fields"])["Convención nominal"]==["VN_FIXTURE",[]]
     with sqlite3.connect(db) as c:
         assert c.execute("SELECT COUNT(*) FROM financial_instrument_catalog WHERE metadata_json LIKE '%VN_FIXTURE%'").fetchone()[0]==0
 
@@ -180,3 +191,52 @@ def test_guard_snapshot_rollback_attempt_cannot_produce_same_cut_proof(db,monkey
     monkeypatch.setattr(routes,"build_page",fault)
     receipt,raw=capture(db)
     assert receipt["state"]=="NO_VERIFICADO" and raw is None and not receipt["snapshot_transaction"]
+
+
+def test_private_fixed_income_actual_full_denominator_partial_source_labels(db):
+    captured=[]
+    proof,raw=audit.capture_fixed_income_render(db,now=fixture.NOW,
+        expected_release_sha='a'*40,expected_release_tree='b'*40,private_fields_sink=captured.append)
+    assert proof["state"]=="OBSERVED" and len(captured)==1 and raw is not None
+    private=captured[0]
+    rows=private["main-table"]
+    assert set(private)=={"main-table"} and json.loads(json.dumps(private))==private
+    assert len(rows)==10 and proof["total_rows"]==13
+    assert sum(len(row["row_fields"]) for row in rows)==proof["row_identity_field_matches"]
+    assert sum(len(row["detail_fields"]) for row in rows)==proof["dialog_identity_field_matches"]+sum(
+        proof[k] for k in ("settlement_source_matches","nominal_convention_matches","price_convention_matches"))
+    fixture_document=BeautifulSoup(raw,"html.parser")
+    full_counts=[len(tr.select("dialog dl.facts > div")) for tr in fixture_document.select("#main-table tr[data-row=true]")]
+    assert proof["detail_field_counts"]==full_counts
+    assert all(len(row["detail_fields"])<count for row,count in zip(rows,full_counts))
+    first=("PRIVATE0","BONOS","BYMA","ARS","A-24HS")
+    assert rows[0]["row_id"]=="main-table-"+hashlib.sha256((json.dumps(first,separators=(",",":"))+":0").encode()).hexdigest()[:12]
+    assert dict(rows[0]["row_fields"])["Símbolo del catálogo"]==["PRIVATE0",[]]
+    assert dict(rows[0]["detail_fields"])["Convención nominal"]==["VN_FIXTURE",[]]
+    assert dict(rows[0]["detail_fields"])["Convención de precio"]==["BASIS_FIXTURE",[]]
+    assert "Convención nominal" not in dict(rows[-1]["detail_fields"])
+    assert "Convención de precio" not in dict(rows[-1]["detail_fields"])
+    assert proof["source_scope_complete"] is False and proof["economic_authority_state"]=="NO_VERIFICADO"
+    assert all(value not in json.dumps(proof) for value in ("PRIVATE0","VN_FIXTURE","BASIS_FIXTURE"))
+
+
+@pytest.mark.parametrize("defect",["duplicate_checked_label","missing_checked_label","malformed_unchecked_field"])
+def test_private_fixed_income_missing_extra_or_malformed_denominator_blocks(db,monkeypatch,defect):
+    real=routes.build_page
+    def altered(*args,**kwargs):
+        document,headers=real(*args,**kwargs)
+        soup=BeautifulSoup(document,"html.parser")
+        facts=soup.select_one("#main-table dialog dl.facts")
+        if defect=="duplicate_checked_label":
+            facts.append(BeautifulSoup("<div><dt>Moneda</dt><dd>ARS</dd></div>","html.parser"))
+        elif defect=="missing_checked_label":
+            next(f for f in facts.select(":scope > div") if f.dt.text=="Moneda").decompose()
+        else:
+            facts.append(BeautifulSoup("<div><dt>EXTRA</dt></div>","html.parser"))
+        return str(soup),headers
+    monkeypatch.setattr(routes,"build_page",altered)
+    captured=[]
+    proof,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
+    assert proof["state"]=="BLOQUEADO" and raw is None and captured==[]
+    assert proof["detail_field_counts"] is None

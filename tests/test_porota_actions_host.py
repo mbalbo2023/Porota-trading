@@ -953,8 +953,8 @@ class HostTransportTests(unittest.TestCase):
         from bs_instrument_contracts import CASH_CURRENCIES, FAMILIES
         ids = (('positions', 'risk', 'fci', 'decision', 'capacity', 'budget', 'fixed-income', 'scalping')
                + tuple('family-'+name for name in sorted(FAMILIES))
-               + tuple('cash-'+name for name in sorted(CASH_CURRENCIES)))
-        count = (0, 6, 12, 18, 22)[sessions]
+               + tuple('cash-'+name for name in sorted(CASH_CURRENCIES)) + ('signals',))
+        count = (0, 6, 12, 18, 23)[sessions]
         cases = [{'case': name, 'synthetic_input_not_a_case_receipt': True} for name in ids[:count]]
         states = dict.fromkeys(ids, 'NO_VERIFICADO')
         states.update(dict.fromkeys(ids[:count], 'OBSERVED'))
@@ -965,8 +965,8 @@ class HostTransportTests(unittest.TestCase):
             'state': 'BLOQUEADO' if blocked else ('OBSERVED' if sessions == 4 and not incomplete else 'NO_VERIFICADO'),
             'source_sha': runtime['source_sha'], 'source_tree': runtime['source_tree'],
             'release_identity_scope': 'CONTAINER_ENV_COMPARISON_NOT_RUNTIME_ATTESTATION',
-            'expected_case_count': 22, 'observed_case_count': count-int(blocked),
-            'missing_case_count': 22-count, 'invalid_case_count': 0, 'duplicate_case_or_digest_count': 0,
+            'expected_case_count': 23, 'observed_case_count': count-int(blocked),
+            'missing_case_count': 23-count, 'invalid_case_count': 0, 'duplicate_case_or_digest_count': 0,
             'incomplete_component_case_count': int(incomplete), 'case_states': states,
             'global_snapshot': False, 'source_scope_complete': False, 'admission_authority': False,
             'universal_sql_state': 'NO_VERIFICADO', 'browser_same_document_state': 'NO_VERIFICADO',
@@ -981,6 +981,23 @@ class HostTransportTests(unittest.TestCase):
             'dashboard_cid': runtime['roles']['dashboard'], 'admission_authority': False,
             'browser_same_document_state': 'NO_VERIFICADO', 'runtime_binding_state': 'NO_VERIFICADO'}
         return ids, cases, aggregate
+
+    def test_telegram_ack_postflight_invalid_measured_claim_blocks_integral(self):
+        runtime,dashboard = self.promotion_evidence()
+        runtime['installed_inventory']['telegram_ack_postflight'] = {'state':'OBSERVED', 'raw':'private'}
+        self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',host_succeeded=True,dashboard_succeeded=True))
+        phase=runtime['deployment_phases']['integral_audit']
+        self.assertEqual(phase['reason'],'TELEGRAM_ACK_POSTFLIGHT_BLOCKED')
+        self.assertEqual(phase['telegram_ack_postflight']['state'],'BLOQUEADO')
+        self.assertNotIn('private',json.dumps(phase))
+
+    def test_telegram_ack_postflight_unavailable_does_not_claim_delivery(self):
+        runtime,dashboard = self.promotion_evidence()
+        runtime['installed_inventory']['telegram_ack_postflight'] = {'state':'NO_VERIFICADO','runtime_identity_state':'NO_VERIFICADO'}
+        self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',host_succeeded=True,dashboard_succeeded=True))
+        proof=runtime['deployment_phases']['integral_audit']['telegram_ack_postflight']
+        self.assertEqual(proof['state'],'NO_VERIFICADO')
+        self.assertEqual(proof['recipient_verification_state'],'NO_VERIFICADO')
 
     def test_bounded_case_absence_legacy_unknown_never_imports_validator(self):
         runtime, dashboard = self.promotion_evidence()
@@ -1015,7 +1032,7 @@ class HostTransportTests(unittest.TestCase):
         self.assertEqual(bounded['state'],'OBSERVED')
         self.assertEqual(bounded['aggregate'],aggregate)
         self.assertEqual(bounded['verified_sessions'],4)
-        self.assertEqual(bounded['case_count'],22)
+        self.assertEqual(bounded['case_count'],23)
         self.assertFalse(bounded['admission_authority'])
         self.assertNotIn('PRIVATE',json.dumps(phase))
         self.assertNotIn('synthetic_input_not_a_case_receipt',json.dumps(phase))
@@ -1047,7 +1064,7 @@ class HostTransportTests(unittest.TestCase):
                 self.assertEqual(bounded['state'],'BLOQUEADO')
                 self.assertEqual(bounded['transport_state'],'NO_VERIFICADO')
                 self.assertEqual(bounded['aggregate']['case_states'][ids[0]],'BLOQUEADO')
-                self.assertEqual(bounded['aggregate']['missing_case_count'],16)
+                self.assertEqual(bounded['aggregate']['missing_case_count'],17)
                 self.assertEqual(phase['state'],'BLOQUEADO')
                 self.assertEqual(phase['reason'],'BOUNDED_TRADER_POSTFLIGHT_BLOCKED')
                 self.assertEqual(phase['checks']['dashboard_playwright'],outer_success)

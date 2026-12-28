@@ -3526,5 +3526,72 @@
     "mutation_authority": false,
     "artifact_admission": false,
     "runtime_authority": false
+  },
+  "github_managed_release_revision_20261228": {
+    "schema": "rc6.github-managed-release-workflow-revision.v1",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "previous_sha256": {
+      "porota-predeploy-v2.yml": "94e3ff5a844038b6f8a718a270f1d88297f8f44220cf675f725e83e860a50698",
+      "porota-deploy-v2-promote-production.yml": "f00b69c972bf1cb19d80fce6ff163bf62360ca991cee4c942bed56bd01d0cd39"
+    },
+    "current_sha256": {
+      "porota-predeploy-v2.yml": "c7458f0e0b9e897794bfafd8f46cb62793f03dcb95152d55d6e0313c27664f84",
+      "porota-deploy-v2-promote-production.yml": "54035e52457ef813955d539a17cfc5e65ba192074ae312eec6a08b9e8672b5a9"
+    },
+    "previous_source_sha256": {
+      "scripts/rc6_dual_suite_plan.py": "9f906591bba956ef089b3ce78a4af5dbcea75baee7912f932406f8be4b97fe4b",
+      "tests/test_rc6_control_provenance_canary.py": "cfb224e6e067339e119931ce0f650c6f5e2e5665ea1601849acdb45fecfa5be6"
+    },
+    "current_source_sha256": {
+      "scripts/rc6_dual_suite_plan.py": "23383c8ee8df88c4cc330f26919fb68687786d90d52297e61501c2ed5fdcf973",
+      "tests/test_rc6_control_provenance_canary.py": "76bd8c442e9d78cbed055cc8c9c1934b5d64003c85a3081ba468b1e890275637"
+    },
+    "automatic_go": false,
+    "runtime_authority": false,
+    "previous_attested_test_sha256": "ab53f0bc33f488698bd4e3ba50009e330cdf6c569180f11b1fa6ea34f1a40880",
+    "current_attested_test_sha256": "68789da07161cd1fc68e05c24f6358025244ecc0e7c849e1ef467046d971a711"
+  },
+  "github_managed_same_document_revision_20261228": {
+    "schema": "rc6.github-managed-same-document-source-revision.v1",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "previous_managed_revision_sha256": "40dc47776b5aebe838a577a9d6f8d49ddf30c19e1a5a44586623060b5322cac3",
+    "previous_family_historical_successor_sha256": "a2056d5fb0edf5bfb628ea688d1fcbf98e59620139c4732d213f99debca35361",
+    "prior_files_sha256": {
+      "scripts/rc6_trader_bounded_postflight.py": "29d145d34c2e328091996e1218543c9aeacf0c2a3fbdf092fcc92efb355b0d65",
+      "scripts/rc6_dashboard_playwright_postdeploy.py": "5255331ff1f7b580e70387fd74f7c0ded84d62b9b96dfe8ddcd2b5944f654dc2",
+      "tests/test_rc6_302_dashboard_volume.py": "3fc1bb7a417a6abbd665f5317edae680703e824855fe5e8ee64832640532a5cb",
+      "scripts/porota_actions_host.py": "d9e85d107f3c18df45355f8524200230dc95042fb403050af30fb548b08d64bf",
+      "tests/test_porota_actions_host.py": "426a7963642317c0199ecabff4dc2d2798bc002bb024964472b907fc86849948",
+      "tests/test_rc6_trader_bounded_postflight.py": "533712d11d2a10b2ae44c30edc517ac739b7212f1b60dc6145a600b9a4a28186"
+    },
+    "current_files_sha256": {
+      "scripts/rc6_trader_bounded_postflight.py": "abc24a43a26a545070085314a5337188b7f8c7c235385ad973177ca795775f7b",
+      "scripts/rc6_dashboard_playwright_postdeploy.py": "565487bb08c24820b20e34d579b511df5cea1161437b5cbaba8f460e71662fbc",
+      "tests/test_rc6_302_dashboard_volume.py": "02370988a79b45a2f55743823216934140a2fcba2fab55b29fe19c7a75c7995e",
+      "scripts/rc6_trader_same_cut_position_render.py": "0e9788771360f2cacf4a8124d4a540e5712639b765aed7a34c734beeecdea2c2",
+      "tests/test_rc6_trader_same_cut_position_render.py": "10ae797470e55e7fe5b0d7f41eb150b4b911aebfa1fbc16529201b311b61c86f",
+      "scripts/rc6_trader_same_cut_source.py": "b9ece9d46c22ff9e4a570b25d1fb4a8907ad395ec6fbeae2db18597ee5d571ae",
+      "tests/test_rc6_trader_same_cut_source.py": "886c5a75ab9380dabe4124dd2a42e24180e04e7b05f0a7c32ffd4886ca5b36e2",
+      "scripts/porota_actions_host.py": "e482dc09c1910331300facea2ef57c2de529d615ecc915a2a2cefd9f7f5d2791",
+      "tests/test_porota_actions_host.py": "037c8dc5faeb63f6cda6c424e4fdea8b71526762d4af49715865b8b67baaadc3",
+      "tests/test_rc6_trader_bounded_postflight.py": "ec25be4b90bb31cca142681f13087c0570c64c8d239becdf8997c30aa6fc9751",
+      "scripts/porota_rootless_host.py": "d22e92161bd96b0a51219508e13fcf13a426cfad950174d7f29ff75c9fca5b6d",
+      "scripts/rc6_trader_same_cut_family_render.py": "ba1ed95f989b0a40c8d1cc9d237d3a504ae59d2f37f7d7860ef61286c8422a7d",
+      "scripts/rc6_trader_same_cut_scalping_render.py": "34ec931390877678864dbf5e43d5067d77b0d229d1b73dbfe77dc38cddb58067",
+      "scripts/rc6_trader_same_cut_fixed_income_render.py": "32b47203e5639f5e49ac18a3901c2c246cdefe9e71b00f51407f86ccf489d0af",
+      "tests/test_rc6_trader_same_cut_family_render.py": "37391624c06777b4740d515671ebca6f585a25ea7c9687af01f943a5f6fde5b9",
+      "tests/test_rc6_trader_same_cut_scalping_render.py": "794471566a9d874214162443ad08fd45dd52e4e22c8ae4241769f542ee68e4de",
+      "tests/test_rc6_trader_same_cut_fixed_income_render.py": "4c4e5b33a34b3120ca1fbca550aa8093bfb2453e234cf17a717905573a53b55a",
+      "scripts/rc6_trader_same_cut_decision_render.py": "46caf33f4637fe17fcaf955e1c16502f8af7de9360b9386dd0254d63be1e1e29",
+      "tests/test_rc6_trader_same_cut_decision_render.py": "07c4166924a95778e587c9a2de6c8fc91845dfde741a238b8da8c0230b014583",
+      "scripts/rc6_telegram_ack_postflight.py": "7a6bc7793b672e56b6d638a021940b9d4ca2088c2bb1a4ef15fa34bf147d8cf5",
+      "tests/test_rc6_telegram_ack_postflight.py": "5f5a7d79f85c4174ec4ddc6748b81718e234525c0099b0904f8064db3d718ff0"
+    },
+    "automatic_go": false,
+    "runtime_authority": false,
+    "universal_sql_authority": false,
+    "same_document_runtime_authority": false
   }
 }

@@ -236,7 +236,8 @@ def postflight_api(monkeypatch):
     from types import ModuleType
     module=ModuleType('scripts.rc6_trader_bounded_postflight')
     module.CASE_IDS=('positions','risk','fci','decision','capacity','budget','fixed-income','scalping',
-        *('family-'+name for name in sorted(FAMILIES)),*('cash-'+name for name in sorted(CASH_CURRENCIES)))
+        *('family-'+name for name in sorted(FAMILIES)),*('cash-'+name for name in sorted(CASH_CURRENCIES)),'signals')
+    module.PRIVATE_FIELD_CASES=frozenset({"positions","fixed-income","scalping","decision","signals",*("family-"+v for v in FAMILIES)})
     def capture(database,case,*,expected_release_sha,expected_release_tree):
         return {'schema':'rc6.trader-bounded-postflight-case.v1','case_id':case,'state':'OBSERVED',
             'release_sha':expected_release_sha,'release_tree':expected_release_tree}
@@ -256,7 +257,7 @@ def _semantic(case):
 
 def test_postflight_transport_exact_case_whitelist(postflight_api):
     module,_=postflight_api
-    assert len(module.CASE_IDS)==22
+    assert len(module.CASE_IDS)==23
     for case in module.CASE_IDS:
         assert visual.semantic_request(urlsplit(_semantic(case)))==('bounded_postflight_case',case)
     for invalid in ('/riesgo','family-FCIx','cash-EUR','../positions','positions;id','POSITIONS',''):
@@ -362,10 +363,10 @@ def test_postflight_transport_all_chunks_and_no_overflow(postflight_api,monkeypa
     monkeypatch.setattr(visual,'read_bounded_postflight_case',lambda url,case,coord:module.capture_case(None,case,
         expected_release_sha=coord['source_sha'],expected_release_tree=coord['source_tree']))
     receipt=_browser_receipt(expected);visual.attach_bounded_postflight(receipt,expected,{})
-    assert list(map(len,sessions))==[6,6,6,4]
+    assert list(map(len,sessions))==[6,6,6,5]
     assert [x['case_id'] for x in receipt['trader_bounded_postflight_cases']]==list(module.CASE_IDS)
     observed=receipt['trader_bounded_postflight_transport']
-    assert observed['state']=='OBSERVED' and observed['reason'] is None and observed['verified_sessions']==4 and observed['case_count']==22
+    assert observed['state']=='OBSERVED' and observed['reason'] is None and observed['verified_sessions']==4 and observed['case_count']==23
     assert all(observed[key]==value for key,value in expected.items())
     assert visual.encode_dashboard_receipt(receipt)
     sessions.clear()
@@ -561,3 +562,201 @@ def test_family_browser_first_pages_keep_strict_budget_and_explicit_partial(hist
             assert result["families"]["CEDEARS"]["state"]=="NO_VERIFICADO"
             assert "desktop" in result["families"]["CEDEARS"] and "tablet" not in result["families"]["CEDEARS"]
     assert "GGAL" not in json.dumps(result) and "wrong" not in json.dumps(result)
+
+
+def test_same_document_browser_binds_exact_bytes_and_both_viewports(monkeypatch):
+    raw=b"<html>synthetic private source fact</html>"
+    expected={'source_sha':'a'*40,'source_tree':'b'*40,'image_id':'sha256:'+'c'*64,
+              'attempt':'42-1','dashboard_cid':'d'*64}
+    case={'state':'OBSERVED','case':'positions','route':'/riesgo/posiciones','source_sha':expected['source_sha'],
+          'source_tree':expected['source_tree'],'digests':{'document_sha256':sha256(raw).hexdigest(),
+          'capture_sha256':'e'*64},'samples':[{'sample_id':'main-table','sample_kind':'TABLE_ROW_DIALOG',
+          'total_rows':1,'sampled_rows':1,'matched_details':1}]}
+    plan={'case':'positions','route':'/riesgo/posiciones','variant':'positions','source_kind':'SQL',
+          'sample_tables':{'main-table':'main-table'},'source_scope_complete':False}
+    monkeypatch.setattr(visual,'_case_json',lambda *_:b'{}')
+    monkeypatch.setattr(visual,'_postflight_case_ids',lambda:('positions',))
+    monkeypatch.setattr(visual,'_same_document_plan',lambda _case:plan)
+    snapshot=[{'table_id':'main-table','visible':True,'rows':[{'row_id':'private-target','visible':True}],
+               'pager':'1–1 de 1'}]
+    proof={'available':1,'table_coverage':{'tables':[{'rows':1,'triggers':1,'invalid_rows':0}],
+           'unique_targets':True,'unscoped_rows':0,'other_tables':0},
+           **dict.fromkeys(visual.DETAIL_CHECKS,1)}
+    monkeypatch.setattr(visual,'_same_document_tables',lambda page:snapshot)
+    monkeypatch.setattr(visual,'audit_row_details',lambda page,deadline,**kwargs:proof)
+    browser=Mock()
+    context=browser.new_context.return_value
+    page=context.new_page.return_value
+    response=page.goto.return_value
+    response.ok=True
+    response.body.return_value=raw
+    page.url=visual.SAME_DOCUMENT_URL
+    response.url=visual.SAME_DOCUMENT_URL
+    def goto(url,**_kwargs):
+        request=Mock();request.method="GET";request.url=url
+        request.is_navigation_request.return_value=True
+        route=Mock();route.request=request
+        context.route.call_args.args[1](route)
+        assert route.fulfill.call_args.kwargs['body']==raw
+        return response
+    page.goto.side_effect=goto
+    result=visual.audit_same_document(browser,case,raw,expected,deadline=float("inf"))
+    assert result['state']=='OBSERVED', result
+    assert result['independent_browser_fields_state']=='NO_VERIFICADO'
+    assert result['source_scope_complete'] is False and result['universal_sql_state']=='NO_VERIFICADO'
+    assert browser.new_context.call_count==2 and context.close.call_count==2
+    assert [call.kwargs['viewport']['width'] for call in browser.new_context.call_args_list]==[1440,800]
+    assert 'private-target' not in json.dumps(result) and 'synthetic private source fact' not in json.dumps(result)
+    browser.reset_mock()
+    result=visual.audit_same_document(browser,case,raw+b"drift",expected,deadline=float("inf"))
+    assert result['state']=='BLOQUEADO'
+    assert browser.new_context.call_count==0
+
+
+@pytest.mark.parametrize("defect", ["none","duplicate","omitted","count","attribute","identity"])
+def test_same_document_private_field_plan_counts_exact_source(defect):
+    private={"main-table":[{"row_id":"fixture-row","row_fields":[["Ticker",["fixture-value",[]]]],
+            "detail_fields":[["Clock",["private-clock",[["time","datetime","2026-12-28T00:00:00Z"]]]]]}]}
+    sample={"main-table":{"sampled_rows":1,"total_rows":1,"row_source_field_matches":1,
+                          "dialog_source_field_matches":1}}
+    mapping={"main-table":"main-table"}
+    tables=[{"table_id":"main-table","visible":True,"rows":[{"row_id":"fixture-row","visible":True}],
+             "pager":"1–1 de 1"}]
+    if defect=="duplicate":
+        private["main-table"][0]["row_fields"] *= 2
+    elif defect=="omitted":
+        private["main-table"]=[]
+    elif defect=="count":
+        sample["main-table"]["row_source_field_matches"]=2
+    elif defect=="attribute":
+        private["main-table"][0]["detail_fields"][0][1][1][0][1]="onclick"
+    elif defect=="identity":
+        tables[0]["rows"][0]["row_id"]="different-row"
+    if defect=="none":
+        assert visual._private_source_facts(private,sample,mapping)=={"fixture-row-dialog":private["main-table"][0]}
+        assert visual._same_document_source_counts(tables,sample,mapping,private)==(1,1,1)
+    else:
+        with pytest.raises(ValueError):
+            visual._private_source_facts(private,sample,mapping)
+            visual._same_document_source_counts(tables,sample,mapping,private)
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_same_document_reuses_actual_modal_click_and_source_signature_parity(monkeypatch,matches):
+    api=SimpleNamespace(Error=TimeoutError,TimeoutError=TimeoutError)
+    monkeypatch.setitem(sys.modules,"playwright.sync_api",api)
+    page,buttons,button,dialog=Mock(),Mock(),Mock(),Mock()
+    page.locator.side_effect=[buttons,dialog]
+    target="fixed-row-dialog"
+    buttons.evaluate_all.return_value={"targets":[target],
+        "tables":[{"rows":1,"triggers":1,"invalid_rows":0}],"unscoped_rows":0,"other_tables":0}
+    buttons.nth.return_value=button
+    button.evaluate.side_effect=[{"layout":True,"fields":True,"label":True,"dailyRisk":False,
+                                  "independent":matches},True]
+    dialog.evaluate.return_value={"total":0,"explained":0,"unexplained":0,"reason_types":{},
+                                  "unexplained_fields":{}}
+    fact={"row_id":"fixed-row","row_fields":[["Ticker",["PRIVATE-SYNTHETIC",[]]]],
+          "detail_fields":[["Clock",["PRIVATE-CLOCK",[]]]]}
+    proof=visual.audit_row_details(page,float("inf"),source_facts={target:fact})
+    assert button.click.call_count==1
+    assert button.evaluate.call_args_list[0].args[1]=={"target":target,"source":fact}
+    assert proof["source_rows_matched"]==int(matches)
+    assert proof["source_row_fields_matched"]==proof["source_dialog_fields_matched"]==int(matches)
+    assert visual.dashboard_table_details_complete(proof) is matches
+    assert "PRIVATE-" not in json.dumps(proof)
+    if not matches:
+        assert proof["first_failure"]["reason"]=="SOURCE_FIELD_MISMATCH"
+
+
+def test_same_document_wire_is_private_bounded_and_canonical(monkeypatch):
+    expected={"source_sha":"a"*40,"source_tree":"b"*40}
+    document=b"PRIVATE SYNTHETIC HTML"
+    receipt={"case":"positions","state":"OBSERVED","digests":{"document_sha256":sha256(document).hexdigest()},
+             "samples":[{"sample_id":"main-table","sample_kind":"TABLE_ROW_DIALOG","sampled_rows":1,
+                        "row_source_field_matches":1,"dialog_source_field_matches":1}]}
+    private={"main-table":[{"row_id":"fixture-row","row_fields":[["Ticker",["PRIVATE",[]]]],
+                            "detail_fields":[["Clock",["PRIVATE-CLOCK",[]]]]}]}
+    monkeypatch.setattr(visual,"_case_json",lambda *_:b"{}")
+    monkeypatch.setattr(visual,"_same_document_plan",lambda _:{"sample_tables":{"main-table":"main-table"}})
+    wire=visual._same_document_wire("positions",receipt,document,private,expected)
+    assert visual._decode_same_document_wire(wire,"positions",expected)==(receipt,document,private)
+    packet=json.loads(wire)
+    for mutation in ({**packet,"document_base64":"not-base64"},{**packet,"document_base64":"d3Jvbmc="},
+                     {**packet,"document_state":"NO_VERIFICADO"},{**packet,"extra":"private"}):
+        with pytest.raises(ValueError):
+            visual._decode_same_document_wire(json.dumps(mutation).encode(),"positions",expected)
+    with pytest.raises(ValueError):
+        visual._decode_same_document_wire(wire,"risk",expected)
+    large=b"x"*visual.BODY_LIMIT
+    receipt["digests"]["document_sha256"]=sha256(large).hexdigest()
+    bounded=visual._same_document_wire("positions",receipt,large,private,expected)
+    assert len(bounded)<visual.BODY_LIMIT
+    assert visual._decode_same_document_wire(bounded,"positions",expected)==(receipt,None,None)
+    assert b"PRIVATE" not in bounded
+
+
+def test_same_document_session_isolated_from_ordinary_source(postflight_api):
+    module,_=postflight_api
+    target=visual.SEMANTIC_PATH+"?kind="+visual.SAME_DOCUMENT_KIND+"&case_id=positions"
+    assert visual.semantic_request(urlsplit(target))==(visual.SAME_DOCUMENT_KIND,"positions")
+    with pytest.raises(ValueError):
+        visual.semantic_session_request(urlsplit(target),None)
+    old=visual.BoundedPostflightSession(module.CASE_IDS[:1])
+    with pytest.raises(ValueError):
+        visual.semantic_session_request(urlsplit(target),old)
+    same=visual.BoundedPostflightSession(module.CASE_IDS[:1],kind=visual.SAME_DOCUMENT_KIND)
+    with pytest.raises(ValueError):
+        visual.semantic_session_request(urlsplit(_semantic("positions")),same)
+    assert visual.semantic_session_request(urlsplit(target),same)==(visual.SAME_DOCUMENT_KIND,"positions")
+    same.complete("positions");same.finish()
+
+
+def test_same_document_transport_captures_once_and_never_exports_private_packet(postflight_api,monkeypatch):
+    from contextlib import contextmanager
+    module,expected=postflight_api
+    reads=[];sessions=[];proofs=[]
+    @contextmanager
+    def tunnel(coords,env,*,postflight_cases,same_document_cases):
+        assert same_document_cases is True
+        sessions.append(postflight_cases)
+        yield "http://127.0.0.1:12345"
+    def read(url,case,coords):
+        reads.append(case)
+        return module.capture_case(None,case,expected_release_sha=coords["source_sha"],
+                    expected_release_tree=coords["source_tree"]),b"PRIVATE DOCUMENT",{"PRIVATE":"FACT"}
+    def verify(browser,value,document,coords,*,private_tables,deadline):
+        assert document==b"PRIVATE DOCUMENT" and private_tables=={"PRIVATE":"FACT"}
+        proofs.append(value["case_id"])
+        return {"case":value["case_id"],"state":"NO_VERIFICADO","source_scope_complete":False}
+    monkeypatch.setattr(visual,"dashboard_tunnel",tunnel)
+    monkeypatch.setattr(visual,"read_same_document_case",read)
+    monkeypatch.setattr(visual,"read_bounded_postflight_case",lambda *_:pytest.fail("duplicate source read"))
+    monkeypatch.setattr(visual,"audit_same_document",verify)
+    receipt=_browser_receipt(expected)
+    visual.attach_bounded_postflight(receipt,expected,{},browser=Mock())
+    assert reads==proofs==list(module.CASE_IDS)
+    assert len(sessions)==4 and len(receipt["trader_same_document_cases"])==23
+    assert receipt["trader_bounded_postflight_transport"]["browser_same_document_state"]=="NO_VERIFICADO"
+    assert receipt["trader_sql_reconciliation_state"]=="NO_VERIFICADO"
+    assert "PRIVATE" not in json.dumps(receipt)
+
+@pytest.mark.parametrize("rows,blocked", [
+    (None,False), ([],False),
+    ([{"state":"NO_VERIFICADO","source_scope_complete":False}],False),
+    ([{"state":"OBSERVED","source_scope_complete":False,"universal_sql_state":"NO_VERIFICADO"}],False),
+    ([{"state":"BLOQUEADO","source_scope_complete":False}],True),
+    ([{"state":"OBSERVED","source_scope_complete":True}],True),
+    ([{"state":"OBSERVED","source_scope_complete":False,"universal_sql_state":"VALIDADO_RUNTIME"}],True),
+    ([{"state":"EXTRA","source_scope_complete":False}],True),
+])
+def test_same_document_red_is_not_hidden_by_navigation_green(rows,blocked):
+    receipt={"state":"VERIFICADO","trader_sql_reconciliation_state":"NO_VERIFICADO"}
+    if rows is not None:
+        receipt["trader_same_document_cases"]=[
+            {"schema":visual.SAME_DOCUMENT_SCHEMA,"case":"positions","universal_sql_state":"NO_VERIFICADO",
+             "runtime_binding_state":"NO_VERIFICADO","admission_authority":False,"read_only":True,**row}
+            for row in rows]
+    visual.keep_same_document_red(receipt)
+    assert receipt["state"]==("BLOQUEADO" if blocked else "VERIFICADO")
+    assert receipt["trader_sql_reconciliation_state"]=="NO_VERIFICADO"
+    assert ("reason" in receipt)==blocked

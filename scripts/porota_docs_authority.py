@@ -12,14 +12,21 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import subprocess
+import sys
 import unicodedata
 
 import yaml
 
 if __package__:
+    from . import rc6_workflow_authority_guard as workflow_authority
     from .rc6_workflow_authority_guard import require_hold_predeploy, WorkflowAuthorityRed
 else:
-    from rc6_workflow_authority_guard import require_hold_predeploy, WorkflowAuthorityRed
+    # Predeploy invokes this script by path. The delegated catalog verifier
+    # also imports package-qualified peers: bind imports to our own source
+    # checkout, not cwd or an ambient scripts package.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts import rc6_workflow_authority_guard as workflow_authority
+    from scripts.rc6_workflow_authority_guard import require_hold_predeploy, WorkflowAuthorityRed
 
 
 INDEX = "docs/ACTIVE_DOCUMENTATION.md"
@@ -336,8 +343,8 @@ def compare_configured_main_docs_contract_v2(predeploy_text: str, promote_text: 
         from . import rc6_dual_suite_plan as dual
         from .rc6_workflow_authority_guard import _UniqueLoader, _expression
     else:
-        import rc6_dual_suite_plan as dual
-        from rc6_workflow_authority_guard import _UniqueLoader, _expression
+        from scripts import rc6_dual_suite_plan as dual
+        from scripts.rc6_workflow_authority_guard import _UniqueLoader, _expression
     prefix = "DOC_AUTHORITY_CONFIGURED_V2_"
     def strict_text(text, code):
         _require(type(text) is str and 0 < len(text) <= MAX_MARKDOWN, prefix+code)
@@ -427,6 +434,26 @@ def _policy_and_workflows(root: Path, state: str):
     deployment = policy["deployment"]
     _require(deployment.get("release_authority_state") == state
              and "canonical_release_ref" in deployment, "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
+    mode = deployment.get("release_provenance_mode")
+    if mode is not None:
+        _require(state == "CONFIGURED_MAIN" and mode == workflow_authority.MANAGED_MODE
+                 and deployment["canonical_release_ref"] == "main",
+                 "DOC_AUTHORITY_MANAGED_SELECTION_MISMATCH")
+        # Do not duplicate or infer the approved workflow contract from prose:
+        # the exact managed source catalog has a single structural owner.
+        # Its receipt explicitly does not admit release or attest runtime.
+        try:
+            result = workflow_authority.verify(root)
+        except (WorkflowAuthorityRed, OSError, yaml.YAMLError, ValueError, TypeError,
+                KeyError, AttributeError, UnicodeError, RecursionError):
+            raise AuthorityError("DOC_AUTHORITY_MANAGED_WORKFLOW_MISMATCH") from None
+        _require(type(result) is dict and result.get("scope") == "SOURCE_ONLY"
+                 and result.get("stage") == "CONFIGURED_MAIN" and result.get("configured_ref") == "main"
+                 and result.get("provenance_mode") == workflow_authority.MANAGED_MODE
+                 and result.get("release_admission") is False and result.get("automatic_go") is False
+                 and result.get("remote_exclusivity") == "NO_VERIFICADO"
+                 and result.get("runtime") == "NO_VERIFICADO", "DOC_AUTHORITY_MANAGED_WORKFLOW_MISMATCH")
+        return "main"
     if state == "CONFIGURED_MAIN":
         _require(deployment["canonical_release_ref"] == "main", "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
         compare_configured_main_docs_contract_v2(predeploy_text, promote_text)

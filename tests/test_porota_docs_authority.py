@@ -23,12 +23,25 @@ def repository(tmp_path):
                                              "ops/policy/retired-workflows.json",
                                              "ops/policy/test-policy.yaml",
                                              "scripts/porota_docs_authority.py",
+                                             "scripts/rc6_architecture_guard.py",
                                              "scripts/rc6_branch_hygiene_readonly.py"}:
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
     for workflow in (ROOT / ".github/workflows").glob("*.yml"):
         shutil.copyfile(workflow, tmp_path / ".github/workflows" / workflow.name)
+    # The legacy docs tests exercise an explicit synthetic HOLD contract,
+    # not the active managed successor or an authentic release receipt.
+    p = yaml.safe_load((tmp_path / authority.PREDEPLOY).read_text())
+    p["on" if "on" in p else True] = {"workflow_dispatch": {"inputs": {
+        name: {"required": True, "type": "string"} for name in ("candidate_sha", "base_sha")}}}
+    p["concurrency"] = {"group": "porota-predeploy-v2-hold-${{ github.run_id }}",
+                        "cancel-in-progress": False}
+    p["jobs"]["artifact-gate"]["if"] = False
+    (tmp_path / authority.PREDEPLOY).write_text(yaml.safe_dump(p))
+    q = yaml.safe_load((tmp_path / authority.PROMOTE).read_text())
+    q["jobs"]["promote"]["if"] = False
+    (tmp_path / authority.PROMOTE).write_text(yaml.safe_dump(q))
     evidence = ("docs/history/old.md", "docs/audit/dated.md",
                 "docs/auditoria-rc6/pending.md", "POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md")
     for name in evidence:
@@ -41,6 +54,7 @@ def repository(tmp_path):
     index.write_text(prefix + authority.CLASSIFIED_START + "\n" + "".join(
         f"- [{name}]({posixpath.relpath(name, 'docs')}) — {authority.nonactive_kind(name)}\n"
         for name in evidence) + authority.CLASSIFIED_END + suffix)
+    _fixture_release_state(tmp_path, "SOURCE_BRIDGE_HOLD", None)
     subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
     return tmp_path
 
@@ -59,6 +73,16 @@ def test_actual_repository_vigency_guard_is_green_and_does_not_assert_runtime():
 
 def test_historical_and_audit_records_never_become_active_scope(repository):
     assert authority.verify(repository)["evidence_or_history"] == 4
+
+
+def test_permanent_quality_guard_requires_a_tracked_architecture_source(repository):
+    path = "scripts/rc6_architecture_guard.py"
+    # The policy is active, so its canonical guard must be tracked. An
+    # untracked file or copied documentation cannot satisfy the contract.
+    subprocess.run(["git", "-C", str(repository), "rm", "--cached", "-f", path], check=True)
+    assert (repository / path).is_file()
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_LINK_MISSING:AGENTS.md:" + path):
+        authority.verify(repository)
 
 
 @pytest.mark.parametrize("text,rule", [
@@ -187,6 +211,7 @@ def _fixture_release_state(repository, state, ref):
     index.write_text(text)
     policy = repository / authority.POLICY
     value = yaml.safe_load(policy.read_text())
+    value["deployment"].pop("release_provenance_mode", None)
     value["deployment"]["release_authority_state"] = state
     value["deployment"]["canonical_release_ref"] = ref
     policy.write_text(yaml.safe_dump(value))
@@ -504,3 +529,55 @@ def test_configured_v2_boundary_rejects_ambiguous_yaml():
     for left, right in ((pre+"\non: {}\n",promote), (pre,promote+"\non: {}\n")):
         with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CONFIGURED_V2_"):
             authority.compare_configured_main_docs_contract_v2(left,right)
+
+
+def test_managed_docs_authority_uses_exact_catalog_and_does_not_admit_release(tmp_path):
+    """A real pinned source snapshot, not a mocked success or hypothetical graph."""
+    paths = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z"]).decode().split("\0")
+    for name in filter(None, paths):
+        source, target = ROOT / name, tmp_path / name
+        if source.is_file() and not source.is_symlink():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+    policy = tmp_path / authority.POLICY
+    value = yaml.safe_load(policy.read_text())
+    assert value["deployment"]["release_provenance_mode"] == "GITHUB_MANAGED_V1"
+    assert authority._policy_and_workflows(tmp_path, "CONFIGURED_MAIN") == "main"
+    original_policy = policy.read_text()
+    for field, invalid in (("release_provenance_mode", "UNKNOWN"),
+                           ("canonical_release_ref", "unreviewed"),
+                           ("release_authority_state", "SOURCE_BRIDGE_HOLD")):
+        mutated = yaml.safe_load(original_policy)
+        mutated["deployment"][field] = invalid
+        policy.write_text(yaml.safe_dump(mutated))
+        with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_"):
+            authority._policy_and_workflows(tmp_path, "CONFIGURED_MAIN")
+    policy.write_text(original_policy)
+    for name in (authority.PREDEPLOY, authority.PROMOTE):
+        path = tmp_path / name
+        original = path.read_text()
+        path.write_text(original + "\n# altered pinned workflow bytes\n")
+        with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_MANAGED_WORKFLOW_MISMATCH"):
+            authority._policy_and_workflows(tmp_path, "CONFIGURED_MAIN")
+        path.write_text(original)
+
+
+def test_documentation_cli_by_file_path_matches_predeploy(tmp_path):
+    """The actual workflow invokes the file, not a package-qualified module."""
+    import os
+    import sys
+
+    env = dict(os.environ)
+    # Keep dependency-only locations; do not let pytest's repository path mask
+    # the direct-file nested scripts import boundary.
+    env["PYTHONPATH"] = os.pathsep.join(
+        value for value in env.get("PYTHONPATH", "").split(os.pathsep)
+        if value and Path(value).resolve() != ROOT
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/porota_docs_authority.py"),
+         "--repository", str(ROOT)], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "DOC_AUTHORITY=GREEN" in result.stdout

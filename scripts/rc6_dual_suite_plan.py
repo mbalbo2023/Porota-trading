@@ -213,7 +213,7 @@ def _source_bound_plan(root):
                      "declared_selector_sha256": canonical_digest(definitions),
                      "whole_historical": path in historical,
                      "historical_exact_nodes": delegated})
-    for name, expected in scope._RESTORED_PRODUCT_BLOBS.items():
+    for name, expected in scope.restored_product_blobs(root).items():
         _require(scope._git_blob_sha(_read_regular(root, name)) == expected,
                  "DUAL_SUITE_RESTORED_PRODUCT_BLOB_DRIFT")
     return {"schema": "rc6.dual-suite-plan.v4", "state": "SOURCE_BRIDGE_HOLD_PROPOSAL",
@@ -319,8 +319,15 @@ def verify_source(root):
     try:
         observed = strict_json(_read_regular(root, POLICY, 512 * 1024))
         deployment = yaml.safe_load(_read_regular(root, "ops/policy/porota-policy.yaml", 65536))["deployment"]
-        _require(deployment["release_authority_state"] == "SOURCE_BRIDGE_HOLD"
-                 and deployment["canonical_release_ref"] is None, "DUAL_SUITE_SOURCE_HOLD_REQUIRED")
+        source_hold = (deployment["release_authority_state"] == "SOURCE_BRIDGE_HOLD"
+                       and deployment["canonical_release_ref"] is None
+                       and deployment.get("release_provenance_mode") is None)
+        managed_source = (deployment["release_authority_state"] == "CONFIGURED_MAIN"
+                          and deployment["canonical_release_ref"] == "main"
+                          and deployment.get("release_provenance_mode") == "GITHUB_MANAGED_V1")
+        # This selects only collection scope. No artifact or runtime authority
+        # originates here and the unchanged historical inventory must still match.
+        _require(source_hold or managed_source, "DUAL_SUITE_SOURCE_HOLD_REQUIRED")
         scope = yaml.safe_load(_read_regular(root, "ops/policy/test-policy.yaml", 65536))["productive_scope"]
         _require(scope["roots"] == ["."] and [r["path"] for r in scope["exclusions"]] ==
                  ["tests/test_rc6_fund_native_paper.py"] and scope.get(PARTITION_KEY) == PARTITION_HOLD,

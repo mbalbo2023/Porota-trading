@@ -122,13 +122,23 @@ def test_candidate_tree_mismatch_fails_closed(tmp_path):
 
 
 def test_predeploy_stays_off_droplet_and_builds_once():
-    assert PREDEPLOY.count("uses: docker/build-push-action@v7") == 1
-    assert "load: true" in PREDEPLOY and "push: false" in PREDEPLOY
-    assert "cache-from: type=gha,scope=porota-rc6-predeploy-v2" in PREDEPLOY
-    assert "cache-to: type=gha,scope=porota-rc6-predeploy-v2" in PREDEPLOY
+    workflow = yaml.safe_load(PREDEPLOY)
+    jobs = workflow['jobs']
+    builds = [(job_id, step) for job_id, job in jobs.items() for step in job['steps']
+              if step.get('uses', '').startswith('docker/build-push-action@')]
+    assert len(builds) == 1
+    job_id, build = builds[0]
+    assert job_id == 'artifact-gate'
+    assert build['name'] == 'Build candidate exactly once'
+    assert build['uses'] == 'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc'
+    assert build['with']['load'] is True and build['with']['push'] is False
+    assert build['with']['cache-from'] == 'type=gha,scope=porota-rc6-predeploy-v2'
+    assert build['with']['cache-to'].split(',')[:2] == ['type=gha', 'scope=porota-rc6-predeploy-v2']
+    assert jobs['artifact-gate']['needs'] == 'admit'
+    assert all(job['runs-on'] == 'ubuntu-24.04' for job in jobs.values())
     assert "ssh " not in PREDEPLOY
     assert "scp " not in PREDEPLOY
-    assert yaml.safe_load(PREDEPLOY)['permissions'] == {'contents': 'read'}
+    assert workflow['permissions'] == {'contents': 'read'}
 
 
 def test_governed_gate_rejects_actual_pytest_skip_and_xfail_receipts(tmp_path):

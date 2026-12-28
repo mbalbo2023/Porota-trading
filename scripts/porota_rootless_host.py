@@ -503,6 +503,61 @@ def download_evidence(raw, release):
     return {"deployment_sha": receipt["deployment_sha"], "download_receipt_sha256": hashlib.sha256(raw).hexdigest()}
 
 
+
+def reserve_managed_promotion(state, *, release, raw_download, managed_ci, attempt, current):
+    """Reserve one exact release tree before runtime mutation, under deploy_owner_lock.
+
+    The reviewed Actions controller authenticates GitHub metadata before transfer.
+    This host-side journal prevents cross-run replay, including interrupted
+    promotions. It is not a new issuer or an independent signature.
+    """
+    from scripts.porota_release import _json
+
+    download_evidence(raw_download, release)
+    receipt = _json(raw_download)
+    require(type(managed_ci) is dict and receipt.get("managed_ci") == managed_ci
+            and receipt["deployment_sha"] == release["source_sha"]
+            and type(receipt.get("promotion_run_id")) is int and receipt["promotion_run_id"] > 0
+            and type(receipt.get("promotion_run_attempt")) is int and receipt["promotion_run_attempt"] == 1
+            and attempt == f'{receipt["promotion_run_id"]}-1'
+            and release["build_run_attempt"] == 1,
+            "MANAGED_PROMOTION_IDENTITY_MISMATCH")
+    require(type(current) is dict and current.get("source_tree") != release["source_tree"],
+            "MANAGED_PROMOTION_ALREADY_CURRENT")
+    parent = private_dir(Path(state) / "consumed-promotions")
+    claim = parent / (release["source_tree"] + ".json")
+    record = {"schema": "rc6.managed-promotion.claim.v1",
+              "source_sha": release["source_sha"], "source_tree": release["source_tree"],
+              "image_id": release["image_id"], "predeploy_run_id": receipt["run_id"],
+              "predeploy_run_attempt": receipt["run_attempt"], "artifact_id": receipt["artifact_id"],
+              "artifact_digest": receipt["artifact_digest"],
+              "promotion_run_id": receipt["promotion_run_id"], "promotion_run_attempt": 1,
+              "download_receipt_sha256": hashlib.sha256(raw_download).hexdigest(),
+              "state": "RESERVED_NO_REUSE"}
+    raw = (json.dumps(record, sort_keys=True) + "\n").encode()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(claim, flags, 0o600)
+    except FileExistsError as exc:
+        raise Hold("MANAGED_PROMOTION_ALREADY_RESERVED") from exc
+    except OSError as exc:
+        raise Hold("MANAGED_PROMOTION_RESERVATION_FAILED") from exc
+    # Do not unlink even on failed write: the inode is the irrevocable claim.
+    # A successful return guarantees persistence before any runtime mutation.
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        raise Hold("MANAGED_PROMOTION_RESERVATION_FAILED") from exc
+    return record
+
 def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="IOL_REST",
                            physical_evidence=None):
     """Write an IOL-only active release marker; keep signed archive readers compatible."""
@@ -2368,8 +2423,14 @@ class Host:
         release_dir = no_alias(release_dir)
         release = verify_release(release_dir, expected_sha=source_sha, expected_tree=source_tree)
         download_path = release_dir.parent / "download.json"
-        download = (download_evidence(read_regular(download_path, 4096), release)
-                    if download_path.exists() or download_path.is_symlink() else {})
+        raw_download = (read_regular(download_path, 4096)
+                        if download_path.exists() or download_path.is_symlink() else None)
+        download = download_evidence(raw_download, release) if raw_download is not None else {}
+        # verify_release has already validated the code receipt against the package.
+        managed_ci = decode(read_regular(release_dir / "code-tests.json", 1048576)).get("managed_ci")
+        if managed_ci is not None:
+            require(raw_download is not None and transition is None and fi_admin is None,
+                    "MANAGED_PROMOTION_REQUIRES_EXACT_DEPLOY")
         manifest = read_regular(release_dir / "porota-deploy-bundle-v2-manifest.json", 2 * 1024**2)
         require(hashlib.sha256(manifest).hexdigest() ==
                 release["members"]["porota-deploy-bundle-v2-manifest.json"]["sha256"], "MANIFEST_CHANGED")
@@ -2426,6 +2487,10 @@ class Host:
             if transition is not None:
                 self.receipt["migration_pending"] = True
             initial_migration_retry = False
+            if managed_ci is not None:
+                self.receipt["managed_promotion_claim"] = reserve_managed_promotion(
+                    self.identity.state, release=release, raw_download=raw_download,
+                    managed_ci=managed_ci, attempt=attempt, current=current)
             if current:
                 self.resume_cleanup(current, current_path)
                 initial_migration_retry = (
@@ -2745,6 +2810,7 @@ def main(argv=None):
             from scripts.porota_rootless_jobs import scheduler_lock, verified_host
             from scripts.rc6_iol_installed_inventory import run_host_inventory
             from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+            from scripts.rc6_telegram_ack_postflight import observe_telegram_postflight
 
             with scheduler_lock(manager.identity):
                 manager, current, release = verified_host(manager.root, manager.identity)
@@ -2753,6 +2819,7 @@ def main(argv=None):
                         "INVENTORY_INSTALLED_RELEASE_MISMATCH")
                 result = run_host_inventory(manager, current)
                 result["runtime_metrics"] = observe_runtime_metrics(manager, current)
+                result["telegram_ack_postflight"] = observe_telegram_postflight(manager, current, host_api=sys.modules[__name__])
         else:
             require(all((args.release_dir, args.source_sha, args.source_tree, args.attempt)), "RELEASE_ARGUMENTS_REQUIRED")
             result = manager.deploy(args.release_dir, args.source_sha, args.source_tree, args.attempt,

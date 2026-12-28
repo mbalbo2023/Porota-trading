@@ -247,3 +247,109 @@ def test_projection_reordering_detected(db,monkeypatch):
 def test_invalid_offset_never_observed(db,offset):
     proof,raw=capture(db,offset=offset)
     assert proof["state"]=="NO_VERIFICADO" and raw is None
+
+
+def test_native_signals_have_separate_scope_and_private_field_plan(db):
+    private=[]
+    proof,raw=audit.capture_signal_render(db,now=fixture.NOW,
+        expected_release_sha="a"*40,expected_release_tree="b"*40,private_fields_sink=private.append)
+    assert proof["schema"]=="rc6.trader-native-signals-same-cut-render.v1"
+    assert proof["route"]=="/analitica/senales" and proof["state"]=="OBSERVED"
+    assert proof["total_rows"]==11 and proof["sampled_rows"]==10
+    assert proof["population_source_counts"]=={"PRODUCTION_PAPER":11,"PAPER":0,"LEGACY_IMPORT":0}
+    assert proof["page_source_counts"]=={"PRODUCTION_PAPER":10,"PAPER":0,"LEGACY_IMPORT":0}
+    assert proof["document_sha256"]==hashlib.sha256(raw).hexdigest()
+    assert proof["source_scope_complete"] is False and proof["universal_sql_state"]=="NO_VERIFICADO"
+    soup=BeautifulSoup(raw,"html.parser")
+    rs=soup.select("#main-table tr[data-row=true]")
+    assert len(rs)==10 and all("PRIVATE13" not in r.get_text() and "PRIVATE100" not in r.get_text() for r in rs)
+    assert [r["id"] for r in rs]==[r["row_id"] for r in private[0]["main-table"]]
+    assert sum(len(r["row_fields"]) for r in private[0]["main-table"])==proof["row_source_field_matches"]
+    assert sum(len(r["detail_fields"]) for r in private[0]["main-table"])==proof["dialog_source_field_matches"]
+    assert all(x not in json.dumps(proof) for x in ("PRIVATE","private-key","row_fields","detail_fields"))
+    assert all("Resultado PAPER" in [field[0] for field in row["row_fields"]] for row in private[0]["main-table"])
+
+
+def test_native_signals_later_page_and_scope_exclusion(db):
+    proof,raw=audit.capture_signal_render(db,now=fixture.NOW,offset=10)
+    assert proof["state"]=="OBSERVED" and proof["total_rows"]==11 and proof["sampled_rows"]==1
+    assert proof["page_offset"]==10 and proof["native_gate_counts"]["hold_without_gate"]==1
+    soup=BeautifulSoup(raw,"html.parser")
+    assert [r.get_text() for r in soup.select("#main-table tr[data-row=true]")]
+    assert "/analitica/senales?offset=0" in raw.decode()
+
+
+def _capture_native_private(db,private):
+    return audit.capture_signal_render(db,now=fixture.NOW,
+        expected_release_sha="a"*40,expected_release_tree="b"*40,private_fields_sink=private.append)
+
+
+def test_native_projection_cannot_substitute_mixed_scope(db,monkeypatch):
+    actual=Projection.decisions
+    monkeypatch.setattr(Projection,"decisions",lambda self,*,paper_only=False:actual(self,paper_only=False))
+    private=[]
+    proof,raw=_capture_native_private(db,private)
+    assert proof["state"]=="BLOQUEADO" and raw is None and private==[]
+
+
+def test_native_signal_render_field_substitution_rejected(db,monkeypatch):
+    actual=routes.build_page
+    def altered(path,*args,**kwargs):
+        document,headers=actual(path,*args,**kwargs)
+        if path==audit.SIGNAL_ROUTE:
+            parsed=BeautifulSoup(document,"html.parser")
+            cell=parsed.select_one("#main-table tr[data-row=true] td[data-label='Resultado PAPER']")
+            cell.string="APERTO REAL"
+            return str(parsed),headers
+        return document,headers
+    monkeypatch.setattr(routes,"build_page",altered)
+    private=[]
+    proof,raw=_capture_native_private(db,private)
+    assert proof["state"]=="BLOQUEADO" and raw is None and private==[]
+
+
+def test_native_private_expectations_omit_ambiguous_labels_but_keep_independent_facts(db):
+    private=[]
+    proof,raw=_capture_native_private(db,private)
+    assert proof["state"]=="OBSERVED" and raw
+    rows=private[0]["main-table"]
+    for record in rows:
+        labels=[field[0] for field in record["detail_fields"]]
+        assert len(labels)==len(set(labels)) and "Fuente" not in labels
+        assert "Resultado PAPER" in labels and "Ticker" in labels
+    # Both displayed source facts exist; omission is deliberate and not a
+    # fabricated zero or a claim the entire modal has independent fields.
+    dialog=BeautifulSoup(raw,"html.parser").select_one("#main-table tr[data-row=true] dialog")
+    assert [x.get_text(strip=True) for x in dialog.select("dl.facts dt")].count("Fuente")==2
+    assert proof["dialog_source_field_matches"]<proof["dialog_projection_field_matches"]
+
+
+def test_native_zero_does_not_count_legacy_orders_and_private_empty_is_explicit(db):
+    with sqlite3.connect(db) as c:
+        c.execute("DELETE FROM paper_decisions WHERE source='PRODUCTION_PAPER'")
+    private=[]
+    proof,raw=_capture_native_private(db,private)
+    assert proof["state"]=="OBSERVED" and proof["total_rows"]==proof["sampled_rows"]==0
+    assert private==[{"main-table":[]}]
+    assert not BeautifulSoup(raw,"html.parser").select("#main-table tr[data-row=true]")
+    mixed,_=capture(db)
+    assert mixed["total_rows"]==2
+
+
+def test_native_gate_identity_and_unsafe_ledger_do_not_release_private_values(db):
+    private=[]
+    with sqlite3.connect(db) as c:
+        c.execute("UPDATE trade_gate_evaluations SET symbol='OTHER' WHERE id=12")
+    proof,raw=_capture_native_private(db,private)
+    assert proof["state"]=="BLOQUEADO" and raw is None and private==[]
+    with sqlite3.connect(db) as c:
+        c.execute("UPDATE observer_state SET real_orders_sent=1 WHERE id=1")
+    proof,raw=_capture_native_private(db,private)
+    assert proof["state"]=="BLOQUEADO" and raw is None and private==[]
+
+
+def test_private_plan_requires_paired_release_coordinates(db):
+    private=[]
+    proof,raw=audit.capture_signal_render(db,now=fixture.NOW,expected_release_sha="a"*40,
+                                          private_fields_sink=private.append)
+    assert proof["state"]=="NO_VERIFICADO" and raw is None and private==[]

@@ -562,7 +562,7 @@ def _observation_timer_verified(receipt, scheduler):
 _BOUNDED_CASES_KEY = 'trader_bounded_postflight_cases'
 _BOUNDED_TRANSPORT_KEY = 'trader_bounded_postflight_transport'
 _BOUNDED_CASE_SCOPE = 'SEPARATE_BOUNDED_SQL_RENDER_CAPTURES_ONLY'
-_BOUNDED_CASE_COUNTS = (0, 6, 12, 18, 22)
+_BOUNDED_CASE_COUNTS = (0, 6, 12, 18, 23)
 _BOUNDED_UNKNOWN_FIELDS = ('universal_sql_state', 'browser_same_document_state', 'runtime_binding_state')
 _BOUNDED_TRANSPORT_FIELDS = {
     'schema', 'state', 'reason', 'read_only', 'verified_sessions', 'case_count',
@@ -707,6 +707,23 @@ def _bounded_case_audit(receipt, dashboard):
                        else 'BOUNDED_TRADER_POSTFLIGHT_INCOMPLETE' if state == 'NO_VERIFICADO' else None)}
 
 
+def _telegram_ack_integral(receipt):
+    """Validate only the inventory receipt from the same physical procedure."""
+    from scripts.rc6_telegram_ack_postflight import telegram_postflight_valid
+    from scripts import porota_rootless_host as host_api
+    proof = _evidence_row(receipt.get('installed_inventory')).get('telegram_ack_postflight')
+    result = {'state': 'NO_VERIFICADO', 'reason': 'TELEGRAM_ACK_POSTFLIGHT_UNAVAILABLE',
+              'recipient_verification_state': 'NO_VERIFICADO', 'release_delivery_binding_state': 'NO_VERIFICADO'}
+    if proof is None:
+        return result
+    if not telegram_postflight_valid(proof, receipt, host_api=host_api):
+        if type(proof) is dict and proof.get('state') == 'NO_VERIFICADO' and proof.get('runtime_identity_state') == 'NO_VERIFICADO':
+            return result
+        return {**result, 'state': 'BLOQUEADO', 'reason': 'TELEGRAM_ACK_POSTFLIGHT_RECEIPT_INVALID'}
+    return {**result, 'state': proof['state'], 'reason': proof['reason'],
+            'ack_window_state': proof['sql_ack']['ack_window_state']}
+
+
 def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_succeeded):
     """Record Actions' integral verdict without rewriting the physical result."""
     from scripts.porota_rootless_jobs import release_evidence_valid
@@ -777,10 +794,14 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
             bounded_state = 'BLOQUEADO'
             state, reason = 'BLOQUEADO', 'INTEGRAL_POSTFLIGHT_INCOMPLETE'
     bounded_cases = _bounded_case_audit(receipt, dashboard)
+    telegram_ack = _telegram_ack_integral(receipt) if operation == 'deploy' and host_succeeded else {'state':'NO_VERIFICADO','reason':'TELEGRAM_ACK_POSTFLIGHT_UNAVAILABLE'}
+    if telegram_ack['state'] == 'BLOQUEADO':
+        state, reason = 'BLOQUEADO', 'TELEGRAM_ACK_POSTFLIGHT_BLOCKED'
     if operation == 'deploy' and bounded_cases['state'] == 'BLOQUEADO':
         state, reason = 'BLOQUEADO', 'BOUNDED_TRADER_POSTFLIGHT_BLOCKED'
     phases['integral_audit'] = {'state': state, 'reason': reason, 'scope': 'DEPLOY_V2_POSTFLIGHT',
                                 'trader_bounded_postflight': bounded_cases,
+                                'telegram_ack_postflight': telegram_ack,
                                 'bounded_postflight_state': bounded_state,
                                 'trader_sql_reconciliation_state': 'NO_VERIFICADO',
                                 'observed_at': datetime.now(timezone.utc).isoformat(), 'checks': checks}

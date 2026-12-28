@@ -425,6 +425,10 @@ class SourceBridgeControlTests(unittest.TestCase):
                     target = base / path
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.touch()
+            # Match the real reviewed source stage when copying its exact product fixture.
+            policy = active / "ops/policy/porota-policy.yaml"
+            policy.parent.mkdir(parents=True, exist_ok=True)
+            policy.write_bytes((root / "ops/policy/porota-policy.yaml").read_bytes())
             for name in scope._RESTORED_PRODUCT_BLOBS:
                 target = active / name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -459,6 +463,10 @@ class SourceBridgeControlTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as scratch:
             active, old = Path(scratch) / "current", Path(scratch) / "old"
+            # Match the real reviewed source stage when copying its exact product fixture.
+            policy = active / "ops/policy/porota-policy.yaml"
+            policy.parent.mkdir(parents=True, exist_ok=True)
+            policy.write_bytes((root / "ops/policy/porota-policy.yaml").read_bytes())
             for name in scope._RESTORED_PRODUCT_BLOBS:
                 target = active / name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -469,6 +477,22 @@ class SourceBridgeControlTests(unittest.TestCase):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text("original historical test")
             scope.verify_collision_source(active, old)
+            # New source fixture is allowed only in the exact managed stage,
+            # never by removing the old historical pin or omitting the policy.
+            import yaml
+            active_pin = scope.restored_product_blobs(active)
+            if active_pin != scope._RESTORED_PRODUCT_BLOBS:
+                policy_raw = policy.read_bytes()
+                document = yaml.safe_load(policy_raw)
+                document["deployment"].update(release_authority_state="SOURCE_BRIDGE_HOLD",
+                                              canonical_release_ref=None)
+                document["deployment"].pop("release_provenance_mode", None)
+                policy.write_text(yaml.safe_dump(document))
+                self.assertEqual(scope.restored_product_blobs(active), scope._RESTORED_PRODUCT_BLOBS)
+                with self.assertRaisesRegex(ValueError, "RESTORED_PRODUCT_BLOB_DRIFT"):
+                    scope.verify_collision_source(active, old)
+                policy.write_bytes(policy_raw)
+                scope.verify_collision_source(active, old)
             product = active / next(iter(scope._RESTORED_PRODUCT_BLOBS))
             before = product.read_bytes()
             product.write_bytes(before + b"# drift")
@@ -526,7 +550,10 @@ class SourceBridgeControlTests(unittest.TestCase):
                 blocked = porota_ci.run_code_tests(fixture, receipt_path, identity)
             execute.assert_not_called()
             self.assertEqual(blocked["status"], "FAIL")
-            self.assertEqual(blocked["runner_phase"], "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED")
+            deployment = yaml.safe_load((root / "ops/policy/porota-policy.yaml").read_text())["deployment"]
+            managed = deployment.get("release_provenance_mode") == "GITHUB_MANAGED_V1"
+            self.assertEqual(blocked["runner_phase"], "MANAGED_CI_RECEIPT_UNVERIFIED" if managed
+                             else "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED")
             # Not even exact source planning can self-admit the release runner.
             self.assertEqual(json.loads(receipt_path.read_text()), blocked)
             path = fixture / "tests/test_rc6_main_pr_governance.py"
@@ -664,16 +691,25 @@ class SourceBridgeControlTests(unittest.TestCase):
                 g.validate_workflow(raw, jobs, path)
             return
         policy = yaml.safe_load((root / g.POLICY_PATH).read_text())["deployment"]
-        self.assertEqual(policy["release_authority_state"], "SOURCE_BRIDGE_HOLD",
-                         "CONFIGURED_MAIN requires an explicitly reviewed test migration")
-        self.assertIsNone(policy["canonical_release_ref"])
         # The original bridge admission fixture still checks 36 exact paths;
-        # this later source-only compaction has its own reviewed catalogue.
+        # the later compaction and explicit managed revision are separately
+        # reviewed. A mere policy flip remains denied by source authority.
         from scripts import rc6_workflow_authority_guard as authority
         manifest = json.loads((root / "ops/policy/retired-workflows.json").read_text())
+        managed = authority.MANAGED_REVISION in manifest
+        expected_stage = "CONFIGURED_MAIN" if managed else "SOURCE_BRIDGE_HOLD"
+        self.assertEqual(policy["release_authority_state"], expected_stage)
+        self.assertEqual(policy["canonical_release_ref"], "main" if managed else None)
+        self.assertEqual(policy.get("release_provenance_mode"), "GITHUB_MANAGED_V1" if managed else None)
         if "post_bridge_compaction" in manifest:
             receipt = authority.verify(root)
-            self.assertEqual(receipt["stage"], "SOURCE_BRIDGE_HOLD")
+            self.assertEqual(receipt["stage"], expected_stage)
+            if managed:
+                self.assertEqual(receipt["configured_ref"], "main")
+                self.assertEqual(receipt["provenance_mode"], "GITHUB_MANAGED_V1")
+                self.assertEqual(receipt["scope"], "SOURCE_ONLY")
+                self.assertFalse(receipt["release_admission"])
+                self.assertEqual(receipt["runtime"], "NO_VERIFICADO")
             self.assertEqual(receipt["catalog_size"], 15)
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)
@@ -794,19 +830,41 @@ class SourceBridgeControlTests(unittest.TestCase):
             policy.write_text("deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: null\n")
             pins = {name: (digest, digest) for name in scope._MIXED_CONTROL_SOURCE_PINS if name in files
                     for digest in [hashlib.sha256((old / name).read_bytes()).hexdigest()]}
+            hold = "deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: null\n"
+            configured = "deployment:\n  release_authority_state: CONFIGURED_MAIN\n  canonical_release_ref: main\n"
+            managed = configured + "  release_provenance_mode: GITHUB_MANAGED_V1\n"
+            # The same exact historical nodes remain historical on both reviewed
+            # source stages; their result grants no admission or runtime authority.
             with patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", pins):
-                self.assertEqual(scope.historical_workflow_cases(root, old, list(files)), nodes)
-            altered = root / nodes[0].split("::")[0]
-            altered.write_text(altered.read_text() + "# drift")
-            with patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", pins):
+                for source_policy in (hold, managed):
+                    policy.write_text(source_policy)
+                    with self.subTest(policy=source_policy):
+                        self.assertEqual(scope.historical_workflow_cases(root, old, list(files)), nodes)
+                altered = root / nodes[0].split("::")[0]
+                original = altered.read_bytes()
+                altered.write_bytes(original + b"# drift")
+                for source_policy in (hold, managed):
+                    policy.write_text(source_policy)
+                    with self.subTest(drift=source_policy):
+                        with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
+                            scope.historical_workflow_cases(root, old, list(files))
+                altered.write_bytes(original)
+                for source_policy in (configured, configured + "  release_provenance_mode: UNKNOWN\n"):
+                    policy.write_text(source_policy)
+                    with self.subTest(legacy=source_policy):
+                        with self.assertRaisesRegex(ValueError, "CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED"):
+                            scope.historical_workflow_cases(root, old, list(files))
+                for source_policy in (hold.replace("null", "main"),
+                                      hold + "  release_provenance_mode: GITHUB_MANAGED_V1\n",
+                                      managed.replace("canonical_release_ref: main", "canonical_release_ref: other"),
+                                      managed.replace("CONFIGURED_MAIN", "UNKNOWN")):
+                    policy.write_text(source_policy)
+                    with self.subTest(invalid=source_policy):
+                        with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
+                            scope.historical_workflow_cases(root, old, list(files))
+                policy.write_text(managed)
                 with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
-                    scope.historical_workflow_cases(root, old, list(files))
-            policy.write_text("deployment:\n  release_authority_state: CONFIGURED_MAIN\n  canonical_release_ref: main\n")
-            with self.assertRaisesRegex(ValueError, "CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED"):
-                scope.historical_workflow_cases(root, old, list(files))
-            policy.write_text("deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: main\n")
-            with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
-                scope.historical_workflow_cases(root, old, list(files))
+                    scope.historical_workflow_cases(root, old, list(files)[1:])
 
     def test_both_exact_partitions_exec_and_historical_node_accounting(self):
         from scripts import rc6_main_ci_scope as scope

@@ -1,6 +1,8 @@
 """Actual-source and adversarial static workflow inventory regression tests."""
+import base64
 import json
 import hashlib
+import zlib
 from pathlib import Path
 import shutil
 
@@ -17,6 +19,46 @@ REARM = "rc6-paper-rearm-production.yml"
 LOCAL_BINDING = "rc6-security-local-provider-binding-readonly.yml"
 LOCAL_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
 
+# Last exact protected-main HOLD tree. These saved bytes are data, never
+# imported or run. Pin each decoded member independently of fixture metadata.
+_HOLD_FIXTURE = ROOT / "tests/fixtures/rc6_github_managed_predecessor_20261228.json"
+_HOLD_FILES = {
+    'scripts/porota_actions_host.py': (85011, "d9e85d107f3c18df45355f8524200230dc95042fb403050af30fb548b08d64bf"),
+    'tests/test_porota_actions_host.py': (86718, "426a7963642317c0199ecabff4dc2d2798bc002bb024964472b907fc86849948"),
+    'tests/test_rc6_trader_bounded_postflight.py': (13273, "533712d11d2a10b2ae44c30edc517ac739b7212f1b60dc6145a600b9a4a28186"),
+    "scripts/rc6_trader_bounded_postflight.py": (32708, "29d145d34c2e328091996e1218543c9aeacf0c2a3fbdf092fcc92efb355b0d65"),
+    "scripts/rc6_dashboard_playwright_postdeploy.py": (117268, "5255331ff1f7b580e70387fd74f7c0ded84d62b9b96dfe8ddcd2b5944f654dc2"),
+    "tests/test_rc6_302_dashboard_volume.py": (34199, "3fc1bb7a417a6abbd665f5317edae680703e824855fe5e8ee64832640532a5cb"),
+    "tests/test_rc6_control_attested_key_canary.py": (23267, "ab53f0bc33f488698bd4e3ba50009e330cdf6c569180f11b1fa6ea34f1a40880"),
+    ".github/workflows/porota-predeploy-v2.yml": (28693, "94e3ff5a844038b6f8a718a270f1d88297f8f44220cf675f725e83e860a50698"),
+    ".github/workflows/porota-deploy-v2-promote-production.yml": (8498, "f00b69c972bf1cb19d80fce6ff163bf62360ca991cee4c942bed56bd01d0cd39"),
+    "ops/policy/retired-workflows.json": (195526, "d6de0745dc1b8349b47ed595b721ded8002f87bdaa98e951fdd6f6594667579e"),
+    "ops/policy/porota-policy.yaml": (7418, "e050dfe915c5c8e69696763eb63a9f5e07c9fd952088c318038e194e8bbf6645"),
+    "scripts/rc6_dual_suite_plan.py": (70698, "9f906591bba956ef089b3ce78a4af5dbcea75baee7912f932406f8be4b97fe4b"),
+    "tests/test_rc6_control_provenance_canary.py": (29359, "cfb224e6e067339e119931ce0f650c6f5e2e5665ea1601849acdb45fecfa5be6"),
+}
+
+
+def restore_exact_hold_fixture(destination):
+    raw = _HOLD_FIXTURE.read_bytes()
+    assert len(raw) <= 256 * 1024  # exact additional archived bounded source, not a runtime payload limit
+    fixture = json.loads(raw)
+    assert set(fixture) == {"schema", "commit", "tree", "files"}
+    assert fixture["schema"] == "rc6.exact-hold-predecessor-fixture.v1"
+    assert fixture["commit"] == "298ad896e289dfac82b5ed779e3a3e82cb1e1cad"
+    assert fixture["tree"] == "2fa85d0508379d437a114bd63d8ec0bf859042f5"
+    assert set(fixture["files"]) == set(_HOLD_FILES)
+    for name, (size, expected_sha256) in _HOLD_FILES.items():
+        row = fixture["files"][name]
+        assert set(row) == {"size", "sha256", "zlib_base64"}
+        assert (row["size"], row["sha256"]) == (size, expected_sha256)
+        packed = base64.b64decode(row["zlib_base64"], validate=True)
+        inflater = zlib.decompressobj()
+        data = inflater.decompress(packed, size + 1)
+        assert inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail
+        assert len(data) == size and hashlib.sha256(data).hexdigest() == expected_sha256
+        (destination / name).write_bytes(data)
+
 
 @pytest.fixture
 def repo(tmp_path):
@@ -32,7 +74,10 @@ def repo(tmp_path):
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, destination)
-    # Exact reviewed compact source HOLD, not simulated active authority.
+    # Managed source is tested independently below. Every historical negative
+    # still runs against exact predecessor HOLD bytes, not YAML regenerated
+    # by flipping booleans or removing the current authority controls.
+    restore_exact_hold_fixture(tmp_path)
     return tmp_path
 
 
@@ -66,6 +111,34 @@ def test_exact_real_source_catalog():
     assert evidence["remote_exclusivity"] == "NO_VERIFICADO"
     assert evidence["runtime"] == "NO_VERIFICADO"
     assert evidence["automatic_go"] is False
+    current = json.loads((ROOT / "ops/policy/retired-workflows.json").read_text())
+    if guard.MANAGED_REVISION in current:
+        assert evidence["stage"] == "CONFIGURED_MAIN"
+        assert evidence["configured_ref"] == "main"
+        assert evidence["provenance_mode"] == "GITHUB_MANAGED_V1"
+        assert evidence["scope"] == "SOURCE_ONLY"
+        assert evidence["release_admission"] is False
+    else:
+        assert evidence["stage"] == "SOURCE_BRIDGE_HOLD"
+        assert evidence["configured_ref"] is None
+
+
+def test_managed_same_document_pin_cannot_be_bypassed(monkeypatch):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    monkeypatch.setattr(guard, "MANAGED_SAME_DOCUMENT_REVISION_SHA256", "0"*64)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="MANAGED_SAME_DOCUMENT_SOURCE_REVISION_INVALID"):
+        guard.verify(ROOT)
+
+
+def test_pinned_hold_fixture_keeps_historical_stage(repo):
+    for path, (size, sha) in _HOLD_FILES.items():
+        data = (repo / path).read_bytes()
+        assert len(data) == size and hashlib.sha256(data).hexdigest() == sha
+    assert guard.verify(repo)["stage"] == "SOURCE_BRIDGE_HOLD"
+    assert guard.verify(repo)["automatic_go"] is False
 
 
 def test_retired_workflow_cannot_reenter_actions_but_history_is_inert(repo):
@@ -452,8 +525,8 @@ def test_remote_observation_duplicate_json_key_rejected(tmp_path):
         guard.read_remote_observation(path)
 
 @pytest.mark.parametrize('name,job_id', [(PROMOTE,'promote'),(ROOTLESS,'host'),(REARM,'intent')])
-def test_compact_host_credentials_are_parked_in_exclusive_production_environment(name,job_id):
-    doc=guard._yaml(ROOT/guard.WORKFLOWS/name)
+def test_compact_host_credentials_are_parked_in_exclusive_production_environment(repo,name,job_id):
+    doc=guard._yaml(repo/guard.WORKFLOWS/name)
     job=doc['jobs'][job_id]
     assert job['if'] is False
     assert job['environment']=='production'
@@ -463,8 +536,8 @@ def test_compact_host_credentials_are_parked_in_exclusive_production_environment
         assert {k:step['env'][k] for k in guard.HOST_KEYS} == {
             k:'${{ secrets.RC6_PRODUCTION_'+k.removeprefix('DO_')+' }}' for k in guard.HOST_KEYS}
 
-def test_promote_droplet_identity_pins_are_exact_step_local_production_aliases():
-    doc = guard._yaml(ROOT / guard.WORKFLOWS / PROMOTE)
+def test_promote_droplet_identity_pins_are_exact_step_local_production_aliases(repo):
+    doc = guard._yaml(repo / guard.WORKFLOWS / PROMOTE)
     job = doc["jobs"]["promote"]
     assert job["if"] is False
     assert job["environment"] == "production"
@@ -710,8 +783,8 @@ def test_metadata_cli_always_hold_and_no_response_text_on_error(monkeypatch, cap
     assert capsys.readouterr().out == "RC6_SECURITY_ROTATION_METADATA=HOLD|reason=METADATA_UNVERIFIED\n"
 
 
-def test_source_only_production_role_migration_preserves_historical_pins():
-    manifest = json.loads((ROOT / "ops/policy/retired-workflows.json").read_text())
+def test_source_only_production_role_migration_preserves_historical_pins(repo):
+    manifest = json.loads((repo / "ops/policy/retired-workflows.json").read_text())
     extension = manifest["source_hold_production_paths_revision_20261227"]
     expected = {
         "porota-deploy-v2-promote.yml": "porota-deploy-v2-promote-production.yml",
@@ -720,7 +793,7 @@ def test_source_only_production_role_migration_preserves_historical_pins():
     }
     assert {old: row["path"] for old, row in extension["paths"].items()} == expected
     assert guard._digest_rows(manifest["post_bridge_compaction"]["retained_sha256"]) == guard.COMPACT_RETAINED_PINS_SHA256
-    actual = {p.name for p in (ROOT / guard.WORKFLOWS).glob("*.yml")}
+    actual = {p.name for p in (repo / guard.WORKFLOWS).glob("*.yml")}
     retired = {Path(r["path"]).name for r in manifest["retired"]}
     assert len(actual) == 15 and not actual & (retired | set(expected))
     for old, new in expected.items():
@@ -733,8 +806,8 @@ def test_source_only_production_role_migration_preserves_historical_pins():
             assert successor["previous_sha256"] == previous and successor["path"] == new
             assert successor["release_authority"] is False and successor["automatic_go"] is False
             pin = successor["current_sha256"]
-        assert hashlib.sha256((ROOT / guard.WORKFLOWS / new).read_bytes()).hexdigest() == pin
-    assert guard.verify(ROOT)["automatic_go"] is False
+        assert hashlib.sha256((repo / guard.WORKFLOWS / new).read_bytes()).hexdigest() == pin
+    assert guard.verify(repo)["automatic_go"] is False
 
 
 @pytest.mark.parametrize("mutation", ["missing", "erase-compaction", "old-copy", "swap", "pin", "redirect"])
@@ -956,9 +1029,9 @@ def test_control_custody_observer_boundary_rejects_mutation(mutant):
 
 
 @pytest.mark.parametrize('mutation', ['missing','legacy','vars','global','job','nonhost','otherwriter'])
-def test_held_promote_identity_pins_cannot_escape_exact_steps(mutation):
+def test_held_promote_identity_pins_cannot_escape_exact_steps(repo,mutation):
     name = ROOTLESS if mutation == 'otherwriter' else PROMOTE
-    doc = guard._yaml(ROOT / guard.WORKFLOWS / name)
+    doc = guard._yaml(repo / guard.WORKFLOWS / name)
     role, jobid = ('HOST_MAINTENANCE','host') if mutation == 'otherwriter' else ('PROMOTE','promote')
     job = doc['jobs'][jobid]
     step = next(s for s in job['steps'] if guard.HOST_KEYS <= set(s.get('env',{})))

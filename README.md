@@ -12,11 +12,14 @@ reglas activas, referencias técnicas, evidencia y documentos históricos.
 ## Trabajo y operación
 
 GitHub y GitHub Actions son el plano de control. Trabajar en ramas aisladas,
-revisar el cambio y reunir los frentes en un candidato. En
-`SOURCE_BRIDGE_HOLD` no hay ref de release autorizado. Tras el corte comprobado
-a la rama objetivo main, Predeploy construye una imagen y prueba ese mismo
-paquete; Promote la instala sin reconstruirla. El bootstrap del entorno
-rootless es independiente del release.
+revisar el cambio y reunir los frentes en un candidato. La política de fuente
+selecciona `CONFIGURED_MAIN / GITHUB_MANAGED_V1` con ref canónico `main`.
+Predeploy manual comprueba CI exacta de main protegido, construye una imagen
+una vez y prueba ese mismo paquete; Promote manual reobserva CI y artefacto
+inmutable por GitHub API y lo instala sin reconstruirlo. La configuración no
+acredita autoridad remota efectiva, runtime ni GO automático. El bootstrap del
+entorno rootless es independiente del release; mantenimiento y rearm retenidos
+no se reactivan.
 
 El repositorio contiene código y evidencia de distintas fechas. Confirmar los
 SHA de `main`, producto y candidato antes de una acción; el HEAD de una rama no

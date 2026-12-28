@@ -284,6 +284,10 @@ BOUNDED_POSTFLIGHT_FILES = (
 )
 FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR = "source_hold_family_historical_first_page_successor_20261228"
 FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256 = "a2056d5fb0edf5bfb628ea688d1fcbf98e59620139c4732d213f99debca35361"
+MANAGED_SAME_DOCUMENT_REVISION = "github_managed_same_document_revision_20261228"
+MANAGED_SAME_DOCUMENT_REVISION_SHA256 = "161f38284e1038774a82d8451df7142ea32630ff723dfd04daf0c42317441c56"
+MANAGED_SAME_DOCUMENT_PRIOR = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py')
+MANAGED_SAME_DOCUMENT_FILES = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/rc6_trader_same_cut_position_render.py', 'tests/test_rc6_trader_same_cut_position_render.py', 'scripts/rc6_trader_same_cut_source.py', 'tests/test_rc6_trader_same_cut_source.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py', 'scripts/porota_rootless_host.py', 'scripts/rc6_trader_same_cut_family_render.py', 'scripts/rc6_trader_same_cut_scalping_render.py', 'scripts/rc6_trader_same_cut_fixed_income_render.py', 'tests/test_rc6_trader_same_cut_family_render.py', 'tests/test_rc6_trader_same_cut_scalping_render.py', 'tests/test_rc6_trader_same_cut_fixed_income_render.py', 'scripts/rc6_trader_same_cut_decision_render.py', 'tests/test_rc6_trader_same_cut_decision_render.py', 'scripts/rc6_telegram_ack_postflight.py', 'tests/test_rc6_telegram_ack_postflight.py')
 FAMILY_HISTORICAL_FIRST_PAGE_FILES = (
     "scripts/rc6_dashboard_playwright_postdeploy.py", "tests/test_rc6_302_dashboard_volume.py",
 )
@@ -300,7 +304,7 @@ DIRECT_NAMESPACE_FILES = (f"{WORKFLOWS}/{DIRECT_NAMESPACE_NAME}", DIRECT_NAMESPA
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOSTED_FILES,
     *LOCAL_BINDING_FILES, *TOOLCHAIN_MEASUREMENT_FILES, *LIVE_RCA_NEW_MEASUREMENT_FILES,
     *NEW_KEY_PROBE_FILES, *DIRECT_NAMESPACE_FILES, *ATTESTED_KEY_FILES, *PROVIDER_ELF_FILES,
-    *BOUNDED_POSTFLIGHT_FILES}))
+    *BOUNDED_POSTFLIGHT_FILES, *MANAGED_SAME_DOCUMENT_FILES}))
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -326,6 +330,48 @@ PRODUCTION_PATH_MIGRATION = {
     "porota-rootless-host.yml": ("porota-rootless-host-production.yml", 418814242),
     "rc6-paper-rearm.yml": ("rc6-paper-rearm-production.yml", 401188487),
 }
+
+
+MANAGED_MODE = "GITHUB_MANAGED_V1"
+MANAGED_REVISION = "github_managed_release_revision_20261228"
+# Set by the integration owner after reviewing the two final workflow bytes.
+# The initial source-only implementation cannot activate an unpinned revision.
+MANAGED_REVISION_SHA256 = "40dc47776b5aebe838a577a9d6f8d49ddf30c19e1a5a44586623060b5322cac3"
+MANAGED_PREDEPLOY = "porota-predeploy-v2.yml"
+MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
+MANAGED_MAIN_GATE = (
+    "github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && "
+    "github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && "
+    "github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && "
+    "github.run_attempt == 1 && inputs.candidate_sha == github.sha")
+MANAGED_FOLLOW_GATE = MANAGED_MAIN_GATE + " && needs.admit.result == 'success'"
+MANAGED_CONTROL_CMD = ('python3 -B -m scripts.rc6_managed_release control '
+    '--candidate-sha "$CANDIDATE_SHA" --ci-run-id "$CI_RUN_ID" '
+    '--predeploy-run-id "$GITHUB_RUN_ID" --output "$RUNNER_TEMP/managed-ci.json"')
+MANAGED_ACQUIRE_CMD = ('python3 -B -m scripts.rc6_managed_release acquire '
+    '--directory "$RUNNER_TEMP/porota/release" --candidate-sha "$CANDIDATE_SHA" '
+    '--ci-run-id "$CI_RUN_ID" --predeploy-run-id "$PREDEPLOY_RUN_ID" '
+    '--artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"')
+MANAGED_ACTIONS = frozenset({"actions/checkout", "actions/setup-python", "actions/upload-artifact",
+                            "docker/setup-buildx-action", "docker/build-push-action"})
+MANAGED_PREDEPLOY_STEPS = (
+    "Checkout exact candidate", "Select the release Python version", "Classify the exact base and candidate trees",
+    "Prepare pinned policy parser", "Verify source workflow authority (no remote or runtime authorization)",
+    "Verify active documentation authority", "Record validated documentation changes",
+    "Verify source, PAPER policy and tracked credentials", "Select a digest-verified BuildKit origin",
+    "Set up reusable dependency layers", "Build candidate exactly once", "Build isolated hash-verified archival SDK test overlay",
+    "Test code and actual PAPER HTTP behavior on the same image", "Exercise the candidate dashboard in Chromium on synthetic data",
+    "Observe typed RCA evidence (diagnostic only)", "Preserve sanitized RCA diagnostic (not a release artifact)",
+    "Preserve exact-image Python runtime parity receipt", "Preserve exact-image archival SDK parity receipt",
+    "Preserve the dashboard coverage receipt", "Export and validate the immutable release", "Upload one validated artifact",
+    "Record release identity")
+MANAGED_PROMOTE_STEPS = (
+    "Checkout exact product revision", "Verify and download the exact tested release",
+    "Execute rootless procedure and verify physical receipt", "Identify the installed IOL release",
+    "Prepare Chromium on the Actions runner", "Verify the actual authenticated dashboard with Playwright",
+    "Record the integral audit verdict", "Preserve physical evidence, including failures",
+    "Observe typed runtime RCA evidence (diagnostic only)", "Preserve sanitized runtime RCA diagnostic (not a release artifact)",
+    "Report observed state")
 
 
 class WorkflowAuthorityRed(ValueError):
@@ -1146,8 +1192,213 @@ def _new_key_probe_contract(doc):
     require(_digest_rows(doc) == _digest_rows(expected), "NEW_KEY_PROBE_WORKFLOW_CONTRACT")
 
 
-def _compact_verify(root, manifest, stage, ref, actual, catalog):
-    require(stage == "SOURCE_BRIDGE_HOLD" and ref is None, "COMPACT_ACTIVATION_NOT_ADMITTED")
+def _managed_permissions(permissions, *, issues=False):
+    allowed = {"contents", "actions"} | ({"issues"} if issues else set())
+    require(type(permissions) is dict and permissions.get("contents") == "read"
+            and set(permissions) <= allowed and all(value in ("read", "none") for value in permissions.values()),
+            "MANAGED_PERMISSION_DENIED")
+
+
+def _managed_needs(job, names):
+    needs = job.get("needs")
+    if type(needs) is str:
+        needs = [needs]
+    require(type(needs) is list and needs == list(names), "MANAGED_DEPENDENCY_DENIED")
+
+
+def _managed_step_order(job, names):
+    steps = job.get("steps")
+    require(type(steps) is list and all(type(step) is dict for step in steps)
+            and tuple(step.get("name") for step in steps) == names,
+            "MANAGED_STEP_SET_INVALID")
+    return dict(zip(names, steps))
+
+
+def _managed_command(step, cmd):
+    # Exact reviewed workflow bytes are also independently pinned. This
+    # semantic guard makes an accidental repin of a missing verifier fail.
+    run = step.get("run")
+    lines = [" ".join(line.split()) for line in run.replace("\\\n", " ").splitlines() if line.strip()] if type(run) is str else []
+    expected = ["set -Eeuo pipefail", 'test "$RUNNER_ENVIRONMENT" = github-hosted',
+                'test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"', cmd]
+    if cmd == MANAGED_CONTROL_CMD:
+        expected.append('echo "receipt=$(jq -c . "$RUNNER_TEMP/managed-ci.json")" >> "$GITHUB_OUTPUT"')
+    require(lines == expected and "if" not in step and step.get("continue-on-error", False) is False,
+            "MANAGED_ADMISSION_COMMAND_DENIED")
+
+
+def _managed_checkout(step):
+    opts = step.get("with", {})
+    require(step.get("uses", "").startswith("actions/checkout@")
+            and type(opts) is dict and opts.get("persist-credentials") is False
+            and type(opts.get("fetch-depth")) is int and opts["fetch-depth"] == 1
+            and type(step.get("timeout-minutes")) is int and step["timeout-minutes"] == 5
+            and opts.get("ref") in ("${{ github.sha }}", "${{ inputs.candidate_sha }}", "${{ env.CANDIDATE_SHA }}")
+            and "token" not in opts and "repository" not in opts and "path" not in opts
+            and "if" not in step and step.get("continue-on-error", False) is False,
+            "MANAGED_CHECKOUT_DENIED")
+
+
+def _managed_role(role, doc):
+    is_predeploy = role == "EXACT_PREDEPLOY"
+    require(role in {"EXACT_PREDEPLOY", "PROMOTE"}, "MANAGED_ROLE_INVALID")
+    require(set(doc) == {"name", "on", "permissions", "concurrency", "jobs"}, "MANAGED_WORKFLOW_SHAPE")
+    _managed_permissions(doc["permissions"], issues=not is_predeploy)
+    _reject_unscoped({key: value for key, value in doc.items() if key != "jobs"})
+    events = doc["on"]
+    require(type(events) is dict and set(events) == {"workflow_dispatch"}
+            and type(events["workflow_dispatch"]) is dict and set(events["workflow_dispatch"]) == {"inputs"},
+            "MANAGED_EVENT_DENIED")
+    inputs = events["workflow_dispatch"]["inputs"]
+    names = {"candidate_sha", "base_sha", "ci_run_id"} if is_predeploy else {
+        "candidate_sha", "ci_run_id", "predeploy_run_id", "artifact_id", "artifact_digest"}
+    require(type(inputs) is dict and set(inputs) == names and all(type(row) is dict
+            and set(row) == {"description", "type", "required"} and row["type"] == "string"
+            and row["required"] is True for row in inputs.values()), "MANAGED_INPUT_SCOPE")
+    expected_group = "porota-predeploy-v2-managed-${{ github.run_id }}" if is_predeploy else MUTEX
+    require(doc["concurrency"] == {"group": expected_group, "cancel-in-progress": False}, "MANAGED_MUTEX_DENIED")
+    jobs = doc["jobs"]
+    require(type(jobs) is dict and set(jobs) == ({"admit", "artifact-gate", "release-evidence-required"}
+            if is_predeploy else {"admit", "promote"}), "MANAGED_JOB_SET_INVALID")
+    seen_host = set()
+    for job_id, job in jobs.items():
+        require(type(job) is dict and set(job) <= {"name", "if", "needs", "runs-on", "timeout-minutes",
+                "permissions", "env", "outputs", "steps", "environment"}
+                and job.get("runs-on") == "ubuntu-24.04" and type(job.get("timeout-minutes")) is int
+                and 0 < job["timeout-minutes"] <= 60, "MANAGED_JOB_SCOPE_DENIED")
+        require((job.get("environment") == "production" if job_id == "promote" else "environment" not in job),
+                "MANAGED_ENVIRONMENT_DENIED")
+        if "permissions" in job:
+            _managed_permissions(job["permissions"], issues=job_id == "promote")
+        _reject_unscoped({key: value for key, value in job.items() if key != "steps"})
+        condition = (MANAGED_MAIN_GATE if job_id == "admit" else "always()"
+                     if job_id == "release-evidence-required" else MANAGED_FOLLOW_GATE)
+        require(_expression(job.get("if")) == condition, "MANAGED_MAIN_GATE_DENIED")
+        if job_id == "admit":
+            require("needs" not in job and job.get("permissions") == {"contents": "read", "actions": "read"},
+                    "MANAGED_ADMIT_SCOPE_DENIED")
+        else:
+            _managed_needs(job, ("admit", "artifact-gate") if job_id == "release-evidence-required" else ("admit",))
+        require(type(job.get("steps")) is list and all(type(step) is dict for step in job["steps"]),
+                "MANAGED_STEP_SET_INVALID")
+        for step in job["steps"]:
+            require(not (set(step) - {"name", "if", "id", "run", "uses", "with", "env", "shell", "continue-on-error",
+                                     "timeout-minutes", "working-directory"}), "MANAGED_STEP_SCOPE_DENIED")
+            if "uses" in step:
+                name, sep, pin = step["uses"].partition("@") if type(step["uses"]) is str else ("", "", "")
+                require(sep == "@" and name in MANAGED_ACTIONS and re.fullmatch(r"[0-9a-f]{40}", pin),
+                        "MANAGED_ACTION_PIN_DENIED")
+            scope = role, job_id, step.get("name")
+            if scope not in HOST_STEPS:
+                _reject_unscoped(step)
+                continue
+            aliases = {**PRODUCTION_HOST_SECRET_MAP, **PROMOTE_IDENTITY_SECRET_MAP}
+            env = step.get("env", {})
+            require(type(env) is dict and scope not in seen_host and all(env.get(key) == "${{ secrets."+alias+" }}"
+                    for key, alias in aliases.items()), "MANAGED_HOST_SECRET_SCOPE")
+            _reject_unscoped({k: v for k, v in step.items() if k != "env"})
+            _reject_unscoped({k: v for k, v in env.items() if k not in aliases})
+            require(not any(key.startswith("ADMIN_FI") for key in env), "MANAGED_DEPLOY_ONLY")
+            seen_host.add(scope)
+    require(seen_host == ({scope for scope in HOST_STEPS if scope[0] == "PROMOTE"} if not is_predeploy else set()),
+            "MANAGED_HOST_SECRET_SCOPE")
+    admit = jobs["admit"]
+    verify_name = "Verify exact protected-main CI quorum" if is_predeploy else "Verify exact immutable Predeploy artifact"
+    require(admit["name"] == ("Managed protected-main CI admission" if is_predeploy else "Managed exact artifact admission"),
+            "MANAGED_ADMIT_SCOPE_DENIED")
+    steps = _managed_step_order(admit, ("Checkout exact reviewed main", verify_name))
+    _managed_checkout(steps["Checkout exact reviewed main"])
+    _managed_command(steps[verify_name], MANAGED_CONTROL_CMD if is_predeploy else MANAGED_ACQUIRE_CMD)
+    expected_env = {"GH_TOKEN": "${{ github.token }}", "CANDIDATE_SHA": "${{ inputs.candidate_sha }}",
+                    "CI_RUN_ID": "${{ inputs.ci_run_id }}"}
+    if not is_predeploy:
+        expected_env.update({key.upper(): "${{ inputs."+key+" }}" for key in ("predeploy_run_id", "artifact_id", "artifact_digest")})
+    require(steps[verify_name].get("env") == expected_env, "MANAGED_ADMISSION_COORDINATES")
+    if is_predeploy:
+        gate, summary = jobs["artifact-gate"], jobs["release-evidence-required"]
+        require(gate["name"] == "Exact artifact predeploy gate" and gate["timeout-minutes"] == 60
+                and summary["name"] == "RC6 required release evidence (offhost)" and summary["timeout-minutes"] == 2,
+                "MANAGED_PREDEPLOY_TOPOLOGY")
+        require(admit.get("outputs") == {"receipt": "${{ steps.control.outputs.receipt }}"}
+                and jobs["admit"]["steps"][1].get("id") == "control"
+                and gate.get("env", {}).get("MANAGED_CI_RECEIPT") == "${{ needs.admit.outputs.receipt }}",
+                "MANAGED_CI_RECEIPT_HANDOFF")
+        steps = _managed_step_order(gate, MANAGED_PREDEPLOY_STEPS)
+        _managed_checkout(steps[MANAGED_PREDEPLOY_STEPS[0]])
+        receipt_step = steps[MANAGED_PREDEPLOY_STEPS[12]].get("run", "")
+        require(all(fragment in receipt_step for fragment in (
+                '$MANAGED_CI_RECEIPT',
+                'type=bind,src=$STAGE/managed-ci.json,dst=/run/rc6-managed-ci.json,readonly',
+                '--managed-ci-receipt /run/rc6-managed-ci.json')), "MANAGED_CI_RECEIPT_HANDOFF")
+        for index, (name, step) in enumerate(steps.items()):
+            # Only the unchanged RCA diagnostic steps may be nonfatal. Tests,
+            # archive export, build and upload must not acquire a skip route.
+            require(step.get("continue-on-error", False) is (index in (14,15)), "MANAGED_REQUIRED_STEP_NONFATAL")
+            if index in (*range(7,14),19,20,21):
+                require(_expression(step.get("if")) == "steps.impact.outputs.classification == 'APPLICATION_RELEASE'",
+                        "MANAGED_REQUIRED_STEP_CONDITION")
+            elif index < 6:
+                require("if" not in step, "MANAGED_REQUIRED_STEP_CONDITION")
+        finish = _managed_step_order(summary, ("Require the evidence appropriate to the verified change",))
+        step = next(iter(finish.values()))
+        require(step.get("env", {}).get("ADMISSION_RESULT") == "${{ needs.admit.result }}"
+                and step.get("env", {}).get("RESULT") == "${{ needs.artifact-gate.result }}"
+                and 'test "$ADMISSION_RESULT" = success' in step.get("run", "")
+                and 'test "$RESULT" = success' in step.get("run", "")
+                and "if" not in step and step.get("continue-on-error", False) is False, "MANAGED_SUMMARY_DENIED")
+    else:
+        promote = jobs["promote"]
+        require(promote["name"] == "Promote the tested artifact and verify runtime" and promote["timeout-minutes"] == 60,
+                "MANAGED_PROMOTE_TOPOLOGY")
+        steps = _managed_step_order(promote, MANAGED_PROMOTE_STEPS)
+        _managed_checkout(steps[MANAGED_PROMOTE_STEPS[0]])
+        acquisition = steps[MANAGED_PROMOTE_STEPS[1]]
+        _managed_command(acquisition, MANAGED_ACQUIRE_CMD)
+        require(acquisition.get("env") == expected_env, "MANAGED_ADMISSION_COORDINATES")
+        for index, step in enumerate(steps.values()):
+            require(step.get("continue-on-error", False) is (index in (8,9)), "MANAGED_REQUIRED_STEP_NONFATAL")
+            condition = ("steps.iol.outputs.installed == 'true'" if index in (4,5) else "always()" if index >= 6 else None)
+            require(_expression(step.get("if")) == condition, "MANAGED_REQUIRED_STEP_CONDITION")
+        host, audit = steps[MANAGED_PROMOTE_STEPS[2]], steps[MANAGED_PROMOTE_STEPS[6]]
+        require(host.get("env", {}).get("OPERATION") == audit.get("env", {}).get("OPERATION") == "deploy"
+                and "admin-fi" not in host.get("run", "") and "scripts.porota_actions_host" in host.get("run", "")
+                and "scripts.porota_actions_host audit-promotion" in audit.get("run", ""), "MANAGED_DEPLOY_ONLY")
+
+
+def _managed_revision_row(manifest):
+    revision = manifest.get(MANAGED_REVISION)
+    require(type(revision) is dict and set(revision) == {"schema", "source_stage", "provenance_mode",
+                "previous_sha256", "current_sha256", "previous_source_sha256", "current_source_sha256",
+                "automatic_go", "runtime_authority", "previous_attested_test_sha256", "current_attested_test_sha256"}
+            and type(MANAGED_REVISION_SHA256) is str and _digest_rows(revision) == MANAGED_REVISION_SHA256
+            and revision["schema"] == "rc6.github-managed-release-workflow-revision.v1"
+            and revision["source_stage"] == "CONFIGURED_MAIN" and revision["provenance_mode"] == MANAGED_MODE
+            and revision["automatic_go"] is False and revision["runtime_authority"] is False,
+            "MANAGED_REVISION_INVALID")
+    for domain, names in (("sha256", {MANAGED_PREDEPLOY, MANAGED_PROMOTE}),
+                          ("source_sha256", {"scripts/rc6_dual_suite_plan.py", ATTESTED_KEY_HOSTED_TEST})):
+        for prefix in ("previous_", "current_"):
+            pins = revision[prefix + domain]
+            require(type(pins) is dict and set(pins) == names and all(type(value) is str
+                    and re.fullmatch(r"[0-9a-f]{64}", value) for value in pins.values()), "MANAGED_REVISION_INVALID")
+    require(all(type(revision[key]) is str and re.fullmatch(r"[0-9a-f]{64}", revision[key])
+                for key in ("previous_attested_test_sha256", "current_attested_test_sha256")),
+            "MANAGED_REVISION_INVALID")
+    return revision
+
+
+def _managed_revision(manifest, previous):
+    revision = _managed_revision_row(manifest)
+    require(revision["previous_sha256"] == previous, "MANAGED_REVISION_PREVIOUS_PIN")
+    return revision["current_sha256"]
+
+
+def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False):
+    require((stage == "SOURCE_BRIDGE_HOLD" and ref is None and not managed)
+            or (managed and stage == "CONFIGURED_MAIN" and ref == "main"), "COMPACT_ACTIVATION_NOT_ADMITTED")
+    require(managed or MANAGED_REVISION not in manifest, "MANAGED_REVISION_STAGE_DENIED")
+    if managed:
+        _managed_revision_row(manifest)
     version_updates = _yaml(root / ".github/dependabot.yml")
     updates = version_updates.get("updates")
     require(version_updates.get("version") == 2 and isinstance(updates, list)
@@ -1243,6 +1494,21 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 "artifact_admission", "runtime_authority", "universal_sql_authority", "same_document_authority",
                 "live_readiness_authority")), "FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_INVALID")
     bounded_pins = {**bounded["current_files_sha256"], **family_pages["current_files_sha256"]}
+    require(managed or MANAGED_SAME_DOCUMENT_REVISION not in manifest, "MANAGED_SAME_DOCUMENT_STAGE_DENIED")
+    if managed:
+        same_doc = manifest.get(MANAGED_SAME_DOCUMENT_REVISION)
+        require(type(same_doc) is dict and _digest_rows(same_doc) == MANAGED_SAME_DOCUMENT_REVISION_SHA256
+                and same_doc.get("schema") == "rc6.github-managed-same-document-source-revision.v1"
+                and same_doc.get("source_stage") == "CONFIGURED_MAIN"
+                and same_doc.get("provenance_mode") == MANAGED_MODE
+                and same_doc.get("previous_managed_revision_sha256") == MANAGED_REVISION_SHA256
+                and same_doc.get("previous_family_historical_successor_sha256") == FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256
+                and same_doc.get("prior_files_sha256") == {p: bounded_pins[p] for p in MANAGED_SAME_DOCUMENT_PRIOR}
+                and set(same_doc.get("current_files_sha256", {})) == set(MANAGED_SAME_DOCUMENT_FILES)
+                and all(same_doc.get(k) is False for k in ("automatic_go", "runtime_authority",
+                    "universal_sql_authority", "same_document_runtime_authority")),
+                "MANAGED_SAME_DOCUMENT_SOURCE_REVISION_INVALID")
+        bounded_pins.update(same_doc["current_files_sha256"])
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in bounded_pins.items()), "BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT")
@@ -1355,9 +1621,15 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
     require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG),
             "CATALOG_EXACT_MISMATCH")
     _attested_key_workflow_contract(root)
+    attested_pins = dict(attested["files_sha256"])
+    if managed:
+        revision = _managed_revision_row(manifest)
+        require(revision["previous_attested_test_sha256"] == attested_pins[ATTESTED_KEY_TEST],
+                "MANAGED_REVISION_PREVIOUS_ATTESTED_TEST_PIN")
+        attested_pins[ATTESTED_KEY_TEST] = revision["current_attested_test_sha256"]
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in attested["files_sha256"].items()), "ATTESTED_KEY_SOURCE_BYTES_DRIFT")
+                for path, sha in attested_pins.items()), "ATTESTED_KEY_SOURCE_BYTES_DRIFT")
     _new_key_probe_contract(_yaml(root / WORKFLOWS / NEW_KEY_PROBE_NAME))
     require(_digest_rows(_yaml(root / WORKFLOWS / DIRECT_NAMESPACE_NAME)) == DIRECT_NAMESPACE_CONTRACT_SHA256,
             "DIRECT_NAMESPACE_WORKFLOW_CONTRACT")
@@ -1405,6 +1677,12 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 and type(provider_elf.get("current_hosted_canary_test_sha256")) is str,
                 "PROVIDER_ELF_SUCCESSOR_INVALID")
         hosted_pins[ATTESTED_KEY_HOSTED_TEST] = fixture_revision["current_canary_test_sha256"]
+        if managed:
+            managed_row = _managed_revision_row(manifest)
+            paths = ("scripts/rc6_dual_suite_plan.py", ATTESTED_KEY_HOSTED_TEST)
+            require(managed_row["previous_source_sha256"] == {path: hosted_pins[path] for path in paths},
+                    "MANAGED_REVISION_PREVIOUS_SOURCE_PIN")
+            hosted_pins.update(managed_row["current_source_sha256"])
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
@@ -1529,6 +1807,8 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and identity.get("previous_sha256") == migrated["porota-deploy-v2-promote.yml"]["sha256"]
             and identity.get("automatic_go") is False and identity.get("release_authority") is False,
             "PROMOTE_IDENTITY_REVISION_INVALID")
+    managed_pins = (_managed_revision(manifest, {MANAGED_PREDEPLOY: replacements[MANAGED_PREDEPLOY],
+                      MANAGED_PROMOTE: identity["current_sha256"]}) if managed else {})
     for name, role in catalog.items():
         expected = replacements.get(name, pins[name])
         if name in migrated:
@@ -1537,7 +1817,11 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             require(expected == identity["previous_sha256"], "PROMOTE_IDENTITY_REVISION_INVALID")
             expected = identity["current_sha256"]
         path = root / WORKFLOWS / (migrated[name]["path"] if name in migrated else name)
-        _compact_role(role, _yaml(path))
+        if managed and path.name in managed_pins:
+            _managed_role(role, _yaml(path))
+            expected = managed_pins[path.name]
+        else:
+            _compact_role(role, _yaml(path))
         if role == "CI_OFFHOST":
             _toolchain_measurement_contract(_yaml(path))
             _control_custody_observation_contract(_yaml(path))
@@ -1547,10 +1831,13 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in probe_pins.items()), "NEW_KEY_PROBE_BYTES_DRIFT")
-    return {"scope":"SOURCE_ONLY", "stage":stage,"configured_ref":None,
+    result = {"scope":"SOURCE_ONLY", "stage":stage,"configured_ref":ref if managed else None,
             "catalog_size":len(actual),"retired_count":len(rows),"compacted":29,
             "physical_monitor":"NO_VERIFICADO","remote_exclusivity":"NO_VERIFICADO",
             "runtime":"NO_VERIFICADO","automatic_go":False}
+    if managed:
+        result.update(provenance_mode=MANAGED_MODE, release_admission=False)
+    return result
 
 
 def verify(root=ROOT):
@@ -1561,6 +1848,8 @@ def verify(root=ROOT):
     require(stage in REF_BY_STAGE and "canonical_release_ref" in deployment
             and deployment["canonical_release_ref"] == REF_BY_STAGE[stage], "STAGE_REF_INVALID")
     ref = REF_BY_STAGE[stage]
+    managed = stage == "CONFIGURED_MAIN" and ref == "main" and deployment.get("release_provenance_mode") == MANAGED_MODE
+    require(deployment.get("release_provenance_mode") is None or managed, "MANAGED_REVISION_STAGE_DENIED")
     manifest = json.loads((root / "ops/policy/retired-workflows.json").read_text(),
                           object_pairs_hook=_json_map)
     require(manifest["schema"] == "porota.retired-workflows.v1", "CATALOG_SCHEMA_INVALID")
@@ -1591,7 +1880,7 @@ def verify(root=ROOT):
     retired_paths = set(retired) | {f"{WORKFLOWS}/{name}" for name in migrated}
     require(not ({f"{WORKFLOWS}/{name}" for name in actual} & retired_paths), "RETIRED_REINTRODUCED")
     if compact:
-        return _compact_verify(root, manifest, stage, ref, actual, catalog)
+        return _compact_verify(root, manifest, stage, ref, actual, catalog, managed=managed)
     require(actual == set(catalog), "CATALOG_EXACT_MISMATCH")
     for name, role in catalog.items():
         _check_role(role, _yaml(directory / name), stage, ref)

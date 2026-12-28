@@ -264,7 +264,13 @@ def residual_facts(connection, page, cut):
     return facts
 
 
-def compare_render(document, page, residual):
+def _private_field(spec, signature):
+    """Serialize source-derived display expectations, not observed DOM values."""
+    text, attributes = signature
+    return [spec.label, [text, [list(attribute) for attribute in attributes]]]
+
+
+def compare_render(document, page, residual, *, private_rows=None):
     parser = TableParser(TABLE_ID + "-panel", target_tag="section")
     panel = parser.result(document)
     table = sole(t for t in panel.elements("table") if t.attrs.get("id") == TABLE_ID)
@@ -342,8 +348,12 @@ def compare_render(document, page, residual):
                 == [spec.label for spec in all_details])
         # All actual visible values/fields must match the checked projection;
         # only the original SQL-validated subset below counts as independent SQL.
+        row_expectations, detail_expectations = [], []
         for cell, spec in zip(cells[:-1], POSITIONS):
-            require(cell.signature() == expected_value(row, spec))
+            expected = expected_value(row, spec)
+            require(cell.signature() == expected)
+            if private_rows is not None and spec in row_specs:
+                row_expectations.append(_private_field(spec, expected))
         for fact, spec in zip(facts, all_details):
             require(sole(fact.elements("dd")).signature() == expected_value(row, spec))
         metrics["row_projection_field_matches"] += len(POSITIONS)
@@ -351,8 +361,18 @@ def compare_render(document, page, residual):
         metrics["full_detail_field_counts"].append(len(all_details))
         for spec in detail_specs:
             fact = sole(f for f in facts if normalize(sole(f.elements("dt")).text()) == spec.label)
-            require(sole(fact.elements("dd")).signature() == expected_value(row, spec))
+            expected = expected_value(row, spec)
+            require(sole(fact.elements("dd")).signature() == expected)
             detail_matches += 1
+            if private_rows is not None:
+                detail_expectations.append(_private_field(spec, expected))
+        if private_rows is not None:
+            require(len(row_expectations) == len(row_specs)
+                    and len(detail_expectations) == len(detail_specs)
+                    and len({field[0] for field in row_expectations}) == len(row_specs)
+                    and len({field[0] for field in detail_expectations}) == len(detail_specs))
+            private_rows.append({"row_id": row_id, "row_fields": row_expectations,
+                                 "detail_fields": detail_expectations})
         if residual_checked:
             metrics["residual_quantity_render_matches"] += 1
     metrics["residual_quantity_unverified_rows"] = len(rows) - metrics["residual_quantity_render_matches"]
@@ -409,7 +429,8 @@ def _partial_source_records(page, observed, residual, raw, cut, identity, releas
             for viewport in sorted(coverage.VIEWPORTS)]
 
 
-def capture_position_render(database, *, now=None, expected_release_sha=None, expected_release_tree=None):
+def capture_position_render(database, *, now=None, expected_release_sha=None,
+                            expected_release_tree=None, private_fields_sink=None):
     """Return sanitized receipt plus exact transient HTML bytes only on success.
 
     Caller must not log/export the HTML; future installed Playwright may bind
@@ -419,6 +440,12 @@ def capture_position_render(database, *, now=None, expected_release_sha=None, ex
     partial source-only envelope to caller metadata, never authenticate it.
     Even with accurate HTML, the full row/detail SQL contract is incomplete;
     the new validator MUST refuse these records, no browser evidence supplied.
+
+    The explicit private sink is for trusted, transient in-memory use only. It
+    receives just the independently SQL-checked display expectations after all
+    snapshot/render checks and transaction cleanup succeed; no private values
+    enter the public receipt. Both release coordinates are required for this
+    opt-in; they do not authenticate the host. Unmeasured fields are omitted.
     """
     result = {"schema": SCHEMA, "scope": SCOPE, "route": ROUTE, "table_id": TABLE_ID,
               "state": "NO_VERIFICADO", "reason": None, "total_rows": None, "sampled_rows": None,
@@ -442,9 +469,13 @@ def capture_position_render(database, *, now=None, expected_release_sha=None, ex
     cut = now or datetime.now(timezone.utc)
     deadline = time.monotonic() + BUDGET_S
     try:
-        if ((expected_release_sha is not None or expected_release_tree is not None)
+        if ((expected_release_sha is not None or expected_release_tree is not None
+             or private_fields_sink is not None)
                 and not (_release_sha(expected_release_sha) and _release_sha(expected_release_tree))):
             raise ValueError("RELEASE_METADATA_UNVERIFIED")
+        if private_fields_sink is not None and not callable(private_fields_sink):
+            raise ValueError("PRIVATE_SINK_UNVERIFIED")
+        private_rows = [] if private_fields_sink is not None else None
         if not isinstance(cut, datetime) or cut.utcoffset() is None:
             raise ValueError("CUT_UNVERIFIED")
         result["observed_at"] = cut.astimezone(timezone.utc).isoformat()
@@ -489,7 +520,7 @@ def capture_position_render(database, *, now=None, expected_release_sha=None, ex
                 current = current_path.stat()
                 if current_path != database or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
                     raise ValueError("SNAPSHOT_UNVERIFIED")
-                observed = compare_render(document, page, residual)
+                observed = compare_render(document, page, residual, private_rows=private_rows)
                 if expected_release_sha is not None:
                     source_evidence = _partial_source_records(page, observed, residual, raw, cut, identity,
                                                                expected_release_sha, expected_release_tree)
@@ -500,9 +531,16 @@ def capture_position_render(database, *, now=None, expected_release_sha=None, ex
                 if (not guard.valid() or final_path != database
                         or (final_identity.st_dev, final_identity.st_ino) != (identity.st_dev, identity.st_ino)):
                     raise ValueError("AUDIT_BUDGET_UNVERIFIED")
-                return {**result, **observed, "coverage_source_evidence": source_evidence,
-                        "state": "OBSERVED", "total_rows": measured["total_rows"],
-                        "sampled_rows": measured["sampled_rows"], "document_sha256": hashlib.sha256(raw).hexdigest()}, raw
+                if private_rows is not None:
+                    require(len(private_rows) == measured["sampled_rows"]
+                            and sum(len(row["row_fields"]) for row in private_rows) == observed["row_field_matches"]
+                            and sum(len(row["detail_fields"]) for row in private_rows) == observed["dialog_field_matches"])
+                proof = {**result, **observed, "coverage_source_evidence": source_evidence,
+                         "state": "OBSERVED", "total_rows": measured["total_rows"],
+                         "sampled_rows": measured["sampled_rows"], "document_sha256": hashlib.sha256(raw).hexdigest()}
+        if private_rows is not None:
+            private_fields_sink({TABLE_ID: private_rows})
+        return proof, raw
     except RenderMismatch:
         return {**result, "state": "BLOQUEADO", "reason": "POSITION_RENDER_PARITY_MISMATCH"}, None
     except SourceContradiction:

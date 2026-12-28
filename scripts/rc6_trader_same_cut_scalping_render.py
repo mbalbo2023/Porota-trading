@@ -21,9 +21,11 @@ from rc6_trader_dashboard.projection import Projection, Store
 from rc6_trader_dashboard.views_trading import (
     TRADING_CATALOG, TRADING_CATALOG_DETAIL, catalog_detail, published_family_detail)
 from rc6_workspace_identity_contract import checked_path, exact_paper_ledger_zero
-from scripts.rc6_trader_same_cut_family_render import KEY, compare_source
+from scripts.rc6_trader_same_cut_family_render import (
+    KEY, compare_source, CATALOGUE_SOURCE_ALIASES, private_catalogue_rows,
+    append_private_catalogue_row, verify_private_catalogue_rows)
 from scripts.rc6_trader_same_cut_position_render import (
-    RenderMismatch, TableParser, expected_value, normalize, require, sole)
+    RenderMismatch, TableParser, _private_field, expected_value, normalize, require, sole)
 from scripts.rc6_trader_sql_audit import (
     Mismatch, SourceContradiction, Unverified, clock, match, need, rows)
 
@@ -187,7 +189,7 @@ def worker_source(c,cut):
             **{k:detail[k] for k,_ in OPTIONAL_METRICS if k in detail}}
 
 
-def compare_catalogue(document,page,verified_keys,iol):
+def compare_catalogue(document,page,verified_keys,iol,*,private_rows=None):
     parser=TableParser(TABLE_ID+"-panel",target_tag="section")
     panel=parser.result(document)
     table=sole(n for n in panel.elements("table") if n.attrs.get("id")==TABLE_ID)
@@ -223,7 +225,6 @@ def compare_catalogue(document,page,verified_keys,iol):
     require(len(verified_keys)==count)
     seen=set();details=[];n_row=n_detail=projection_row=projection_detail=0
     receipt_keys={f.key for f in RECEIPT_FIELDS}
-    aliases={"_catalog_inventory_state_display":"status","_catalog_capability_display":"capability"}
     for index,(tr,target,verified) in enumerate(zip(actual,page.rows,verified_keys)):
         row={**target,"_dataset":page.source,"_read_reason":page.reason}
         rid=TABLE_ID+"-"+hashlib.sha256(f"{row['identity']}:{page.offset+index}".encode()).hexdigest()[:12]
@@ -241,17 +242,34 @@ def compare_catalogue(document,page,verified_keys,iol):
         specs=tuple(dict.fromkeys((*TRADING_CATALOG,*TRADING_CATALOG_DETAIL,
            *(f for f in catalog_detail(row) if f.key not in {"catalog_reason","readiness_as_of"}),
            *published_family_detail(row,"scalping"),*(RECEIPT_FIELDS if iol else ()))))
-        require([normalize(sole(f.elements("dt")).text()) for f in facts]==[s.label for s in specs])
+        detail_labels=[s.label for s in specs]
+        require([normalize(sole(f.elements("dt")).text()) for f in facts]==detail_labels)
+        row_fields,detail_fields=[],[]
         for cell,spec in zip(cells[:-1],TRADING_CATALOG):
-            require(cell.signature()==expected_value(row,spec))
+            expected=expected_value(row,spec)
+            require(cell.signature()==expected)
             projection_row+=1
-            n_row+=spec.key in verified
+            if spec.key in verified:
+                n_row+=1
+                if private_rows is not None:
+                    row_fields.append(_private_field(spec,expected))
         for fact,spec in zip(facts,specs):
             value=sole(fact.elements("dd"))
+            checked=CATALOGUE_SOURCE_ALIASES.get(spec.key,spec.key) in verified
             if spec.key not in receipt_keys:
-                require(value.signature()==expected_value(row,spec))
+                expected=expected_value(row,spec)
+                require(value.signature()==expected)
                 projection_detail+=1
-            n_detail+=aliases.get(spec.key,spec.key) in verified
+                if checked:
+                    n_detail+=1
+                    if private_rows is not None:
+                        detail_fields.append(_private_field(spec,expected))
+            else:
+                # The variant receipts are not part of the independent source
+                # oracle; never reclassify them as SQL-checked facts.
+                require(not checked)
+        append_private_catalogue_row(private_rows,rid,row_fields,detail_fields,
+                                     [s.label for s in TRADING_CATALOG],detail_labels)
         details.append(len(specs))
     return {"row_identity_matches":count,"dialog_identity_matches":count,
             "row_source_field_matches":n_row,"dialog_source_field_matches":n_detail,
@@ -297,8 +315,9 @@ def compare_worker(document,source):
             "worker_evaluated_count":source["evaluated_count"],"worker_cycle_count":source["cycle_count"]}
 
 
-def capture_scalping_render(database,*,now=None,offset=0):
-    """Private bounded HTML and sanitized, non-authorizing aggregate proof."""
+def capture_scalping_render(database,*,now=None,offset=0,expected_release_sha=None,
+                            expected_release_tree=None,private_fields_sink=None):
+    """Redacted proof; optional private first-page catalogue facts, not worker authority."""
     result={"schema":SCHEMA,"route":ROUTE,"table_id":TABLE_ID,"variant":"default",
             "catalogue_scope":"REFERENCE_CATALOGUE_NOT_SCALPING_EVALUATED","source_kind":"SQL",
             "state":MISSING,"reason":None,"read_only":True,"query_only":False,
@@ -317,6 +336,7 @@ def capture_scalping_render(database,*,now=None,offset=0):
     cut=now or datetime.now(timezone.utc)
     deadline=time.monotonic()+BUDGET_S
     try:
+        private_rows=private_catalogue_rows(private_fields_sink,expected_release_sha,expected_release_tree,offset)
         need(isinstance(cut,datetime) and cut.utcoffset() is not None and type(offset) is int
              and 0<=offset<=100000 and offset%10==0,"SCALPING_SCOPE_UNVERIFIED")
         result["observed_at"]=cut.astimezone(timezone.utc).isoformat()
@@ -351,7 +371,7 @@ def capture_scalping_render(database,*,now=None,offset=0):
                 need(type(document) is str and len(document)<=MAX_DOCUMENT,"SCALPING_DOCUMENT_UNVERIFIED")
                 raw=document.encode("utf-8")
                 need(len(raw)<=MAX_DOCUMENT and guard.valid() and len(store.errors)==prior,"SCALPING_CUT_UNVERIFIED")
-                facts=compare_catalogue(document,page,verified,iol)
+                facts=compare_catalogue(document,page,verified,iol,private_rows=private_rows)
                 if worker is not None:
                     facts.update(compare_worker(document,worker))
                 current=checked_path(database).stat()
@@ -367,7 +387,15 @@ def capture_scalping_render(database,*,now=None,offset=0):
                 completed["capture_sha256"]=digest(b"scalp-capture",[ROUTE,params,completed["cut_sha256"],
                     completed["source_revision_sha256"],completed["document_sha256"]])
                 need(guard.valid(),"SCALPING_CUT_UNVERIFIED")
-                return completed,raw
+                verify_private_catalogue_rows(private_rows,completed["sampled_rows"],
+                    facts["row_source_field_matches"],facts["dialog_source_field_matches"])
+        if private_rows is not None:
+            try:
+                private_fields_sink({TABLE_ID:private_rows})
+            except Exception:
+                # Caller is trusted memory-only; don't export its exception.
+                raise ValueError("PRIVATE_CATALOGUE_SINK_UNAVAILABLE") from None
+        return completed,raw
     except (RenderMismatch,SourceContradiction,Mismatch):
         return {**result,"state":"BLOQUEADO","reason":"SCALPING_SOURCE_OR_RENDER_MISMATCH",
                 "snapshot_transaction":False,"real_orders_sent":None},None

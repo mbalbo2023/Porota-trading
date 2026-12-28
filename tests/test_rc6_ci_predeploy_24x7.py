@@ -17,7 +17,12 @@ class TestPredeployTwentyFourSeven(unittest.TestCase):
         workflow = (REPO / ".github/workflows/porota-predeploy-v2.yml").read_text(encoding="utf-8")
         self.assertNotIn("pull_request:", workflow)
         self.assertIn("workflow_dispatch:", workflow)
-        self.assertIn("if: false", workflow)
+        jobs = yaml.safe_load(workflow)['jobs']
+        self.assertIn("github.ref_protected == true", jobs['admit']['if'])
+        self.assertIn("inputs.candidate_sha == github.sha", jobs['admit']['if'])
+        self.assertIn("needs.admit.result == 'success'", jobs['artifact-gate']['if'])
+        self.assertEqual(jobs['artifact-gate']['needs'], 'admit')
+        self.assertNotIn('if: false', workflow)
         self.assertIn("scripts/porota_ci.py", workflow)
         self.assertIn("scripts/porota_ci_functional.py", workflow)
         # Virtual 405-minute native sessions are allowed; these forbidden

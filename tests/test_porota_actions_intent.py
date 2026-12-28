@@ -358,7 +358,9 @@ runpy.run_path(script,run_name='__main__')
     def assert_intent_workflow_contract(self, document, deployment):
         # A dormant source bridge must retain the audited shell and dispatch
         # definition, but must not admit the owner (or anyone) to a host route.
-        # Configured authority, by contrast, needs the exact owner/ref gate.
+        # Legacy configured authority needs the exact owner/ref gate.
+        # Managed main authorizes only the release path, never this retired
+        # intent writer; it must retain the literal false gate.
         stage = deployment['release_authority_state']
         expected_refs = {
             'PENDING_CUTOVER': 'deploy/rc6-pr69-isolated-20260915',
@@ -367,13 +369,17 @@ runpy.run_path(script,run_name='__main__')
         }
         self.assertIn(stage, expected_refs)
         self.assertEqual(deployment['canonical_release_ref'], expected_refs[stage])
+        managed = 'release_provenance_mode' in deployment
+        if managed:
+            self.assertEqual(deployment['release_provenance_mode'], 'GITHUB_MANAGED_V1')
+            self.assertEqual(stage, 'CONFIGURED_MAIN')
         self.assertEqual(set(document['on']), {'workflow_dispatch'})
         self.assertEqual(document['concurrency'], {'group': 'rc6-unified-paper-deploy',
                                                   'cancel-in-progress': False})
         self.assertIs(document['concurrency']['cancel-in-progress'], False)
         self.assertEqual(set(document['jobs']), {'intent'})
         for job in document['jobs'].values():
-            if stage == 'SOURCE_BRIDGE_HOLD':
+            if stage == 'SOURCE_BRIDGE_HOLD' or managed:
                 self.assertIs(job['if'], False)
             else:
                 expression = job['if']
@@ -407,6 +413,7 @@ runpy.run_path(script,run_name='__main__')
         document = _yaml(root / '.github/workflows/rc6-paper-rearm-production.yml')
         hold = {'release_authority_state': 'SOURCE_BRIDGE_HOLD', 'canonical_release_ref': None}
         configured = {'release_authority_state': 'CONFIGURED_MAIN', 'canonical_release_ref': 'main'}
+        managed = {**configured, 'release_provenance_mode': 'GITHUB_MANAGED_V1'}
         owner = ("github.repository == 'mbalbo2023/Porota-trading' && "
                  "github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && "
                  "github.triggering_actor == 'mbalbo2023'")
@@ -416,6 +423,9 @@ runpy.run_path(script,run_name='__main__')
             (configured, False), (configured, owner + ' || true'),
             (configured, owner.replace('refs/heads/main', 'refs/heads/legacy')),
             ({**configured, 'release_authority_state': 'UNKNOWN'}, owner),
+            (managed, owner), (managed, True), (managed, 'false'),
+            ({**managed, 'release_provenance_mode': 'UNKNOWN'}, False),
+            ({**hold, 'release_provenance_mode': 'GITHUB_MANAGED_V1'}, False),
         ):
             with self.subTest(stage=deployment['release_authority_state'], gate=gate):
                 candidate = copy.deepcopy(document)
@@ -425,6 +435,8 @@ runpy.run_path(script,run_name='__main__')
         candidate = copy.deepcopy(document)
         candidate['jobs']['intent']['if'] = owner
         self.assert_intent_workflow_contract(candidate, configured)
+        candidate['jobs']['intent']['if'] = False
+        self.assert_intent_workflow_contract(candidate, managed)
 
 
 if __name__ == '__main__':
