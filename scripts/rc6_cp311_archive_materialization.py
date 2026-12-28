@@ -239,3 +239,211 @@ def materialize_private_runtime(*,asset_path,expected_asset_sha256,expected_asse
         raise
     except Exception:
         raise MaterializationHold("CONTROL_CP311_MATERIALIZATION_UNVERIFIED") from None
+
+
+class TransactionHold(ValueError):
+    """Fixed local reason only; a failed attempt returns no path or binding."""
+
+
+def _transaction_require(ok, reason):
+    if not ok:
+        raise TransactionHold("CONTROL_CP311_ROOT_TRANSACTION_" + reason)
+
+
+def _private_directory(info, mode=0o700):
+    return stat.S_ISDIR(info.st_mode) and _own(info) and stat.S_IMODE(info.st_mode)==mode
+
+
+def _overlap(a,b):
+    return a==b or a in b.parents or b in a.parents
+
+
+class _RootTransaction:
+    """An exclusive unpublished wrapper, not a general recursive disposer.
+
+    The underlying materializers own their individual partial-write cleanup.
+    If a completed or unknown subtree remains after a later failure we seal
+    a fixed HOLD marker in our verified private wrapper, never erase it or
+    return a usable root/binding. Independent disposal remains a caller task.
+    """
+    def __init__(self,parent,parent_fd):
+        self.parent=parent
+        self.parent_fd=parent_fd
+        self.parent_identity=_identity(os.fstat(parent_fd))
+        self.name="rc6-cp311-"+os.urandom(16).hex()
+        self.path=parent/self.name
+        self.root=self.path/"root"
+        self.fd=None
+        self.identity=None
+        self.created=False
+
+    def create(self):
+        os.mkdir(self.name,0o700,dir_fd=self.parent_fd)
+        self.created=True
+        info=os.stat(self.name,dir_fd=self.parent_fd,follow_symlinks=False)
+        _transaction_require(_private_directory(info),"WRAPPER")
+        self.identity=_identity(info)
+        self.fd=os.open(self.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=self.parent_fd)
+        self.check()
+        private_python.wheelhouse._exact_entries(self.fd,set())
+
+    def check(self,mode=0o700):
+        _transaction_require(self.fd is not None and self.identity is not None,"WRAPPER_IDENTITY")
+        parent=os.fstat(self.parent_fd)
+        wrapper=os.fstat(self.fd)
+        named=os.stat(self.name,dir_fd=self.parent_fd,follow_symlinks=False)
+        _transaction_require(_private_directory(parent) and _identity(parent)==self.parent_identity
+            ==_identity(self.parent.lstat()) and self.parent.resolve(strict=True)==self.parent
+            and _private_directory(wrapper,mode) and _private_directory(named,mode)
+            and _identity(wrapper)==self.identity==_identity(named)
+            and self.path.resolve(strict=True)==self.path,"WRAPPER_IDENTITY")
+
+    def root_identity(self):
+        self.check()
+        info=os.stat("root",dir_fd=self.fd,follow_symlinks=False)
+        _transaction_require(_private_directory(info) and self.root.resolve(strict=True)==self.root
+            and _identity(info)==_identity(self.root.lstat()),"ROOT_IDENTITY")
+        return _identity(info)
+
+    def hold(self):
+        self.check()
+        # Only an empty directory with the exact recorded identity is deleted.
+        with os.scandir(self.fd) as entries:
+            empty=next(entries,None) is None
+        if empty:
+            self.check()
+            os.rmdir(self.name,dir_fd=self.parent_fd)
+            return "DISPOSED"
+        # Do not walk, modify or delete any nested content after a failed
+        # materialization/remeasurement. Keep it privately marked unusable.
+        flags=os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC
+        with os.fdopen(os.open("HOLD",flags,0o600,dir_fd=self.fd),"wb") as stream:
+            raw=b"RC6_PRIVATE_ROOT_QUARANTINED_NO_USE\n"
+            info=os.fstat(stream.fileno())
+            _transaction_require(stat.S_ISREG(info.st_mode) and _own(info) and info.st_nlink==1
+                and stat.S_IMODE(info.st_mode)==0o600,"HOLD_MARKER")
+            _transaction_require(stream.write(raw)==len(raw),"HOLD_MARKER")
+            stream.flush()
+            os.fchmod(stream.fileno(),0o400)
+            marker=os.fstat(stream.fileno())
+        self.check()
+        _transaction_require(private_python.wheelhouse._fingerprint(marker)
+            ==private_python.wheelhouse._fingerprint(os.stat("HOLD",dir_fd=self.fd,follow_symlinks=False)),
+            "HOLD_MARKER")
+        # A non-root caller cannot traverse a quarantined wrapper without
+        # an explicit owner-controlled permission change for disposal.
+        os.fchmod(self.fd,0o000)
+        self.check(0o000)
+        return "QUARANTINED"
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd=None
+
+
+def _private_asset(path):
+    info=path.lstat()
+    _transaction_require(path.resolve(strict=True)==path and _private_directory(path.parent.lstat())
+        and stat.S_ISREG(info.st_mode) and _own(info) and info.st_nlink==1
+        and stat.S_IMODE(info.st_mode) in {0o400,0o600},"ASSET_PRIVATE")
+    return private_python.wheelhouse._fingerprint(info)
+
+
+def _private_stage(path):
+    info=path.lstat()
+    _transaction_require(path.resolve(strict=True)==path and _private_directory(info),"WHEEL_STAGE_PRIVATE")
+    return private_python.wheelhouse._fingerprint(info)
+
+
+def prepare_private_cp311_root(*,asset_path,expected_asset_sha256,expected_asset_size,
+                               layout_json,expected_layout_sha256,approved_inventory_bytes,
+                               expected_inventory_sha256,expected_wheel_lock_sha256,
+                               staging_root,private_parent,policy_root=private_python.wheelhouse.ROOT):
+    """Held archive -> exact site -> static remeasure within one fresh root.
+
+    All pins are explicit caller inputs; wheel pins must also match the
+    independently reviewed repository lock. No new acquisition, inferred
+    archive layout or approval, interpreter launch, prefix alias or custody
+    authority. Only a successful held transaction returns a PRIVATE local path
+    and the same content binding later rechecked by phase orchestration.
+    """
+    try:
+        from scripts import rc6_control_phase_orchestration as phase
+        asset=Path(asset_path).absolute()
+        stage=Path(staging_root).absolute()
+        parent=Path(private_parent).absolute()
+        policy=Path(policy_root).absolute()
+        _transaction_require(parent.resolve(strict=True)==parent and policy.resolve(strict=True)==policy
+            and all(not _overlap(parent,p) for p in (asset,stage,policy)),"INPUT_PATHS")
+        asset_before,stage_before=_private_asset(asset),_private_stage(stage)
+        _transaction_require(private_python._sha(expected_wheel_lock_sha256)
+            and expected_wheel_lock_sha256==private_python.wheelhouse.LOCK_SHA256,"WHEEL_LOCK_PIN")
+        _transaction_require(len(private_python.wheelhouse.load_proposed_lock(policy))==9,"WHEEL_LOCK_SET")
+        with private_python.wheelhouse._directory(parent) as fd:
+            info=os.fstat(fd)
+            _transaction_require(_private_directory(info) and _identity(info)==_identity(parent.lstat()),
+                                 "DESTINATION_PARENT")
+            tx=_RootTransaction(parent,fd)
+            step="WRAPPER"
+            try:
+                tx.create()
+                step="RUNTIME"
+                runtime=materialize_private_runtime(asset_path=asset,expected_asset_sha256=expected_asset_sha256,
+                    expected_asset_size=expected_asset_size,layout_json=layout_json,
+                    expected_layout_sha256=expected_layout_sha256,approved_inventory_bytes=approved_inventory_bytes,
+                    expected_inventory_sha256=expected_inventory_sha256,destination_root=tx.root)
+                _transaction_require(runtime["status"]=="LOCAL_PINNED_RUNTIME_MATERIALIZATION_MATCH_ONLY"
+                    and runtime["local_private_root"]==str(tx.root) and runtime["asset_sha256"]==expected_asset_sha256
+                    and runtime["asset_size"]==expected_asset_size and runtime["layout_sha256"]==expected_layout_sha256
+                    and runtime["inventory_sha256"]==expected_inventory_sha256
+                    and runtime["runtime_inventory_content_match"] is True
+                    and runtime["wheel_overlay_materialized"] is False,"RUNTIME_HANDOFF")
+                root_identity=tx.root_identity()
+                step="OVERLAY"
+                overlay=private_python.materialize_private_wheel_overlay(tx.root,stage,policy_root=policy)
+                _transaction_require(overlay["status"]=="PRIVATE_WHEEL_OVERLAY_BYTE_MATCH_ONLY"
+                    and overlay["wheel_lock_sha256"]==expected_wheel_lock_sha256 and overlay["wheels_verified"]==9
+                    and overlay["overlay_content_match"] is True and overlay["wheel_record_payloads_match"] is True
+                    and overlay["dependency_closure"]=="DECLARED_BASE_REQUIREMENTS_CLOSED"
+                    and tx.root_identity()==root_identity,"OVERLAY_HANDOFF")
+                step="REMEASURE"
+                runtime_inputs={"private_root":tx.root,"staging_root":stage,"inventory_bytes":approved_inventory_bytes,
+                    "expected_inventory_sha256":expected_inventory_sha256,"expected_asset_sha256":expected_asset_sha256}
+                compared=private_python.verify_private_python_root(**runtime_inputs,policy_root=policy)
+                binding=phase._binding_from_report(compared,runtime_inputs)
+                _transaction_require(compared["wheel_lock_sha256"]==expected_wheel_lock_sha256
+                    and compared["runtime_entries"]==runtime["runtime_entries"]
+                    and compared["overlay_entries"]==overlay["overlay_entries"]
+                    and _private_asset(asset)==asset_before and _private_stage(stage)==stage_before
+                    and tx.root_identity()==root_identity,"REMEASURE_HANDOFF")
+                private_python.wheelhouse._exact_entries(tx.fd,{"root"})
+                tx.check()
+                return {"schema":"rc6.cp311-private-root-transaction.v1",
+                    "status":"LOCAL_PINNED_PRIVATE_ROOT_CONTENT_MATCH_ONLY","local_private_root":str(tx.root),
+                    "runtime_binding_sha256":binding,"asset_sha256":expected_asset_sha256,
+                    "asset_size":expected_asset_size,"layout_sha256":expected_layout_sha256,
+                    "inventory_sha256":expected_inventory_sha256,"wheel_lock_sha256":expected_wheel_lock_sha256,
+                    "asset_bytes_match":True,"runtime_inventory_content_match":True,"wheel_overlay_materialized":True,
+                    "wheel_record_payloads_match":True,"full_private_root_content_match":True,"wheels_verified":9,
+                    "trusted_asset_provenance":"NO_VERIFICADO","trusted_inventory_provenance":"NO_VERIFICADO",
+                    "trusted_wheel_provenance":"NO_VERIFICADO","dynamic_linkage":"NO_VERIFICADO",
+                    "execution_performed":False,"runtime_verified":False,"installation_verified":False,
+                    "physical_custody_certified":False,"artifact_admission":False,
+                    "runtime_authority":False,"release_authority":False,"automatic_go":False}
+            except BaseException as failure:
+                disposition="NOT_CREATED"
+                if tx.created:
+                    try:
+                        disposition=tx.hold()
+                    except Exception:
+                        raise TransactionHold("CONTROL_CP311_ROOT_TRANSACTION_DISPOSAL_REQUIRED") from None
+                if not isinstance(failure,Exception):
+                    raise
+                raise TransactionHold("CONTROL_CP311_ROOT_TRANSACTION_"+step+"_"+disposition) from None
+            finally:
+                tx.close()
+    except TransactionHold:
+        raise
+    except Exception:
+        raise TransactionHold("CONTROL_CP311_ROOT_TRANSACTION_INPUT_UNVERIFIED") from None

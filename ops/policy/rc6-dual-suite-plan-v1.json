@@ -1010,10 +1010,10 @@
     {
       "path": "tests/test_rc6_main_ci_scope.py",
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "source_blob": "2ebd053fc3c9faea47471814155bdca82c07fc22",
-      "source_sha256": "7d53fd35a9bc815733c90b29cbe0315026a43fd099d710242fabeabc7ddd80e1",
-      "declared_selector_count": 54,
-      "declared_selector_sha256": "528970a87a1f49862bb7d9109793c621a0e068f0a558b3dcd8928262acf0a171",
+      "source_blob": "15bf8bf6180930f13ef3b6d5474dab98d11bc0f8",
+      "source_sha256": "62b3a9ab64280b800859631169fe79acb6994343a68199594e7458bb670b7517",
+      "declared_selector_count": 60,
+      "declared_selector_sha256": "420220d7288f6be95f07c36137a177b34aa062da5827280501fa7ee8647e97f0",
       "whole_historical": false,
       "historical_exact_nodes": []
     },
@@ -1029,12 +1029,12 @@
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 28,
-      "declared_selector_sha256": "bc31d4964f43278b7bdff11e11c9b20c8d548175012bca7155ac9a5a50a53545",
+      "declared_selector_count": 37,
+      "declared_selector_sha256": "7e55c3adfd22fa94e4daa9bb8d3876995cff3e5c8b2b60c995976ea30ba118b1",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "4d43666dced82ffb4020031df52ce6fd12e1b355",
-      "source_sha256": "cb8c9234d73e9ff0f719869b6e482ca15d8038a897c6bd556195ab245523ae39",
+      "source_blob": "a0a55d4a2635aa6fb3c8671749f94bfa4380db8d",
+      "source_sha256": "3cbc3c4d32236ccb65621d41e861190e9585a8816a3fad3655c760ace4916619",
       "whole_historical": false
     },
     {
@@ -1351,10 +1351,10 @@
     {
       "path": "tests/test_rc6_workflow_authority_guard.py",
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "source_blob": "3bf1be35fa056713e258cc7650e5fefa4184f838",
-      "source_sha256": "7516545137dd18529a4bc0a117be347260ea9565ccc40143b6e155c6fda23286",
+      "source_blob": "d06dc145f1451f22c4439b48193b35320c1afe5f",
+      "source_sha256": "dcf415a0c8d531f3b935c339bef5066008e365d9a3e01917ab5681358db87545",
       "declared_selector_count": 67,
-      "declared_selector_sha256": "04d19c0c054993894a9e7bbd425a697fb9f240521e54187aa559882942f01a92",
+      "declared_selector_sha256": "fdbef00799855d23e60040100ab5a5b5025a41365afcf8d390393a9228e2b342",
       "whole_historical": false,
       "historical_exact_nodes": []
     },

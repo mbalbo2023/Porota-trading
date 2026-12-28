@@ -250,15 +250,20 @@ def _path_literal(path):
 
 
 def isolated_apt(work,keyring,*,snapshot=False):
+    require(type(snapshot) is bool,"APT_CONTEXT")
+    sources=((SNAPSHOT_URL,SNAPSHOT_SUITE),) if snapshot else ARCHIVES
+    components="main" if snapshot else "main universe"
+    _isolated_apt_config(work,keyring,sources,components)
+
+
+def _isolated_apt_config(work,keyring,sources,components):
+    # Callers supply reviewed fixed source coordinates, never environment URLs.
     work=work.resolve(strict=True)
     keyring=_path_literal(keyring)
     root=_path_literal(work)
     for directory in ("empty","lists","lists/partial","cache","cache/archives","cache/archives/partial"):
         (work/directory).mkdir(mode=0o700)
     (work/"status").touch(mode=0o600)
-    require(type(snapshot) is bool,"APT_CONTEXT")
-    sources=((SNAPSHOT_URL,SNAPSHOT_SUITE),) if snapshot else ARCHIVES
-    components="main" if snapshot else "main universe"
     (work/"sources.list").write_text("".join(f"deb [arch=amd64 signed-by={keyring}] {url} {suite} {components}\n"
                                              for url,suite in sources))
     # APT_CONFIG is read before system fragments. Disable those fragments and
@@ -375,10 +380,14 @@ def snapshot_metadata(raw,name,pin,row):
 
 
 def snapshot_header(work):
+    return _snapshot_header(work,SNAPSHOT_ID,SNAPSHOT_SUITE,"noble")
+
+
+def _snapshot_header(work,snapshot_id,snapshot_suite,codename):
     # APT already authenticated this InRelease using the pinned keyring and
     # unchanged date/validity checks. Capture its bounded actual header, not
     # a response header or a self-asserted freshness claim.
-    path=work/"lists"/f"snapshot.ubuntu.com_ubuntu_{SNAPSHOT_ID}_dists_{SNAPSHOT_SUITE}_InRelease"
+    path=work/"lists"/f"snapshot.ubuntu.com_ubuntu_{snapshot_id}_dists_{snapshot_suite}_InRelease"
     sha,size=digest_file(path,maximum=MAX_OUTPUT)
     raw=path.read_bytes()
     require(len(raw)==size and hashlib.sha256(raw).hexdigest()==sha,"SNAPSHOT_RELEASE_DRIFT")
@@ -393,7 +402,7 @@ def snapshot_header(work):
             require(key not in fields,"SNAPSHOT_RELEASE_SHAPE")
             fields[key]=value.strip()
     require(all(fields.get(key)==value for key,value in
-                (("Origin","Ubuntu"),("Label","Ubuntu"),("Suite",SNAPSHOT_SUITE),("Codename","noble"))),
+                (("Origin","Ubuntu"),("Label","Ubuntu"),("Suite",snapshot_suite),("Codename",codename))),
             "SNAPSHOT_RELEASE_IDENTITY")
     def date(key):
         if key not in fields:return None
@@ -402,10 +411,10 @@ def snapshot_header(work):
         return value.astimezone(timezone.utc)
     observed=date("Date")
     valid=date("Valid-Until")
-    snapshot=datetime.strptime(SNAPSHOT_ID,"%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    snapshot=datetime.strptime(snapshot_id,"%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
     require(observed is not None and observed<=snapshot and
             (valid is None or (valid>=observed and valid>=datetime.now(timezone.utc))),"SNAPSHOT_RELEASE_DATE")
-    return {"inrelease_sha256":sha,"suite":SNAPSHOT_SUITE,"date_utc":observed.isoformat(),
+    return {"inrelease_sha256":sha,"suite":snapshot_suite,"date_utc":observed.isoformat(),
             "valid_until_utc":valid.isoformat() if valid is not None else None,
             "freshness_override":False}
 

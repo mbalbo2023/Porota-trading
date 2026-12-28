@@ -94,3 +94,41 @@ Integrated exact namespace + dependency custody candidate tests: 597 JUnit 0 F/E
   mismatch. Focal integrated XML 152 cases, 0 F/E/S, SHA256
   `11d764a26a958ac5a3c112cbc4544c4f21aa1fda4dd191123f1f4fa40bd83fa1`.
   Synthetic vectors are not evidence of physical control dependency/custody.
+
+## Protected Resolute image observation and remaining acquisition RCA
+
+PR #1465 was integrated at `fb06ac2558c97c025287185a0ab1b0bcef64ec7e`;
+PR 52236028363 product 15076/15076, 0 F/E/S, control 6061, source-only.
+Protected-main run 52237948796 attempt 1 yielded:
+
+- Asset receipt 18026029669, ZIP SHA256
+  `50b9aade760acaa29d49314ea25b1295492a54a8c0e82a6e789077ed1295452e`:
+  HTTP_ERROR status 403 at RELEASE_BEFORE. This is an actual denial before
+  downloading; exact service reason not proven. The earlier verified public
+  bytes remain evidence of that earlier run. Do not repeat the unchanged
+  public route or claim the resumed inventory was observed. The next
+  protected observer may explicitly use its existing ephemeral read-only
+  Actions token solely for the exact API metadata GETs, never download/CDN
+  requests, without opening permissions, adding credentials or retrying a
+  rejected authorization. Success remains unverified until observed.
+- Resolute receipt 18026646839, ZIP SHA256
+  `bc598b6f85a8c7e494a4d775585e940858acaa9124589406653c65aeb809a56b`:
+  stock root-owned `/etc/apparmor.d/bwrap-userns-restrict`, size 3028,
+  mode 0644, SHA256 `d61facde27707b9c47ffe47921b7273e788784484cb5530eb819e6daac1f1990`,
+  listed apparmor 5.0.2-0ubuntu1~26.04.1. Bubblewrap, util-linux and system
+  Python exact on-disk hashes observed in the same image 20261214.36.1.
+  AppArmor and restriction still enabled; loaded profile names UNAVAILABLE.
+  Installed DB membership/on-disk bytes are not signed independent package
+  provenance, loaded-policy identity or an enforcing transition. Obtain the
+  signed package chain and compare bytes before any isolated canary.
+- Existing phase composition, collection-only envelope and topology V2
+  were integrated locally: 125 + 11 JUnit cases, all 0 F/E/S; XML digests
+  `f2f8e7b02cff3fefd985f00c09beb647db19a4726c2347b0a4dc5ebfb2335c06`,
+  `077d2e1aaa2a22f44ff84a661573e75a3ee9750f95e0c9cbb6bf48a9524f52d0`.
+  The independently pinned exact source DAG and observed API behavior matter:
+  while the upstream product is active, the API may omit its downstream
+  aggregate job; V2 distinguishes this pre-consumer materialization state
+  from missing terminal evidence, never guessing job IDs. Post-consumer
+  validation requires the exact completed six-role set and chronology.
+  Local synthetic tests do not constitute actual same-run receipt, keys,
+  physical custody, authoritative execution, or deploy readiness.

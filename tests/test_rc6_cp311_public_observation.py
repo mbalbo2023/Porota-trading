@@ -297,6 +297,7 @@ def test_http_failure_receipt_preserves_bounded_stage_status_and_condition(
     result = json.loads(out.read_bytes())
     assert result["reason"] == "RC6_CP311_PUBLIC_OBSERVATION_" + reason
     assert result["http_diagnostic"] == {"stage": stage, "status": status, "condition": condition}
+    assert result["protected_main_context_gate_passed"] is result["hosted_identity_verified"] is False
     assert result["status"] == "BLOQUEADO" and result["actual_github_observed"] is False
     assert result["asset_bytes_verified"] is result["release_authority"] is result["automatic_go"] is False
     assert len(opener.calls) == index + 1
@@ -318,7 +319,8 @@ def test_hosted_gated_capability_receipt_survives_http_hold(tmp_path, monkeypatc
     monkeypatch.setattr(observation.runner_capability, "observe", capability)
     def blocked(**kwargs):
         calls.append("public")
-        raise observation.ObservationHold("HTTP_IDENTITY")
+        raise observation.ObservationHold("HTTP_IDENTITY", stage="RELEASE_BEFORE", status=403,
+                                          condition="HTTP_ERROR")
     monkeypatch.setattr(observation, "observe_public_cp311_asset", blocked)
     assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(tmp_path)}) == 2
     result = json.loads(out.read_bytes())
@@ -326,6 +328,9 @@ def test_hosted_gated_capability_receipt_survives_http_hold(tmp_path, monkeypatc
     assert result["runner_namespace_observation"] == marker
     assert result["status"] == "BLOQUEADO" and result["release_authority"] is False
     assert result["asset_bytes_verified"] is False and result["runtime_verified"] is False
+    assert result["protected_main_context_gate_passed"] is True
+    assert result["hosted_identity_verified"] is result["actual_github_observed"] is False
+    assert result["http_diagnostic"] == {"stage": "RELEASE_BEFORE", "status": 403, "condition": "HTTP_ERROR"}
 
 def test_synthetic_or_failed_gate_does_not_observe_live_runner(tmp_path, monkeypatch):
     from scripts import rc6_cp311_public_observation as observation
@@ -335,13 +340,17 @@ def test_synthetic_or_failed_gate_does_not_observe_live_runner(tmp_path, monkeyp
     monkeypatch.setattr(observation.runner_capability, "observe", lambda: pytest.fail("must not observe"))
     out = tmp_path / "synthetic.json"
     assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(tmp_path)}, opener=FakeOpener()) == 2
-    assert "runner_namespace_observation" not in json.loads(out.read_bytes())
+    synthetic = json.loads(out.read_bytes())
+    assert "runner_namespace_observation" not in synthetic
+    assert synthetic["protected_main_context_gate_passed"] is synthetic["hosted_identity_verified"] is False
     def denied(work, coords):
         raise ValueError("blocked gate")
     monkeypatch.setattr(observation.measurement, "gate_host", denied)
     out = tmp_path / "denied.json"
     assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(tmp_path)}) == 2
-    assert "runner_namespace_observation" not in json.loads(out.read_bytes())
+    before_gate = json.loads(out.read_bytes())
+    assert "runner_namespace_observation" not in before_gate
+    assert before_gate["protected_main_context_gate_passed"] is before_gate["hosted_identity_verified"] is False
 
 
 def _archive_observation_payload(*, defect=None):
@@ -476,3 +485,217 @@ def test_archive_observation_cli_hold_preserves_verified_raw_byte_match(tmp_path
     result=json.loads(output.read_bytes())
     assert result["asset_bytes_verified"] is True
     assert result["archive_observation"]["status"]=="BLOQUEADO" and result["release_authority"] is False
+
+
+AUTH_FIXTURE="fixture-token-not-a-real-credential"
+
+
+class AuthenticatedFakeOpener(FakeOpener):
+    def __init__(self, *, denied_at=None, denied_status=403, **kwargs):
+        super().__init__(**kwargs)
+        self.authenticated=[]
+        self.denied_at=denied_at
+        self.denied_status=denied_status
+
+    def open(self, request, *, timeout):
+        url=request.full_url
+        headers={key.lower():value for key,value in request.header_items()}
+        if url in (RELEASE_URL,ASSET_URL):
+            assert headers.get("authorization")=="Bearer "+AUTH_FIXTURE
+            # Defense in depth: it is not a redirect-forwarded header.
+            assert request.unredirected_hdrs.get("Authorization")=="Bearer "+AUTH_FIXTURE
+            assert "Authorization" not in request.headers
+            self.authenticated.append(url)
+            request.remove_header("Authorization")
+        else:
+            assert "authorization" not in headers
+        if self.denied_at==len(self.calls):
+            self.calls.append(url)
+            raise urllib.error.HTTPError(url,self.denied_status,AUTH_FIXTURE,
+                                        {"Location":"https://evil.invalid/"+AUTH_FIXTURE},None)
+        return super().open(request,timeout=timeout)
+
+
+def _metadata_auth_fixture(monkeypatch):
+    from scripts import rc6_cp311_public_observation as observation
+    monkeypatch.setattr(observation,"ARCHIVE_OBSERVATION_PIN",
+                        (11,501,len(PAYLOAD),"sha256:"+hashlib.sha256(PAYLOAD).hexdigest()))
+    return observation
+
+
+@pytest.mark.parametrize("redirect",[False,True])
+def test_authenticated_metadata_exact_get_only_no_auth_on_download(tmp_path,monkeypatch,redirect):
+    observation=_metadata_auth_fixture(monkeypatch)
+    parent=tmp_path/"private";parent.mkdir(mode=0o700)
+    fake=AuthenticatedFakeOpener(redirect=redirect)
+    grant=observation._MetadataAuthorization(AUTH_FIXTURE)
+    result=observation.observe_public_cp311_asset(private_parent=parent,opener=fake,
+                                                 _metadata_authorization=grant)
+    assert fake.authenticated==[RELEASE_URL,ASSET_URL,RELEASE_URL,ASSET_URL]
+    expected=[RELEASE_URL,ASSET_URL,metadata.DOWNLOAD_URL]
+    if redirect:expected.append(CDN)
+    assert fake.calls==expected+[RELEASE_URL,ASSET_URL]
+    assert result["metadata_transport"]=="AUTHENTICATED_EXACT_METADATA_GET_ONLY"
+    assert result["actual_github_observed"] is result["asset_bytes_verified"] is False
+    assert result["release_authority"] is result["automatic_go"] is False
+    assert AUTH_FIXTURE not in json.dumps(result) and AUTH_FIXTURE not in repr(grant)
+    assert not list(parent.iterdir())
+
+
+@pytest.mark.parametrize("url,stage",[
+    (RELEASE_URL+"?extra=1","RELEASE_BEFORE"),
+    (RELEASE_URL+"/","RELEASE_AFTER"),
+    (ASSET_URL+"/501","ASSET_BEFORE"),
+    (ASSET_URL.replace("/501","/502"),"ASSET_AFTER"),
+    (ASSET_URL,"RELEASE_BEFORE"),
+    (RELEASE_URL,"ASSET_AFTER"),
+    (metadata.DOWNLOAD_URL,"DOWNLOAD_ORIGIN"),
+    (CDN,"ASSET_BEFORE"),
+    ("https://api.github.com.evil.invalid/"+AUTH_FIXTURE,"RELEASE_BEFORE"),
+],ids=["query","suffix","nested-asset","other-asset","release-stage","asset-stage","download","cdn","lookalike-host"])
+def test_authenticated_metadata_request_refuses_nonexact_url_or_stage(monkeypatch,url,stage):
+    observation=_metadata_auth_fixture(monkeypatch)
+    grant=observation._MetadataAuthorization(AUTH_FIXTURE)
+    with pytest.raises(observation.ObservationHold,match="AUTH_METADATA_SCOPE") as exc:
+        grant.request(url,stage=stage)
+    assert AUTH_FIXTURE not in str(exc.value)
+
+
+@pytest.mark.parametrize("value",[None,"","bad\nheader","bad\rheader"," spaces ","x"*4097],
+                         ids=["missing","empty","linefeed","carriage-return","spaces","oversized"])
+def test_authenticated_metadata_rejects_malformed_token_no_content(monkeypatch,value):
+    observation=_metadata_auth_fixture(monkeypatch)
+    with pytest.raises(observation.ObservationHold,match="AUTH_METADATA_TOKEN") as exc:
+        observation._MetadataAuthorization(value)
+    assert str(exc.value)=="RC6_CP311_PUBLIC_OBSERVATION_AUTH_METADATA_TOKEN"
+
+
+@pytest.mark.parametrize("status,index",[(403,0),(429,1),(302,0),(403,4),(302,5)])
+def test_authenticated_metadata_denial_or_redirect_no_fallback(tmp_path,monkeypatch,status,index):
+    observation=_metadata_auth_fixture(monkeypatch)
+    parent=tmp_path/"private";parent.mkdir(mode=0o700)
+    fake=AuthenticatedFakeOpener(denied_at=index,denied_status=status)
+    with pytest.raises(observation.ObservationHold) as exc:
+        observation.observe_public_cp311_asset(private_parent=parent,opener=fake,
+                    _metadata_authorization=observation._MetadataAuthorization(AUTH_FIXTURE))
+    stage={0:"RELEASE_BEFORE",1:"ASSET_BEFORE",4:"RELEASE_AFTER",5:"ASSET_AFTER"}[index]
+    assert exc.value.http_diagnostic=={"stage":stage,"status":status,"condition":"HTTP_ERROR"}
+    assert len(fake.calls)==index+1 and AUTH_FIXTURE not in str(exc.value)
+    assert not list(parent.iterdir())
+
+
+def test_authenticated_metadata_release_pin_required_before_asset_get(tmp_path,monkeypatch):
+    observation=_metadata_auth_fixture(monkeypatch)
+    parent=tmp_path/"private";parent.mkdir(mode=0o700)
+    fake=AuthenticatedFakeOpener()
+    fake.release["assets"][0].update(id=502,url=ASSET_URL.replace("/501","/502"))
+    with pytest.raises(observation.ObservationHold,match="ARCHIVE_PRIOR_PIN"):
+        observation.observe_public_cp311_asset(private_parent=parent,opener=fake,
+                    _metadata_authorization=observation._MetadataAuthorization(AUTH_FIXTURE))
+    assert fake.calls==[RELEASE_URL] and not list(parent.iterdir())
+
+
+def test_authenticated_metadata_cli_scrubs_env_before_gate_and_synthetic_denied(tmp_path,monkeypatch):
+    import os
+    observation=_metadata_auth_fixture(monkeypatch)
+    token_env="RC6_PUBLIC_METADATA_TOKEN"
+    monkeypatch.setenv("RUNNER_TEMP",str(tmp_path))
+    monkeypatch.setenv(token_env,AUTH_FIXTURE)
+    monkeypatch.setattr(observation,"_require_system_python",lambda:None)
+    def context(env):
+        assert token_env not in env and token_env not in os.environ
+        return {"source_sha":"a"*40,"run_id":7,"run_attempt":1}
+    monkeypatch.setattr(observation.measurement,"context",context)
+    monkeypatch.setattr(observation.measurement,"gate_host",lambda work,coords:None)
+    monkeypatch.setattr(observation.runner_capability,"observe",lambda:{"release_authority":False})
+    out=tmp_path/"synthetic-denied.json";fake=AuthenticatedFakeOpener()
+    assert observation.main(["--output",str(out),"--authenticated-metadata"],opener=fake)==2
+    assert fake.calls==[] and token_env not in os.environ
+    synthetic=json.loads(out.read_bytes())
+    assert synthetic["protected_main_context_gate_passed"] is synthetic["hosted_identity_verified"] is False
+    assert AUTH_FIXTURE not in out.read_text()
+    monkeypatch.setenv(token_env,AUTH_FIXTURE)
+    def checked(work,coords):
+        assert token_env not in os.environ
+    monkeypatch.setattr(observation.measurement,"gate_host",checked)
+    # Test-only patched opener builder; actual CLI gate path, no network.
+    fake=AuthenticatedFakeOpener(denied_at=0)
+    monkeypatch.setattr(observation,"_public_opener",lambda:fake)
+    out=tmp_path/"hosted-denied.json"
+    assert observation.main(["--output",str(out),"--authenticated-metadata"])==2
+    result=json.loads(out.read_bytes())
+    assert fake.calls==[RELEASE_URL] and token_env not in os.environ
+    assert result["http_diagnostic"]=={"stage":"RELEASE_BEFORE","status":403,"condition":"HTTP_ERROR"}
+    assert result["metadata_transport_requested"]=="AUTHENTICATED_EXACT_METADATA_GET_ONLY"
+    assert result["protected_main_context_gate_passed"] is True
+    assert result["hosted_identity_verified"] is result["actual_github_observed"] is False
+    assert result["asset_bytes_verified"] is False and AUTH_FIXTURE not in out.read_text()
+
+
+def test_authenticated_metadata_ungated_real_library_refuses_before_transport(tmp_path,monkeypatch):
+    observation=_metadata_auth_fixture(monkeypatch)
+    private=tmp_path/"private";private.mkdir(mode=0o700)
+    monkeypatch.setattr(observation,"_public_opener",lambda:pytest.fail("ungated network"))
+    with pytest.raises(observation.ObservationHold,match="AUTH_METADATA_CONTEXT"):
+        observation.observe_public_cp311_asset(private_parent=private,
+                    _metadata_authorization=observation._MetadataAuthorization(AUTH_FIXTURE))
+    assert not list(private.iterdir())
+
+
+def test_authenticated_metadata_unexpected_transport_error_is_sanitized(tmp_path,monkeypatch):
+    observation=_metadata_auth_fixture(monkeypatch)
+    private=tmp_path/"private";private.mkdir(mode=0o700)
+    class Failure:
+        def open(self,request,*,timeout):
+            raise RuntimeError("unexpected private fixture "+AUTH_FIXTURE)
+    with pytest.raises(observation.ObservationHold) as exc:
+        observation.observe_public_cp311_asset(private_parent=private,opener=Failure(),
+                    _metadata_authorization=observation._MetadataAuthorization(AUTH_FIXTURE))
+    assert str(exc.value)=="RC6_CP311_PUBLIC_OBSERVATION_UNAVAILABLE"
+    assert not list(private.iterdir())
+
+
+def test_authenticated_metadata_cli_real_transport_separate_from_public_download(tmp_path,monkeypatch):
+    import os
+    observation=_metadata_auth_fixture(monkeypatch)
+    monkeypatch.setenv("RUNNER_TEMP",str(tmp_path))
+    monkeypatch.setenv("RC6_PUBLIC_METADATA_TOKEN",AUTH_FIXTURE)
+    monkeypatch.setattr(observation,"_require_system_python",lambda:None)
+    def context(env):
+        assert "RC6_PUBLIC_METADATA_TOKEN" not in env and "RC6_PUBLIC_METADATA_TOKEN" not in os.environ
+        return {"source_sha":"a"*40,"run_id":7,"run_attempt":1}
+    monkeypatch.setattr(observation.measurement,"context",context)
+    monkeypatch.setattr(observation.measurement,"gate_host",lambda work,coords:None)
+    monkeypatch.setattr(observation.runner_capability,"observe",lambda:{"release_authority":False})
+    public,metadata_get=FakeOpener(),AuthenticatedFakeOpener()
+    clients=iter((public,metadata_get))
+    monkeypatch.setattr(observation,"_public_opener",lambda:next(clients))
+    out=tmp_path/"test-observation.json"
+    # Tests replace the real transport builder; all bytes are fixture-only.
+    assert observation.main(["--output",str(out),"--authenticated-metadata"])==0
+    assert public.calls==[metadata.DOWNLOAD_URL,CDN]
+    assert metadata_get.calls==metadata_get.authenticated==[RELEASE_URL,ASSET_URL,RELEASE_URL,ASSET_URL]
+    assert next(clients,None) is None and "RC6_PUBLIC_METADATA_TOKEN" not in os.environ
+    result=json.loads(out.read_bytes())
+    assert result["metadata_transport"]=="AUTHENTICATED_EXACT_METADATA_GET_ONLY"
+    assert result["release_authority"] is result["automatic_go"] is False and AUTH_FIXTURE not in out.read_text()
+
+
+def test_authenticated_metadata_default_cli_discards_explicit_env_without_using_it(tmp_path,monkeypatch):
+    import os
+    observation=_metadata_auth_fixture(monkeypatch)
+    monkeypatch.setenv("RUNNER_TEMP",str(tmp_path))
+    monkeypatch.setenv("RC6_PUBLIC_METADATA_TOKEN",AUTH_FIXTURE)
+    monkeypatch.setattr(observation,"_require_system_python",lambda:None)
+    def context(env):
+        assert "RC6_PUBLIC_METADATA_TOKEN" not in env and "RC6_PUBLIC_METADATA_TOKEN" not in os.environ
+        return {"source_sha":"a"*40,"run_id":7,"run_attempt":1}
+    monkeypatch.setattr(observation.measurement,"context",context)
+    monkeypatch.setattr(observation.measurement,"gate_host",lambda work,coords:None)
+    fake=FakeOpener()
+    out=tmp_path/"default.json"
+    assert observation.main(["--output",str(out)],opener=fake)==2
+    assert fake.calls==[RELEASE_URL,ASSET_URL,metadata.DOWNLOAD_URL,CDN,RELEASE_URL,ASSET_URL]
+    result=json.loads(out.read_bytes())
+    assert "metadata_transport" not in result and "metadata_transport_requested" not in result
+    assert AUTH_FIXTURE not in out.read_text()

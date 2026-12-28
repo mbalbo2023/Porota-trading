@@ -693,6 +693,137 @@ class MainCiScopeTests(unittest.TestCase):
             verifier.materialize_private_wheel_overlay(private,stage,policy_root=self.root)
         self.assertEqual(set(p.name for p in private.iterdir()),{"python"})
 
+    def _private_root_transaction_fixture(self, defect=None):
+        from test_rc6_cp311_archive_materialization import fixture
+        _private,stage,_manifest,_pin,_asset,lock=self._materialization_fixture(defect)
+        independent=tempfile.TemporaryDirectory(prefix="rc6-root-transaction-")
+        self.addCleanup(independent.cleanup)
+        args,_entries=fixture(Path(independent.name))
+        parent=args.pop("destination_root").parent
+        args["asset_path"].chmod(0o400)
+        args.update(staging_root=stage,expected_wheel_lock_sha256=lock,
+                    private_parent=parent,policy_root=self.root)
+        return args
+
+    def test_private_root_transaction_binds_archive_overlay_and_real_remeasure(self):
+        from scripts import rc6_cp311_archive_materialization as materialize
+        from scripts import rc6_control_python_root as verifier
+        from scripts import rc6_control_phase_orchestration as phase
+        args=self._private_root_transaction_fixture()
+        lock=args["expected_wheel_lock_sha256"]
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock), \
+                mock.patch.object(subprocess,"run",side_effect=AssertionError("unexpected execution")):
+            result=materialize.prepare_private_cp311_root(**args)
+            path=Path(result["local_private_root"])
+            runtime={"private_root":path,"staging_root":args["staging_root"],
+                     "inventory_bytes":args["approved_inventory_bytes"],
+                     "expected_inventory_sha256":args["expected_inventory_sha256"],
+                     "expected_asset_sha256":args["expected_asset_sha256"]}
+            measured=verifier.verify_private_python_root(**runtime,policy_root=self.root)
+            expected=phase._binding_from_report(measured,runtime)
+        self.assertEqual(result["status"],"LOCAL_PINNED_PRIVATE_ROOT_CONTENT_MATCH_ONLY")
+        self.assertEqual(result["runtime_binding_sha256"],expected)
+        self.assertEqual(result["wheel_lock_sha256"],lock)
+        self.assertEqual(result["asset_sha256"],args["expected_asset_sha256"])
+        self.assertEqual(result["layout_sha256"],args["expected_layout_sha256"])
+        self.assertTrue(result["full_private_root_content_match"])
+        self.assertTrue(result["wheel_overlay_materialized"])
+        self.assertEqual(result["wheels_verified"],9)
+        self.assertEqual(set(p.name for p in path.iterdir()),{"python","site"})
+        self.assertEqual(set(p.name for p in path.parent.iterdir()),{"root"})
+        self.assertEqual(path.parent.parent,args["private_parent"])
+        for flag in ("execution_performed","runtime_verified","installation_verified","release_authority",
+                     "automatic_go","physical_custody_certified","artifact_admission"):
+            self.assertIs(result[flag],False)
+
+    def test_private_root_transaction_bad_pin_disposes_empty_attempt(self):
+        from scripts import rc6_cp311_archive_materialization as materialize
+        from scripts import rc6_control_python_root as verifier
+        args=self._private_root_transaction_fixture()
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",args["expected_wheel_lock_sha256"]):
+            for delta in ({"expected_wheel_lock_sha256":"2"*64},{"expected_asset_sha256":"3"*64},
+                          {"expected_layout_sha256":"4"*64},{"expected_inventory_sha256":"5"*64},
+                          {"expected_asset_size":args["expected_asset_size"]+1}):
+                with self.subTest(delta=delta),self.assertRaises(materialize.TransactionHold):
+                    materialize.prepare_private_cp311_root(**{**args,**delta})
+                self.assertEqual(list(args["private_parent"].iterdir()),[])
+
+    def test_private_root_transaction_failed_overlay_is_private_quarantine(self):
+        from scripts import rc6_cp311_archive_materialization as materialize
+        from scripts import rc6_control_python_root as verifier
+        args=self._private_root_transaction_fixture("record-payload")
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",args["expected_wheel_lock_sha256"]), \
+                self.assertRaisesRegex(materialize.TransactionHold,"OVERLAY_QUARANTINED") as caught:
+            materialize.prepare_private_cp311_root(**args)
+        self.assertNotIn(str(args["private_parent"]),str(caught.exception))
+        wrapper,=list(args["private_parent"].iterdir())
+        self.assertEqual(wrapper.stat().st_mode&0o777,0o000)
+        if os.geteuid()!=0:
+            with self.assertRaises(PermissionError):
+                (wrapper/"root").stat()
+        wrapper.chmod(0o700)  # explicit test-only inspection/disposal
+        self.assertEqual((wrapper/"HOLD").stat().st_mode&0o777,0o400)
+        self.assertEqual((wrapper/"HOLD").read_text(),"RC6_PRIVATE_ROOT_QUARANTINED_NO_USE\n")
+        self.assertEqual(set(p.name for p in (wrapper/"root").iterdir()),{"python"})
+
+    def test_private_root_transaction_static_remeasure_detects_post_overlay_drift(self):
+        from scripts import rc6_cp311_archive_materialization as materialize
+        from scripts import rc6_control_python_root as verifier
+        args=self._private_root_transaction_fixture()
+        real=verifier.materialize_private_wheel_overlay
+        def drift(path,stage,**kwargs):
+            result=real(path,stage,**kwargs)
+            (Path(path)/"python/lib/python3.11/os.py").write_bytes(b"drift")
+            return result
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",args["expected_wheel_lock_sha256"]), \
+                mock.patch.object(verifier,"materialize_private_wheel_overlay",side_effect=drift), \
+                self.assertRaisesRegex(materialize.TransactionHold,"REMEASURE_QUARANTINED"):
+            materialize.prepare_private_cp311_root(**args)
+        wrapper,=list(args["private_parent"].iterdir())
+        self.assertEqual(wrapper.stat().st_mode&0o777,0o000)
+        wrapper.chmod(0o700)  # explicit test-only inspection/disposal
+        self.assertEqual((wrapper/"HOLD").read_text(),"RC6_PRIVATE_ROOT_QUARANTINED_NO_USE\n")
+        self.assertEqual(set(p.name for p in (wrapper/"root").iterdir()),{"python","site"})
+
+    def test_private_root_transaction_input_drift_quarantines_without_binding(self):
+        from scripts import rc6_cp311_archive_materialization as materialize
+        from scripts import rc6_control_python_root as verifier
+        args=self._private_root_transaction_fixture()
+        real=verifier.materialize_private_wheel_overlay
+        def drift(path,stage,**kwargs):
+            result=real(path,stage,**kwargs)
+            args["asset_path"].chmod(0o600)
+            args["asset_path"].write_bytes(b"drift")
+            return result
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",args["expected_wheel_lock_sha256"]), \
+                mock.patch.object(verifier,"materialize_private_wheel_overlay",side_effect=drift), \
+                self.assertRaisesRegex(materialize.TransactionHold,"REMEASURE_QUARANTINED"):
+            materialize.prepare_private_cp311_root(**args)
+        wrapper,=list(args["private_parent"].iterdir())
+        self.assertEqual(wrapper.stat().st_mode&0o777,0o000)
+        wrapper.chmod(0o700)
+        self.assertEqual((wrapper/"HOLD").read_text(),"RC6_PRIVATE_ROOT_QUARANTINED_NO_USE\n")
+
+    def test_private_root_transaction_substituted_wrapper_never_touched(self):
+        from scripts import rc6_cp311_archive_materialization as materialize
+        from scripts import rc6_control_python_root as verifier
+        args=self._private_root_transaction_fixture()
+        outside=args["private_parent"].parent/"outside"
+        outside.mkdir(mode=0o700)
+        (outside/"sentinel").write_text("not ours")
+        def substitute(path,stage,**kwargs):
+            wrapper=Path(path).parent
+            wrapper.rename(wrapper.with_name("detached"))
+            wrapper.symlink_to(outside,target_is_directory=True)
+            raise verifier.RootHold("synthetic interruption")
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",args["expected_wheel_lock_sha256"]), \
+                mock.patch.object(verifier,"materialize_private_wheel_overlay",side_effect=substitute), \
+                self.assertRaisesRegex(materialize.TransactionHold,"DISPOSAL_REQUIRED"):
+            materialize.prepare_private_cp311_root(**args)
+        self.assertEqual((outside/"sentinel").read_text(),"not ours")
+        self.assertFalse((outside/"HOLD").exists())
+        self.assertTrue((args["private_parent"]/"detached").is_dir())
+
     def test_private_python_root_synthetic_static_contents_and_closure(self):
         from scripts import rc6_control_python_root as verifier
         private,manifest,pin,asset,lock=self._synthetic_private_python_fixture()

@@ -123,7 +123,7 @@ CONTROL_HOSTED_FILES = (
     "scripts/rc6_hosted_binding_toolchain.py", "scripts/rc6_hosted_toolchain_measurement.py",
     "tests/test_rc6_control_provenance_canary.py",
 )
-SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "4a9c2107bb634c4cf317e4902992052071e3da6f7c1d2fd9801e57f6c9d9a8f9"
+SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "01dd7d705d4349825e026732ecb86f054612a1cdf6bc13091e9ea6fb14585fae"
 
 TOOLCHAIN_MEASUREMENT_EXTENSION = "source_hold_hosted_toolchain_measurement_revision_20261227"
 TOOLCHAIN_MEASUREMENT_FILES = (
@@ -138,15 +138,17 @@ TOOLCHAIN_MEASUREMENT_FILES = (
     'scripts/rc6_hosted_toolchain_measurement.py',
     'scripts/rc6_runner_apparmor_observation.py',
     'scripts/rc6_runner_resolute_observation.py',
+    'scripts/rc6_resolute_signed_toolchain_observation.py',
     'scripts/rc6_r163_trusted_postrun_byte_audit.py',
     'tests/test_rc6_cp311_public_observation.py',
     'tests/test_rc6_cp311_release_asset_metadata.py',
     'tests/test_rc6_hosted_toolchain_measurement.py',
     'tests/test_rc6_runner_apparmor_observation.py',
     'tests/test_rc6_runner_resolute_observation.py',
+    'tests/test_rc6_resolute_signed_toolchain_observation.py',
     'tests/test_rc6_main_ci_scope.py',
 )
-TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "31273edf58fca5b53d5a266ec51a402d88b0d3859c9f665811a30b937bcc2ce2"
+TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "083077e51052996be85a69925328d9dfe982963d267339936d61b97d6057222e"
 TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
@@ -166,7 +168,7 @@ LOCAL_BINDING_FILES = (
     "scripts/porota_actions_host.py",
     "tests/test_rc6_rotation_local_binding.py",
 )
-SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256 = "7e283ce07d27daf5fb57001c07bcb87956328b2b9f366dfba9062c50e3dd582b"
+SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256 = "49db99db927e6707b7b5c15785cbe3ffc64c67e0d69cdbdbe45feb7c3b13d21d"
 LOCAL_BINDING_PROVIDER_PIN_SHA256 = "947d7e1c05c706458713f7cd15164c778b946bae7aa87c28c03011abb223705c"
 
 COMPACT_JOBS = {
@@ -750,8 +752,9 @@ def _control_custody_observation_contract(doc):
         filename = "rc6-cp311-public-asset-observation.json" if kind == "asset" else "rc6-" + stem + ".json"
         return [{"name": "Observe exact CP311 " + label + " bytes (HOLD)", "id": stem,
                  "timeout-minutes": minutes, "continue-on-error": True,
+                 **({"env": {"RC6_PUBLIC_METADATA_TOKEN": "${{ github.token }}"}} if kind == "asset" else {}),
                  "run": '/usr/bin/python3.12 -B -m scripts.' + module +
-                        (' --inspect-archive' if kind == 'asset' else '') +
+                        (' --inspect-archive --authenticated-metadata' if kind == 'asset' else '') +
                         ' --output "$RUNNER_TEMP/' + filename + '"'},
                 {"name": "Preserve non-authorizing CP311 " + kind + " observation",
                  "if": "${{ always() && steps." + stem + ".outcome != 'skipped' }}",
@@ -783,7 +786,7 @@ def _control_custody_observation_contract(doc):
         '  /usr/bin/python3.14 -B -E -s -S -m scripts.rc6_runner_resolute_observation \\',
         '  > "$RUNNER_TEMP/rc6-resolute-capability-observation.json"', ''))
     resolute = {"name": "Observe stock Ubuntu 26.04 runner capabilities only (HOLD)",
-                "if": "${{ " + gate + " }}", "runs-on": "ubuntu-26.04", "timeout-minutes": 5,
+                "if": "${{ " + gate + " }}", "runs-on": "ubuntu-26.04", "timeout-minutes": 20,
                 "permissions": {"contents": "read"}, "steps": [checkout,
                     {"name": "Observe fixed stock profile and tool bytes without execution (HOLD)",
                      "id": "resolute-observation", "timeout-minutes": 2, "continue-on-error": True,
@@ -793,6 +796,18 @@ def _control_custody_observation_contract(doc):
                      "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
                      "with": {"name": "rc6-resolute-capability-observation-${{ github.run_id }}-${{ github.run_attempt }}",
                               "path": "${{ runner.temp }}/rc6-resolute-capability-observation.json",
+                              "if-no-files-found": "warn", "retention-days": 1, "overwrite": False},
+                     "continue-on-error": True},
+                    {"name": "Reconcile exact stock toolchain against signed Ubuntu packages (HOLD)",
+                     "id": "resolute-signed-toolchain", "timeout-minutes": 17, "continue-on-error": True,
+                     "shell": "bash", "run": resolute_run.replace('rc6_runner_resolute_observation',
+                         'rc6_resolute_signed_toolchain_observation').replace('rc6-resolute-capability-observation.json',
+                         'rc6-resolute-signed-toolchain-observation.json')},
+                    {"name": "Preserve non-authorizing Resolute signed toolchain observation",
+                     "if": "${{ always() && steps.resolute-signed-toolchain.outcome != 'skipped' }}",
+                     "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                     "with": {"name": "rc6-resolute-signed-toolchain-observation-${{ github.run_id }}-${{ github.run_attempt }}",
+                              "path": "${{ runner.temp }}/rc6-resolute-signed-toolchain-observation.json",
                               "if-no-files-found": "warn", "retention-days": 1, "overwrite": False},
                      "continue-on-error": True}]}
     require(doc.get("jobs", {}).get("control-resolute-observation") == resolute,

@@ -65,9 +65,9 @@ def _job(value):
     return type(value) is int and 0 < value < 10**19
 
 
-def _runtime(runtime_inputs):
+def _binding_from_report(report, runtime_inputs):
+    """Content binding only; identical to the per-role remeasurement contract."""
     require(type(runtime_inputs) is dict and set(runtime_inputs) == RUNTIME_KEYS, "RUNTIME_INPUTS")
-    report = private_python.verify_private_python_root(**runtime_inputs)
     require(report["status"] == "PRIVATE_ROOT_BYTE_MATCH_ONLY"
             and report["python"] == "3.11.18" and report["platform"] == "linux-x86_64"
             and report["abi"] == private_python.ABI and report["wheels_verified"] == 9
@@ -81,10 +81,17 @@ def _runtime(runtime_inputs):
                                                       "physical_custody_certified")), "RUNTIME_CONTENT")
     binding = {key: report[key] for key in ("python", "platform", "abi", "inventory_sha256",
                                            "expected_asset_sha256", "wheel_lock_sha256")}
+    return _digest(_canonical(binding))
+
+
+def _runtime(runtime_inputs):
+    require(type(runtime_inputs) is dict and set(runtime_inputs) == RUNTIME_KEYS, "RUNTIME_INPUTS")
+    report = private_python.verify_private_python_root(**runtime_inputs)
+    binding = _binding_from_report(report, runtime_inputs)
     root = runner._directory(runtime_inputs["private_root"])
     info = root.lstat()
     require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700, "RUNTIME_PRIVATE")
-    return root, _digest(_canonical(binding))
+    return root, binding
 
 
 def _manifest(raw, plan, pins, phase, selected):

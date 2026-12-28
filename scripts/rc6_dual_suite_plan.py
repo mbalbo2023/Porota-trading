@@ -510,6 +510,40 @@ CONTROL_REQUIRED_STEPS = {
 CONTROL_RECEIPT_FILENAME = "rc6-control-ci-partition.json"
 MAX_CONTROL_RECEIPT = 64 * 1024
 
+# Explicit *proposal* for the newer independent collection/custody/execution
+# split. This does not replace the v1 verifier or describe a live workflow.
+CONTROL_TOPOLOGY_V2_TRUST_SCHEMA = "rc6.control-topology-trust.v2"
+CONTROL_TOPOLOGY_V2_NAMES = {
+    "COLLECTOR": "Independent control collection",
+    "CUSTODIAN": "Independent collection custody",
+    "EXECUTOR": "Independent control execution",
+    "ISSUER": "Independent control receipt issuer",
+    "CONSUMER": "Exact artifact predeploy gate",
+    "SUMMARY": "RC6 required release evidence (offhost)",
+}
+CONTROL_TOPOLOGY_V2_STEPS = {
+    "COLLECTOR": ("Collect exact historical control partition",
+                  "Collect exact current control partition", "Seal independent collection pair",
+                  "Upload immutable collection evidence"),
+    "CUSTODIAN": ("Verify immutable collection evidence", "Pin independent collection anchor",
+                  "Publish immutable collection anchor"),
+    "EXECUTOR": ("Run exact historical control partition", "Run exact current control partition",
+                 "Seal exact control execution pair", "Upload immutable execution evidence"),
+    "ISSUER": ("Verify independent control evidence", "Upload immutable same-run control receipt"),
+}
+CONTROL_TOPOLOGY_V2_CONSUMER_STEP = "Verify immutable same-run control receipt"
+CONTROL_TOPOLOGY_V2_SUMMARY_STEP = "Require the evidence appropriate to the verified change"
+CONTROL_TOPOLOGY_V2_JOB_KEYS = {
+    "COLLECTOR": "control-collector",
+    "CUSTODIAN": "collection-custodian",
+    "EXECUTOR": "control-executor",
+    "ISSUER": "control-issuer",
+    "CONSUMER": "artifact-gate",
+    "SUMMARY": "release-evidence-required",
+}
+
+
+
 
 def _nonzero_sha(value, pattern):
     return type(value) is str and pattern.fullmatch(value) is not None and any(c != "0" for c in value)
@@ -634,6 +668,278 @@ def _verify_same_run_rows(run, attempt, jobs, expected, trust):
              and previous_finish < timestamp(consumer.get("started_at")),
              "DUAL_SUITE_PROVENANCE_CONSUMER")
     return upstream_ids, issuer_window
+
+
+def _v2_steps(job, required):
+    """Exact successful essential steps in order; pinned workflow owns setup."""
+    steps = job.get("steps")
+    _require(type(steps) is list and 1 <= len(steps) <= 100
+             and all(type(step) is dict and _positive_int(step.get("number"))
+                     and type(step.get("name")) is str and 0 < len(step["name"]) <= 512
+                     and step.get("status") == "completed"
+                     and step.get("conclusion") in ("success", "skipped") for step in steps)
+             and len({step["number"] for step in steps}) == len(steps),
+             "DUAL_SUITE_TOPOLOGY_V2_JOB_STEPS")
+    numbers = []
+    for name in required:
+        rows = [step for step in steps if step["name"] == name]
+        _require(len(rows) == 1 and rows[0]["conclusion"] == "success",
+                 "DUAL_SUITE_TOPOLOGY_V2_REQUIRED_STEP")
+        numbers.append(rows[0]["number"])
+    _require(numbers == sorted(numbers), "DUAL_SUITE_TOPOLOGY_V2_STEP_ORDER")
+
+
+def _v2_consumer_step(job):
+    # Require the exact in-progress verification step. Subsequent steps
+    # cannot already have started; workflow bytes separately fix which prep
+    # steps precede this gate and prevent candidate execution before it.
+    steps = job.get("steps")
+    _require(type(steps) is list and 1 <= len(steps) <= 100
+             and all(type(step) is dict and _positive_int(step.get("number"))
+                     and type(step.get("name")) is str and 0 < len(step["name"]) <= 512
+                     and "conclusion" in step for step in steps)
+             and len({step["number"] for step in steps}) == len(steps),
+             "DUAL_SUITE_TOPOLOGY_V2_CONSUMER_STEPS")
+    gate = [step for step in steps if step["name"] == CONTROL_TOPOLOGY_V2_CONSUMER_STEP]
+    _require(len(gate) == 1 and gate[0].get("status") == "in_progress"
+             and gate[0]["conclusion"] is None, "DUAL_SUITE_TOPOLOGY_V2_CONSUMER_GATE")
+    number = gate[0]["number"]
+    _require(all((step.get("status") == "completed" and step["conclusion"] in ("success", "skipped"))
+                 if step["number"] < number else
+                 (step.get("status") == "queued" and step["conclusion"] is None)
+                 for step in steps if step["number"] != number),
+             "DUAL_SUITE_TOPOLOGY_V2_CONSUMER_GATE_ORDER")
+
+
+def _v2_workflow_graph(raw, trust):
+    """Recompute external source pin and inspect exact static job DAG.
+
+    Use YAML nodes (no arbitrary object construction), reject ambiguous
+    aliases/tags/duplicate keys and inspect only graph/essential step shape.
+    Full workflow code/permissions and source-origin review stay external.
+    """
+    import yaml
+    _require(type(raw) is bytes and 0 < len(raw) <= 512 * 1024
+             and digest(raw) == trust["workflow_sha256"]
+             and hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+                 == trust["workflow_blob_sha"], "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_PIN")
+    try:
+        text = raw.decode("utf-8", "strict")
+        _require(not any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken, yaml.TagToken))
+                         for token in yaml.scan(text)), "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_AMBIGUOUS")
+        node = yaml.compose(text, Loader=yaml.SafeLoader)
+        string = "tag:yaml.org,2002:str"
+        def mapping(value, top=False):
+            _require(isinstance(value, yaml.MappingNode), "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_SHAPE")
+            rows = {}
+            for key, item in value.value:
+                _require(isinstance(key, yaml.ScalarNode)
+                         and (key.tag == string or top and key.value == "on" and
+                              key.tag == "tag:yaml.org,2002:bool")
+                         and key.value not in rows, "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_AMBIGUOUS")
+                rows[key.value] = item
+            return rows
+        count = 0
+        def inspect(value, depth=0):
+            nonlocal count
+            count += 1
+            _require(count <= 20000 and depth <= 40, "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_BOUND")
+            if isinstance(value, yaml.MappingNode):
+                for child in mapping(value, top=depth == 0).values():
+                    inspect(child, depth+1)
+            elif isinstance(value, yaml.SequenceNode):
+                for child in value.value:
+                    inspect(child, depth+1)
+            else:
+                _require(isinstance(value, yaml.ScalarNode), "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_SHAPE")
+        def literal(value):
+            _require(isinstance(value, yaml.ScalarNode) and value.tag == string,
+                     "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_SHAPE")
+            return value.value
+        inspect(node)
+        top = mapping(node, top=True)
+        _require(literal(top.get("name")) == CONTROL_WORKFLOW_NAME
+                 and set(mapping(top.get("on"))) == {"workflow_dispatch"},
+                 "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_TRIGGER")
+        jobs = mapping(top.get("jobs"))
+        _require(set(jobs) == set(CONTROL_TOPOLOGY_V2_JOB_KEYS.values()),
+                 "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_JOB_SET")
+        previous = None
+        for role, job_key in CONTROL_TOPOLOGY_V2_JOB_KEYS.items():
+            row = mapping(jobs[job_key])
+            _require(literal(row.get("name")) == CONTROL_TOPOLOGY_V2_NAMES[role]
+                     and literal(row.get("runs-on")) == "ubuntu-24.04"
+                     and not {"strategy", "uses"} & row.keys()
+                     and ("needs" not in row if previous is None else literal(row.get("needs")) == previous),
+                     "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_DAG")
+            if role == "SUMMARY":
+                _require(literal(row.get("if")) == "${{ always() }}",
+                         "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_SUMMARY")
+            expected_steps = CONTROL_TOPOLOGY_V2_STEPS.get(role, (
+                CONTROL_TOPOLOGY_V2_CONSUMER_STEP if role == "CONSUMER" else CONTROL_TOPOLOGY_V2_SUMMARY_STEP,))
+            steps = row.get("steps")
+            _require(isinstance(steps, yaml.SequenceNode) and 1 <= len(steps.value) <= 100,
+                     "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_STEPS")
+            names = [literal(item["name"]) if "name" in item else None
+                     for item in (mapping(step) for step in steps.value)]
+            _require(all(names.count(name) == 1 for name in expected_steps)
+                     and [names.index(name) for name in expected_steps] ==
+                         sorted(names.index(name) for name in expected_steps),
+                     "DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_STEPS")
+            previous = job_key
+    except (yaml.YAMLError, UnicodeError, RecursionError, TypeError, AttributeError, KeyError):
+        raise PartitionHold("DUAL_SUITE_TOPOLOGY_V2_WORKFLOW_UNVERIFIED") from None
+
+
+def verify_same_run_topology_v2(*, plan, expected, trust, workflow_source, run, attempt, jobs,
+                                observation_phase="PRE_CONSUMER"):
+    """Pure held six-role chronology/identity comparison, never release authority.
+
+    Requires a deliberately distinct external trust envelope bound to the
+    exact candidate/run/first attempt and independently acquired IDs of the
+    observed roles. The caller independently acquires protected-main workflow
+    bytes and pins via authenticated REST. The static six-job DAG is checked
+    against those bytes as well as the live job rows. This function cannot
+    authenticate caller/pins/source origin, runner identity, custody or artifacts.
+
+    PRE_CONSUMER: exact five roles if the statically reviewed downstream
+    summary hasn't materialized; if visible, require its independently pinned
+    numeric ID and explicit queued/unstarted state. Never assume a queued ID
+    or equate terminal skipped with pending. POST_CONSUMER: exact six rows,
+    successful complete run and all six successful jobs in strict order.
+    Neither phase issues a control or release receipt.
+    """
+    from scripts import rc6_r163_trusted_postrun_byte_audit as rest
+    try:
+        common = {"main_sha", "main_tree_sha", "workflow_id", "workflow_blob_sha",
+                  "workflow_sha256", "plan_sha256"}
+        _require(observation_phase in ("PRE_CONSUMER", "POST_CONSUMER"), "DUAL_SUITE_TOPOLOGY_V2_PHASE")
+        pre = observation_phase == "PRE_CONSUMER"
+        _require(type(trust) is dict and set(trust) == common | {"schema", "identity", "role_job_ids"}
+                 and trust["schema"] == CONTROL_TOPOLOGY_V2_TRUST_SCHEMA
+                 and type(expected) is dict and type(trust["identity"]) is dict
+                 and trust["identity"] == expected
+                 and all(type(trust["identity"][key]) is type(value) for key, value in expected.items()),
+                 "DUAL_SUITE_TOPOLOGY_V2_EXTERNAL_IDENTITY_PIN")
+        ids = trust["role_job_ids"]
+        all_roles = set(CONTROL_TOPOLOGY_V2_NAMES)
+        _require(type(ids) is dict and (set(ids) == all_roles or pre and set(ids) == all_roles - {"SUMMARY"})
+                 and all(_positive_int(value) and value < 2**63 for value in ids.values())
+                 and len(set(ids.values())) == len(ids), "DUAL_SUITE_TOPOLOGY_V2_EXTERNAL_JOB_PINS")
+        _same_run_expected(plan, expected, {**{key: trust[key] for key in common},
+                                            "consumer_job_id": ids["CONSUMER"]})
+        _require(expected["run_attempt"] == 1 and expected["run_id"] < 2**63,
+                 "DUAL_SUITE_TOPOLOGY_V2_FIRST_ATTEMPT")
+        _v2_workflow_graph(workflow_source, trust)
+        timestamp = lambda value: rest._utc_timestamp(value, "DUAL_SUITE_TOPOLOGY_V2_TIMESTAMP")
+        for row in (run, attempt):
+            _require(type(row) is dict and _positive_int(row.get("id"))
+                     and row["id"] == expected["run_id"]
+                     and type(row.get("run_attempt")) is int and row["run_attempt"] == 1
+                     and _positive_int(row.get("workflow_id")) and row["workflow_id"] == trust["workflow_id"]
+                     and row.get("head_sha") == trust["main_sha"] and row.get("head_branch") == "main"
+                     and rest._workflow_path_exact(row.get("path"), CONTROL_WORKFLOW,
+                                                   branch="main", sha=trust["main_sha"])
+                     and row.get("name") == CONTROL_WORKFLOW_NAME and row.get("event") == "workflow_dispatch"
+                     and row.get("status") == ("in_progress" if pre else "completed")
+                     and "conclusion" in row and row["conclusion"] == (None if pre else "success")
+                     and all(type(row.get(key)) is dict and row[key].get("full_name") == REPO
+                             for key in ("repository", "head_repository")),
+                     "DUAL_SUITE_TOPOLOGY_V2_RUN_IDENTITY")
+        start = timestamp(attempt.get("run_started_at"))
+        created = timestamp(attempt.get("created_at"))
+        _require(created <= start and timestamp(run.get("created_at")) == created
+                 and timestamp(run.get("run_started_at")) == start
+                 and all(timestamp(row.get("updated_at")) >= start for row in (run, attempt)),
+                 "DUAL_SUITE_TOPOLOGY_V2_ATTEMPT_WINDOW")
+        _require(type(jobs) is dict and type(jobs.get("jobs")) is list
+                 and len(jobs["jobs"]) <= len(CONTROL_TOPOLOGY_V2_NAMES),
+                 "DUAL_SUITE_TOPOLOGY_V2_JOB_SET")
+        rows = jobs["jobs"]
+        summary_visible = any(type(row) is dict and row.get("name") == CONTROL_TOPOLOGY_V2_NAMES["SUMMARY"]
+                              for row in rows)
+        _require(pre or summary_visible, "DUAL_SUITE_TOPOLOGY_V2_SUMMARY_ABSENT")
+        observed_roles = all_roles if summary_visible else all_roles - {"SUMMARY"}
+        _require(set(ids) == observed_roles, "DUAL_SUITE_TOPOLOGY_V2_EXTERNAL_JOB_PINS")
+        _require(type(jobs.get("total_count")) is int
+                 and jobs["total_count"] == len(rows) == len(observed_roles),
+                 "DUAL_SUITE_TOPOLOGY_V2_JOB_SET")
+        by_name = {}
+        for row in rows:
+            _require(type(row) is dict and type(row.get("name")) is str
+                     and row["name"] in CONTROL_TOPOLOGY_V2_NAMES.values() and row["name"] not in by_name
+                     and _positive_int(row.get("id")) and row["id"] < 2**63
+                     and _positive_int(row.get("run_id")) and row["run_id"] == expected["run_id"]
+                     and type(row.get("run_attempt")) is int and row["run_attempt"] == 1
+                     and row.get("head_sha") == trust["main_sha"]
+                     and ("workflow_name" not in row or row["workflow_name"] == CONTROL_WORKFLOW_NAME),
+                     "DUAL_SUITE_TOPOLOGY_V2_JOB_IDENTITY")
+            by_name[row["name"]] = row
+        _require(set(by_name) == {CONTROL_TOPOLOGY_V2_NAMES[role] for role in observed_roles},
+                 "DUAL_SUITE_TOPOLOGY_V2_JOB_SET")
+        by_role = {role: by_name[CONTROL_TOPOLOGY_V2_NAMES[role]] for role in observed_roles}
+        _require(all(by_role[role]["id"] == ids[role] for role in ids),
+                 "DUAL_SUITE_TOPOLOGY_V2_JOB_PIN_MISMATCH")
+        # Role order is from the reviewed topology, not API array order.
+        previous_finish = start
+        issuer_window = None
+        for role in ("COLLECTOR", "CUSTODIAN", "EXECUTOR", "ISSUER"):
+            job = by_role[role]
+            _require(job.get("status") == "completed" and job.get("conclusion") == "success",
+                     "DUAL_SUITE_TOPOLOGY_V2_JOB_RED")
+            _v2_steps(job, CONTROL_TOPOLOGY_V2_STEPS[role])
+            began, done = timestamp(job.get("started_at")), timestamp(job.get("completed_at"))
+            _require(previous_finish < began < done, "DUAL_SUITE_TOPOLOGY_V2_JOB_WINDOW")
+            previous_finish = done
+            if role == "ISSUER":
+                issuer_window = (job["started_at"], job["completed_at"])
+        consumer = by_role["CONSUMER"]
+        if pre:
+            _require(consumer.get("status") == "in_progress" and "conclusion" in consumer
+                     and consumer["conclusion"] is None and "completed_at" in consumer
+                     and consumer["completed_at"] is None
+                     and previous_finish < timestamp(consumer.get("started_at")),
+                     "DUAL_SUITE_TOPOLOGY_V2_CONSUMER")
+            _v2_consumer_step(consumer)
+            summary_state = "NOT_YET_MATERIALIZED"
+            if summary_visible:
+                summary = by_role["SUMMARY"]
+                _require(summary.get("conclusion") != "skipped", "DUAL_SUITE_TOPOLOGY_V2_SUMMARY_SKIPPED")
+                _require(summary.get("status") == "queued"
+                         and all(key in summary and summary[key] is None
+                                 for key in ("conclusion", "started_at", "completed_at"))
+                         and type(summary.get("steps")) is list and not summary["steps"],
+                         "DUAL_SUITE_TOPOLOGY_V2_SUMMARY_NOT_PENDING")
+                summary_state = "QUEUED_NOT_STARTED"
+        else:
+            for role, required in (("CONSUMER", (CONTROL_TOPOLOGY_V2_CONSUMER_STEP,)),
+                                   ("SUMMARY", (CONTROL_TOPOLOGY_V2_SUMMARY_STEP,))):
+                job = by_role[role]
+                _require(job.get("status") == "completed" and job.get("conclusion") == "success",
+                         "DUAL_SUITE_TOPOLOGY_V2_" + role + "_RED")
+                _v2_steps(job, required)
+                began, done = timestamp(job.get("started_at")), timestamp(job.get("completed_at"))
+                _require(previous_finish < began < done, "DUAL_SUITE_TOPOLOGY_V2_JOB_WINDOW")
+                previous_finish = done
+            _require(all(timestamp(row.get("updated_at")) >= previous_finish for row in (run, attempt)),
+                     "DUAL_SUITE_TOPOLOGY_V2_ATTEMPT_END")
+            summary_state = "COMPLETED_SUCCESS"
+        return {"schema": "rc6.control-same-run-topology.v2",
+                "status": "SAME_RUN_TOPOLOGY_V2_MATCH_ONLY",
+                "observation_phase": observation_phase,
+                "run_id": expected["run_id"], "run_attempt": expected["run_attempt"],
+                "role_job_ids": dict(ids), "issuer_window": list(issuer_window),
+                "summary_state": summary_state, "trusted_provenance": "NO_VERIFICADO",
+                "source_workflow_bytes_match": True, "source_workflow_graph_match": True,
+                "hosted_identity_verified": False, "source_workflow_origin_authenticated": False,
+                "same_run_artifact_verified": False, "physical_custody_certified": False,
+                "release_authority": False, "artifact_admission": False, "application_exclusions_activated": False,
+                "runtime_authority": False, "automatic_go": False}
+    except PartitionHold:
+        raise
+    except (rest.PostrunEvidenceRed, ValueError, TypeError, KeyError, AttributeError,
+            OverflowError, RecursionError):
+        raise PartitionHold("DUAL_SUITE_TOPOLOGY_V2_UNVERIFIED") from None
 
 
 def _same_run_receipt_bytes(raw, expected_size, expected_digest):
