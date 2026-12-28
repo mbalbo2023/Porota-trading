@@ -1093,3 +1093,25 @@ def test_live_rca_successor_is_exact_and_non_authorizing(repo, mutant):
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(guard.WorkflowAuthorityRed, match="LIVE_RCA_SUCCESSOR_INVALID|CONTROL_CANARY_HOSTED_BYTES_DRIFT|DIRECT_NAMESPACE_BYTES_DRIFT|TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"):
         guard.verify(repo)
+
+
+@pytest.mark.parametrize("mutant", ["missing", "authority", "chain", "previous", "receipt", "wheel"])
+def test_verneed_layout_successor_preserves_prior_authority(repo, mutant):
+    path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(path.read_text())
+    if mutant == "missing":
+        del manifest[guard.VERNEED_LAYOUT_SUCCESSOR]
+    elif mutant == "wheel":
+        wheel = repo / guard.VERNEED_LAYOUT_PATH
+        wheel.write_bytes(wheel.read_bytes() + b" ")
+    else:
+        field, value = {
+            "authority": ("release_authority", True),
+            "chain": ("previous_live_rca_sha256", "0" * 64),
+            "previous": ("previous_sha256", "0" * 64),
+            "receipt": ("wheel_receipt_sha256", "0" * 64),
+        }[mutant]
+        manifest[guard.VERNEED_LAYOUT_SUCCESSOR][field] = value
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed, match="VERNEED_LAYOUT_SUCCESSOR_INVALID|TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"):
+        guard.verify(repo)

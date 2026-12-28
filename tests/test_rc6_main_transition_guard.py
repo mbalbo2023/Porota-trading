@@ -1624,3 +1624,275 @@ def test_v2_rejects_stream_size_or_missing_transport(mutation):
     # V2 must never silently fall back to the V1 get_zip contract.
     if mutation == "no_r163_stream":
         assert client.zip_calls == []
+
+
+# Documentary held role-handshake regressions; no physical attestation.
+from scripts import rc6_control_role_key_handshake as h
+
+
+def role_handshake_encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def role_handshake_content(path, raw):
+    return {"type":"file","name":path.rsplit("/",1)[-1],"path":path,
+            "encoding":"base64","size":len(raw),
+            "sha":hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest(),
+            "content":base64.b64encode(raw).decode()}
+
+
+def role_handshake_fixture():
+    plan = {"purpose":"fictional-synthetic-only"}
+    identity = {"repository":h.REPO,"repository_id":h.REPO_ID,"main_sha":"a"*40,
+                "main_tree_sha":"b"*40,"candidate_sha":"c"*40,"candidate_tree_sha":"d"*40,
+                "plan_sha256":hashlib.sha256(role_handshake_encoded(plan)).hexdigest(),"run_id":712,"run_attempt":1}
+    ids={role:51+i for i,role in enumerate(h.ROLES)}
+    names={role:"Hypothetical caller / "+role for role in h.ROLES}
+    wf={"name":h.WORKFLOW_NAME,"on":{"workflow_dispatch":{}},"jobs":{}}
+    sources={}
+    for role in h.ROLES:
+        job={"name":"Synthetic "+role,"uses":"./"+h.ROLE_PATHS[role]}
+        if h.NEEDS[role]:job["needs"]=[r.lower() for r in h.NEEDS[role]]
+        if role=="SUMMARY": job["if"]="${{ always() }}"
+        wf["jobs"][role.lower()]=job
+        steps=[{"name":name,"run":"echo synthetic"} for name in h.STEPS[role]]
+        if role=="SUMMARY": steps[-1]["run"]="exit 79"
+        source={"name":"Synthetic "+role,"on":{"workflow_call":{}},"jobs":{
+            "role":{"name":"Synthetic "+role,"runs-on":"ubuntu-26.04","steps":steps}}}
+        raw=role_handshake_encoded(source)
+        sources[h.ROLE_PATHS[role]]=role_handshake_content(h.ROLE_PATHS[role],raw)
+    raw=role_handshake_encoded(wf)
+    sources[h.WORKFLOW_PATH]=role_handshake_content(h.WORKFLOW_PATH,raw)
+    trust={"schema":h.TRUST_SCHEMA,"identity":deepcopy(identity),"workflow_id":18,
+           "role_job_ids":ids,"role_job_names":names,"source_pins":{
+               path:{"blob_sha":row["sha"],"sha256":hashlib.sha256(base64.b64decode(row["content"])).hexdigest()}
+               for path,row in sources.items()}}
+    def stamp(t):
+        return f"2026-12-28T13:{t//60:02d}:{t%60:02d}Z"
+    repo={"full_name":h.REPO,"id":h.REPO_ID}
+    actor={"login":h.OWNER,"id":h.OWNER_ID}
+    run={"id":712,"run_attempt":1,"workflow_id":18,"name":h.WORKFLOW_NAME,
+         "path":h.WORKFLOW_PATH+"@refs/heads/main","head_sha":identity["main_sha"],
+         "head_branch":"main","event":"workflow_dispatch","repository":repo,"head_repository":repo,
+         "actor":actor,"triggering_actor":actor,"status":"completed","conclusion":"failure",
+         "created_at":stamp(0),"run_started_at":stamp(1),"updated_at":stamp(70)}
+    times={
+        "COLLECTOR":(2,18,[(8,13),(14,17)]),
+        "CUSTODIAN":(3,34,[(4,6),(19,23),(29,33)]),
+        "EXECUTOR":(19,49,[(20,22),(35,41),(44,48)]),
+        "ISSUER":(35,60,[(36,38),(50,54),(55,59)]),
+        "CONSUMER":(61,65,[(62,64)]),
+        "SUMMARY":(66,69,[(67,68)]),
+    }
+    rows=[]
+    for role,(start,end,windows) in times.items():
+        result="failure" if role=="SUMMARY" else "success"
+        rows.append({"id":ids[role],"name":names[role],"run_id":712,"run_attempt":1,
+                     "head_sha":identity["main_sha"],"status":"completed","conclusion":result,
+                     "started_at":stamp(start),"completed_at":stamp(end),
+                     "steps":[{"name":step,"number":i+1,"status":"completed","conclusion":result,
+                               "started_at":stamp(begin),"completed_at":stamp(done)}
+                              for i,(step,(begin,done)) in enumerate(zip(h.STEPS[role],windows))]})
+    subjects={}; claims={}
+    def subject(role,kind,fields,at):
+        name=h.subject_name(role,kind)
+        value={"schema":h.SUBJECT_SCHEMA,"purpose":h.PURPOSE,"identity":deepcopy(identity),
+               "role":role,"role_job_id":ids[role],"kind":kind,
+               "role_workflow_path":h.ROLE_PATHS[role],**fields}
+        raw=role_handshake_encoded(value)
+        subjects[name]=raw
+        claims[name]={"schema":h.CLAIM_SCHEMA,"signature_state":"NO_VERIFICADO",
+                      "subject_name":name,"subject_sha256":hashlib.sha256(raw).hexdigest(),
+                      "signer_workflow":h.REPO+"/"+h.ROLE_PATHS[role],
+                      "signer_digest":identity["main_sha"],"source_repository":h.REPO,
+                      "source_repository_id":h.REPO_ID,"source_ref":"refs/heads/main",
+                      "source_digest":identity["main_sha"],"caller_workflow":h.REPO+"/"+h.WORKFLOW_PATH,
+                      "run_invocation_uri":f"https://github.com/{h.REPO}/actions/runs/712/attempts/1",
+                      "oidc_issuer":"https://token.actions.githubusercontent.com",
+                      "runner_environment":"github-hosted","claimed_at":stamp(at)}
+    for i,role in enumerate(h.KEY_ROLES):
+        # Arbitrary public fixture bytes, never actual X25519 keys.
+        keys={ph:bytes([20+2*i+j])*32 for j,ph in enumerate(h.PHASES)}
+        subject(role,"KEY_READY",{"public_fixture_keys":{ph:{"hex":raw.hex(),
+                    "sha256":hashlib.sha256(raw).hexdigest()} for ph,raw in keys.items()}},
+                times[role][2][0][1])
+    previous=None
+    for i,role in enumerate(h.PRODUCERS):
+        recipient=h.NEXT[role]
+        recipient_sha=(hashlib.sha256(subjects[h.subject_name(recipient,"KEY_READY")]).hexdigest()
+                       if recipient else None)
+        subject(role,"PUBLISHED_FIXTURE",{"recipient_role":recipient,"recipient_key_subject_sha256":recipient_sha,
+                 "predecessor_subject_sha256":previous,"fixture_payload_sha256":str(i+1)*64},
+                times[role][2][-1][1])
+        previous=hashlib.sha256(subjects[h.subject_name(role,"PUBLISHED_FIXTURE")]).hexdigest()
+    trust["subject_pins"]={name:hashlib.sha256(value).hexdigest() for name,value in subjects.items()}
+    obs={"sources":sources,"main_ref":{"ref":"refs/heads/main","object":{"type":"commit","sha":identity["main_sha"]}},
+         "main_commit":{"sha":identity["main_sha"],"tree":{"sha":identity["main_tree_sha"]}},
+         "candidate_commit":{"sha":identity["candidate_sha"],"tree":{"sha":identity["candidate_tree_sha"]}},
+         "plan_source":role_handshake_content(h.dual.POLICY,role_handshake_encoded(plan)),
+         "workflow":{"id":18,"path":h.WORKFLOW_PATH,"name":h.WORKFLOW_NAME,"state":"active"},
+         "run":run,"attempt":deepcopy(run),"jobs":{"total_count":6,"jobs":rows},
+         "subjects":subjects,"signer_claims":claims}
+    return identity,trust,obs
+
+
+def role_handshake_verify(f):
+    identity,trust,obs=f
+    return h.compare_role_key_handshake(expected=identity,trust=trust,observed=obs)
+
+
+def role_handshake_resign_documentarily(f,name,mutator):
+    _,trust,obs=f
+    value=json.loads(obs["subjects"][name])
+    mutator(value)
+    raw=role_handshake_encoded(value)
+    obs["subjects"][name]=raw
+    obs["signer_claims"][name]["subject_sha256"]=hashlib.sha256(raw).hexdigest()
+    # Deliberately replace the separate synthetic expectation so semantic
+    # substitutions reach deeper checks. This never emulates real trust.
+    trust["subject_pins"][name]=hashlib.sha256(raw).hexdigest()
+
+
+def role_handshake_replace_source(f,path,mutator):
+    _,trust,obs=f
+    value=json.loads(base64.b64decode(obs["sources"][path]["content"]))
+    mutator(value)
+    raw=role_handshake_encoded(value)
+    obs["sources"][path]=role_handshake_content(path,raw)
+    trust["source_pins"][path]={"blob_sha":obs["sources"][path]["sha"],"sha256":hashlib.sha256(raw).hexdigest()}
+
+
+def test_exact_synthetic_overlap_documentary_only():
+    result=role_handshake_verify(role_handshake_fixture())
+    assert result["status"]=="SYNTHETIC_ROLE_KEY_HANDSHAKE_DOCUMENTARY_MATCH_ONLY"
+    assert result["observed_maximum_role_overlap"]==2
+    assert result["source_bytes_match"] and result["processing_windows_match"]
+    assert result["claimed_signer_subject_fields_match"]
+    assert result["trusted_provenance"]=="NO_VERIFICADO"
+    for key in ("attestation_signature_verified","attestation_origin_authenticated","numeric_job_certificate_verified",
+                "artifact_zip_verified","recipient_key_authenticity_verified","physical_custody_certified",
+                "hosted_identity_verified","candidate_execution_verified","online_key_admission","release_authority",
+                "artifact_admission","runtime_authority","automatic_go"):
+        assert result[key] is False
+
+
+@pytest.mark.parametrize("mutation",["rerun","run_sha","run_actor","workflow_id","main_drift","tree","plan",
+                                    "role_alias","job_alias","job_name","job_count","job_attempt","summary_green",
+                                    "consumer_early","key_late","process_early","executor_early","issuer_early",
+                                    "step_skipped","step_duplicate","key_step_absent","third_overlap"])
+def test_rejects_wrong_source_attempt_and_chronology(mutation):
+    f=role_handshake_fixture(); identity,trust,obs=f; jobs=obs["jobs"]["jobs"]
+    if mutation=="rerun": obs["run"]["run_attempt"]=2
+    elif mutation=="run_sha": obs["run"]["head_sha"]="f"*40
+    elif mutation=="run_actor": obs["attempt"]["actor"]={"login":"other","id":9}
+    elif mutation=="workflow_id": obs["run"]["workflow_id"]=999
+    elif mutation=="main_drift": obs["main_ref"]["object"]["sha"]="e"*40
+    elif mutation=="tree": obs["candidate_commit"]["tree"]["sha"]="e"*40
+    elif mutation=="plan": obs["plan_source"]=role_handshake_content(h.dual.POLICY,b"{}")
+    elif mutation=="role_alias": trust["role_job_ids"]["ISSUER"]=trust["role_job_ids"]["EXECUTOR"]
+    elif mutation=="job_alias": jobs[3]["id"]=jobs[2]["id"]
+    elif mutation=="job_name": jobs[3]["name"]="claimed issuer"
+    elif mutation=="job_count": obs["jobs"]["total_count"]=7
+    elif mutation=="job_attempt": jobs[0]["run_attempt"]=True
+    elif mutation=="summary_green": jobs[-1]["conclusion"]="success"
+    elif mutation=="consumer_early": jobs[4]["started_at"]="2026-12-28T13:00:59Z"
+    elif mutation=="key_late": jobs[2]["steps"][0]["completed_at"]="2026-12-28T13:00:32Z"
+    elif mutation=="process_early": jobs[1]["steps"][1]["started_at"]="2026-12-28T13:00:17Z"
+    elif mutation=="executor_early": jobs[2]["started_at"]="2026-12-28T13:00:17Z"
+    elif mutation=="issuer_early": jobs[3]["started_at"]="2026-12-28T13:00:33Z"
+    elif mutation=="step_skipped": jobs[3]["steps"][0]["conclusion"]="skipped"
+    elif mutation=="step_duplicate": jobs[1]["steps"].append(deepcopy(jobs[1]["steps"][0]))
+    elif mutation=="key_step_absent": jobs[1]["steps"].pop(0)
+    elif mutation=="third_overlap": jobs[2]["started_at"]="2026-12-28T13:00:04Z"
+    with pytest.raises(h.HandshakeHold): role_handshake_verify(f)
+
+
+@pytest.mark.parametrize("mutation",["bad_source_bytes","wrong_needs","role_workflow_alias","summary_no_hold",
+                                    "wrong_reusable_trigger","wrong_runner","extra_role"])
+def test_source_pins_and_proposed_graph(mutation):
+    f=role_handshake_fixture(); _,_,obs=f
+    if mutation=="bad_source_bytes": obs["sources"][h.WORKFLOW_PATH]["sha"]="1"*40
+    elif mutation=="wrong_needs": role_handshake_replace_source(f,h.WORKFLOW_PATH,lambda v:v["jobs"]["executor"].update(needs=["custodian"]))
+    elif mutation=="role_workflow_alias": role_handshake_replace_source(f,h.WORKFLOW_PATH,lambda v:v["jobs"]["custodian"].update(uses="./"+h.ROLE_PATHS["EXECUTOR"]))
+    elif mutation=="summary_no_hold": role_handshake_replace_source(f,h.ROLE_PATHS["SUMMARY"],lambda v:v["jobs"]["role"]["steps"][-1].update(run="echo GO"))
+    elif mutation=="wrong_reusable_trigger": role_handshake_replace_source(f,h.ROLE_PATHS["CUSTODIAN"],lambda v:v.update(on={"workflow_dispatch":{}}))
+    elif mutation=="wrong_runner": role_handshake_replace_source(f,h.ROLE_PATHS["EXECUTOR"],lambda v:v["jobs"]["role"].update(**{"runs-on":"self-hosted"}))
+    elif mutation=="extra_role": role_handshake_replace_source(f,h.WORKFLOW_PATH,lambda v:v["jobs"].update(extra=v["jobs"]["collector"]))
+    with pytest.raises(h.HandshakeHold):role_handshake_verify(f)
+
+
+@pytest.mark.parametrize("mutation",["name_time_only","signature_claimed","wrong_signer","wrong_signer_digest","wrong_run",
+                                    "wrong_attempt","wrong_ref","wrong_source","wrong_oidc","selfhosted","wrong_subject",
+                                    "wrong_subject_name","claim_outside_step","numeric_job_proof","missing_claim","extra_claim"])
+def test_reject_attestation_claim_substitutions_never_authenticate(mutation):
+    f=role_handshake_fixture(); _,_,obs=f
+    name=h.subject_name("CUSTODIAN","KEY_READY"); claim=obs["signer_claims"][name]
+    if mutation=="name_time_only": obs["signer_claims"][name]={"subject_name":name,"claimed_at":claim["claimed_at"]}
+    elif mutation=="signature_claimed": claim["signature_state"]="VERIFIED"
+    elif mutation=="wrong_signer": claim["signer_workflow"]=h.REPO+"/"+h.ROLE_PATHS["EXECUTOR"]
+    elif mutation=="wrong_signer_digest": claim["signer_digest"]="e"*40
+    elif mutation=="wrong_run": claim["run_invocation_uri"]=claim["run_invocation_uri"].replace("/712/","/713/")
+    elif mutation=="wrong_attempt": claim["run_invocation_uri"]=claim["run_invocation_uri"].replace("/attempts/1","/attempts/2")
+    elif mutation=="wrong_ref": claim["source_ref"]="refs/heads/other"
+    elif mutation=="wrong_source": claim["source_digest"]="e"*40
+    elif mutation=="wrong_oidc": claim["oidc_issuer"]="https://evil.invalid"
+    elif mutation=="selfhosted": claim["runner_environment"]="self-hosted"
+    elif mutation=="wrong_subject": claim["subject_sha256"]="e"*64
+    elif mutation=="wrong_subject_name": claim["subject_name"]="another"
+    elif mutation=="claim_outside_step": claim["claimed_at"]="2026-12-28T13:00:08Z"
+    elif mutation=="numeric_job_proof": claim["check_run_id"]=52
+    elif mutation=="missing_claim": del obs["signer_claims"][name]
+    elif mutation=="extra_claim": obs["signer_claims"]["extra"]=deepcopy(claim)
+    with pytest.raises(h.HandshakeHold):role_handshake_verify(f)
+
+
+@pytest.mark.parametrize("mutation",["private_extra","key_digest","zero_key","duplicate_key","wrong_role_job",
+                                    "wrong_candidate","key_recipient_hash","predecessor_hash","fixture_go","malformed"])
+def test_reject_subject_rebinding_even_when_claim_digest_resealed(mutation):
+    f=role_handshake_fixture();_,_,obs=f
+    name=h.subject_name("CUSTODIAN","KEY_READY")
+    if mutation=="private_extra": role_handshake_resign_documentarily(f,name,lambda v:v.update(private_key="never"))
+    elif mutation=="key_digest": role_handshake_resign_documentarily(f,name,lambda v:v["public_fixture_keys"]["HISTORICAL"].update(sha256="e"*64))
+    elif mutation=="zero_key":
+        raw=bytes(32)
+        role_handshake_resign_documentarily(f,name,lambda v:v["public_fixture_keys"]["HISTORICAL"].update(hex=raw.hex(),sha256=hashlib.sha256(raw).hexdigest()))
+    elif mutation=="duplicate_key":
+        role_handshake_resign_documentarily(f,name,lambda v:v["public_fixture_keys"].update(CURRENT=deepcopy(v["public_fixture_keys"]["HISTORICAL"])))
+    elif mutation=="wrong_role_job": role_handshake_resign_documentarily(f,name,lambda v:v.update(role_job_id=53))
+    elif mutation=="wrong_candidate": role_handshake_resign_documentarily(f,name,lambda v:v["identity"].update(candidate_sha="e"*40))
+    elif mutation=="key_recipient_hash":
+        name=h.subject_name("COLLECTOR","PUBLISHED_FIXTURE")
+        role_handshake_resign_documentarily(f,name,lambda v:v.update(recipient_key_subject_sha256="e"*64))
+    elif mutation=="predecessor_hash":
+        name=h.subject_name("EXECUTOR","PUBLISHED_FIXTURE")
+        role_handshake_resign_documentarily(f,name,lambda v:v.update(predecessor_subject_sha256="e"*64))
+    elif mutation=="fixture_go": role_handshake_resign_documentarily(f,name,lambda v:v.update(automatic_go=True))
+    elif mutation=="malformed":
+        raw=obs["subjects"][name][:-1]+b',"role":"CUSTODIAN"}'
+        obs["subjects"][name]=raw
+        obs["signer_claims"][name]["subject_sha256"]=hashlib.sha256(raw).hexdigest()
+        f[1]["subject_pins"][name]=hashlib.sha256(raw).hexdigest()
+    with pytest.raises(h.HandshakeHold):role_handshake_verify(f)
+
+
+
+def test_claim_digest_self_computed_from_substituted_key_is_not_separate_pin():
+    f=role_handshake_fixture(); _,trust,obs=f
+    name=h.subject_name("CUSTODIAN","KEY_READY")
+    original=trust["subject_pins"][name]
+    key=bytes([222])*32
+    role_handshake_resign_documentarily(f,name,lambda v:v["public_fixture_keys"]["HISTORICAL"].update(
+        hex=key.hex(),sha256=hashlib.sha256(key).hexdigest()))
+    trust["subject_pins"][name]=original
+    with pytest.raises(h.HandshakeHold,match="SUBJECT_PIN"):
+        role_handshake_verify(f)
+
+
+@pytest.mark.parametrize("raw", [b"jobs: [", b"on: &x [workflow_call]\njobs: *x", b"name: a\nname: b"])
+def test_malformed_yaml_fails_sanitized_even_if_new_fixture_pin_matches(raw):
+    f=role_handshake_fixture();_,trust,obs=f
+    path=h.WORKFLOW_PATH
+    obs["sources"][path]=role_handshake_content(path,raw)
+    trust["source_pins"][path]={"blob_sha":obs["sources"][path]["sha"],"sha256":hashlib.sha256(raw).hexdigest()}
+    with pytest.raises(h.HandshakeHold):
+        role_handshake_verify(f)
