@@ -113,9 +113,10 @@ CONTROL_HOSTED_FILES = (
     f"{WORKFLOWS}/{CONTROL_CANARY_NAME}", CONTROL_CANARY_SCRIPT,
     "scripts/rc6_control_provenance_hosted.py", ".github/requirements-control-canary.txt",
     "scripts/rc6_control_partition_runner.py", "scripts/rc6_control_partition_namespace.py",
-    "scripts/rc6_control_partition_issuer.py", "tests/test_rc6_control_partition_runner.py",
+    "scripts/rc6_control_partition_issuer.py", "scripts/rc6_dual_suite_plan.py",
+    "tests/test_rc6_control_partition_runner.py",
 )
-SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "297843a3dc1de9cc61c04500f69a903e22957751c052c530494e4fe4992d6309"
+SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "e83d1e52745c6052e8fb4d88eea8ae74ffa2c77758eb98960f0b83b4a2ee90f6"
 
 TOOLCHAIN_MEASUREMENT_EXTENSION = "source_hold_hosted_toolchain_measurement_revision_20261227"
 TOOLCHAIN_MEASUREMENT_FILES = ("scripts/rc6_hosted_toolchain_measurement.py", "tests/test_rc6_hosted_toolchain_measurement.py")

@@ -3044,7 +3044,8 @@
     "files_sha256": {
       ".github/requirements-control-canary.txt": "dc1f81746252dc74e0f0647f26f0824d9b92c73bf8ef182d52386ae8c338f5af",
       ".github/workflows/rc6-control-provenance-canary-readonly.yml": "56e92f178eb5247b8ccd01d544e16880a09df8bc5bb3bcb6f99d37772cd53484",
-      "scripts/rc6_control_partition_issuer.py": "5333d138a122cf1fc46d5f80bd8fe818c1d25281f3963d2a1674a64829e28689",
+      "scripts/rc6_control_partition_issuer.py": "48740c9a86ed213a38d2a5228e7e4aae8e596d6419f5c39e0c6a15edb0878a10",
+      "scripts/rc6_dual_suite_plan.py": "8dcdf22a83342246b3063441774e967872773a1ca71ea28b164485aeef80eff4",
       "scripts/rc6_control_partition_namespace.py": "70ebb0868feef7e003f01d549b26e0d66a1ea90c5c1a85b731874ec97b4eaad5",
       "scripts/rc6_control_partition_runner.py": "9e39b200106f4347eb7751931a61a95f05a3e84f2fa2ee12fdbb45f3f8a2e9f1",
       "scripts/rc6_control_provenance_canary.py": "d5d98b7155b7b82b2d26894daf6f7326c13c3dfaac13c3c32289eaac218081c1",

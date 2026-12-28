@@ -23,3 +23,54 @@ Reuse existing issuer `_scope` (full strict plan and node identity scope) and it
 ## Remaining blocking topology (no speculative change)
 
 `_verify_same_run_rows` currently checks exact four named active-job rows. Actual Predeploy keeps the required `RC6 required release evidence (offhost)` successor (`needs: artifact-gate`, `always()`); the independent control collection is a further absent job/authority in the proposed topology. Do not delete/ignore either requirement or assume whether GitHub REST lists future/queued jobs before scheduling. The exact supported pending-successor field shape, collector chronology, actual attempt job set, and private authenticated collector/execution/issuer custody require the prior independent hosted observations. No five/six-job acceptance, changes to `_verify_same_run_rows`, release guard, or canonical workflows in this fix. Same-run content **match only** is not runtime/release GO.
+
+## Follow-up RCA: import cycle exposed by product-source CI
+
+Exact reviewed base d9371c834ae8ce48151956d895f7366262586c9e; PR1461
+run 52214300996 product architecture regression. The original denominator
+fix's reverse import (shape consumer -> issuer, whose existing dependency
+is issuer -> dual plan) introduced two new strongly connected dependency
+edges. This is not an acceptable debt update or a reason to weaken scope.
+
+Fix forward: place the same pure scope validation and declaration parsing
+in the existing plan owner; no added source module or duplicated validation.
+The issuer delegates, translating the same fixed plan/scope/node error codes
+back to its IssuerHold. The shape consumer no longer depends on issuer, and
+continues deriving the exact same minima, producer maximum, nonzero digest,
+and HOLD flags. The original trusted plan pin/full collection/physical
+custody limitations remain unchanged. No architecture policy rebaseline.
+
+Focal evidence (source-only):
+- Architecture RED: 1 failure, no errors/skips; XML SHA256
+  ee100eaa57f79142c2a931fc37c5d6fe54c6bb0626da8a9211c8de589dadf02f.
+- Consumer independence RED: new test forces issuer scope helper to fail;
+  the original consumer called it. 1 failure, no errors/skips; XML SHA256
+  ca6cb3042f9dae4dda44431000b8c4b5e0961de6c48ce4405f474d2b8d7d1a78.
+- GREEN architecture plus five directly impacted issuer/shape cases:
+  6 pytest tests, 23 JUnit entries including subtests, no failures, errors
+  or skips; XML SHA256
+  bb6c7558d05b703ceed915eb08c11972951457084a1655e2f6d2037c00c1305b.
+- GREEN exact actual-plan denominator consumer test: 1 pytest test, 9
+  JUnit entries including subtests, no failures, errors or skips; XML
+  SHA256 84b5543f47ea156b0b74070bec037b43397a79d611ee442f68eb0cbefc3f6c9d.
+  Lower bounds 120/78 preserved, no real collection claim.
+
+Integration pins: do not change historical pins/debt/authority or workflow.
+The existing current hosted extension formerly pinned the issuer containing
+scope code. Re-pin the issuer and additionally include the existing dual
+plan software owner in CONTROL_HOSTED_FILES/extension files_sha256 so the
+scope implementation does not become an unpinned dependency. Exact hashes:
+issuer 48740c9a86ed213a38d2a5228e7e4aae8e596d6419f5c39e0c6a15edb0878a10;
+dual 8dcdf22a83342246b3063441774e967872773a1ca71ea28b164485aeef80eff4;
+issuer tests 81b207180776f76537c1108caafb866dbd6773f6c4697294208ae7fe98d1ad3f.
+With other extension fields unchanged, proposed current hosted extension
+canonical SHA256 e83d1e52745c6052e8fb4d88eea8ae74ffa2c77758eb98960f0b83b4a2ee90f6.
+The changed existing test path does not occur in the current plan's
+source_inventory/current_modules, nor does either script. No plan JSON
+change follows from this isolated repair. Its existing raw SHA256
+cc7c2889cb7e0ac7764bd49e98f3da7a66ecf3b7838fdbdf78c0b14328285c66 and
+canonical SHA256 5bb221ea64d6bd03987bb15b1a0609bcb8920437680f8bb746b863f413b019de
+are unchanged. If integration also changes plan-governed tests, separately
+regenerate their exact reviewed pins. Guard/manifest integration is owned
+by the deploy owner. No workflow execution, credentials, remote, guest or
+release authority established.
