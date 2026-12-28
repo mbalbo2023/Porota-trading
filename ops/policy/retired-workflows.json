@@ -3290,5 +3290,72 @@
     "path": "scripts/rc6_control_ci_wheel_acquisition.py",
     "previous_sha256": "838e6325e9fecf4d82bb831042608da6d3f69b6ad07e3fe56c03736572af20f1",
     "current_sha256": "d708cd6b8ab1e9cc919e66148f9673abd6e91e6bff2b6c6342bc3b7f9ad2d893"
+  },
+  "source_hold_attested_key_provider_metadata_successor_20261228": {
+    "schema": "rc6.hold-attested-key-provider-metadata-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "role": "SYNTHETIC_PUBLIC_ONE_EDGE_AND_PROVIDER_LIST_METADATA_HOLD",
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "guest_access": false,
+    "physical_custody": false,
+    "numeric_job_attestation": false,
+    "previous_live_rca_sha256": "a3bbef46aaf0fcc7dbd0ff3d9f099c264adda8836373935e61fde255eb832738",
+    "previous_verneed_layout_sha256": "30b78130c3ebbe2ea074c3fd84dbd1af67c690de201e6511365162cb5714479f",
+    "previous_ci_sha256": "c98c730e183d42487ae3d73685362069c9d145064e4d554230a98d43a08e0dc3",
+    "current_ci_sha256": "93750f29d20f8d77d19848c779a1172c382eef1fa5422c2a544e907531fac48f",
+    "previous_hosted_canary_test_sha256": "7f53c213574c177ec9879e61fc6cec0bf1642a0ccd62ef6cbcc9570b4a94b2cd",
+    "current_hosted_canary_test_sha256": "7c481fff96cc7b2e856d3b3b6761b55dc7ca58dfd6258878754531850c0e58f7",
+    "workflow_catalog_additions": {
+      "rc6-synthetic-attested-key-handshake-readonly.yml": "SYNTHETIC_PUBLIC_ATTESTED_KEY_CALLER_HOLD",
+      "rc6-synthetic-attested-key-recipient.yml": "SYNTHETIC_PUBLIC_ATTESTED_KEY_RECIPIENT_HOLD",
+      "rc6-synthetic-attested-key-producer.yml": "SYNTHETIC_PUBLIC_ATTESTED_KEY_PRODUCER_HOLD"
+    },
+    "workflow_contracts_sha256": {
+      "rc6-synthetic-attested-key-handshake-readonly.yml": "b22b4445eb0469988ece713e8f862c784f45688aecb1cb02f64eb340e706549f",
+      "rc6-synthetic-attested-key-recipient.yml": "dabbcdef0ff4ed5c1541d783fe3ab15a4d0530f8c1f3604ecda664a71ed84f25",
+      "rc6-synthetic-attested-key-producer.yml": "4b37519a01303438fd4d0d19aaa83a976edd5e90b7204cdb76f4ba70ea60b99a"
+    },
+    "files_sha256": {
+      ".github/workflows/rc6-synthetic-attested-key-handshake-readonly.yml": "ab8741d86af8d4639986c7ac5bbca1df7fd7d1498172007bb71c3aeb707c2cb4",
+      ".github/workflows/rc6-synthetic-attested-key-recipient.yml": "3ac58557e36a1900836b5ae4d0060883759c8db019fe5a304e2dd9a16ab043d7",
+      ".github/workflows/rc6-synthetic-attested-key-producer.yml": "7211d4a1f57eef5b9d7dc2f2bcdf2b3a8adda36d52614bc11e629ecc803ac2d0",
+      "scripts/rc6_control_attested_key_canary.py": "e8a56f0bfef9110570d0a2aa8ed88fe6195568fc1ed8fdf21ec759ee23c1ae8a",
+      "tests/test_rc6_control_attested_key_canary.py": "ab53f0bc33f488698bd4e3ba50009e330cdf6c569180f11b1fa6ea34f1a40880",
+      "scripts/rc6_resolute_provider_attestation_observation.py": "77733201142ec077b2e605538beb90e19652ec8cc6173c0b6bd063e2ac0f4bba",
+      "tests/test_rc6_resolute_provider_attestation_observation.py": "9675ae432f1bf1938cbc02c8148bca93eda17b4ee25af94e4ca9fe0994cc10df"
+    }
+  },
+  "source_hold_cp311_provider_elf_observation_successor_20261228": {
+    "schema": "rc6.hold-cp311-provider-elf-observation-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "role": "PROTECTED_MAIN_PROVIDER_ELF_DECLARATIONS_ONLY_HOLD",
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "guest_access": false,
+    "physical_custody": false,
+    "artifact_admission": false,
+    "network_access": false,
+    "payload_execution": false,
+    "previous_attested_key_successor_sha256": "df7952ebb5e0f329189cc88e59d77d9629b933a8562d91d67237993272f10d59",
+    "previous_ci_sha256": "93750f29d20f8d77d19848c779a1172c382eef1fa5422c2a544e907531fac48f",
+    "current_ci_sha256": "8176feff02f4c85076c384b8b42b093d06a69155644cfbcf952c674f30e807f2",
+    "released_cli_source_sha": "faa793f038d7e5b8ab0533d0d132cd4b91b7a35b",
+    "released_cli_source_tree": "7716ac97460efe15f4f8330194ea655a8b975cd7",
+    "strict_stock_ownership_required": true,
+    "cli_hold_exit": 79,
+    "observer_budget_seconds": 45,
+    "step_timeout_minutes": 2,
+    "previous_resolute_job_timeout_minutes": 20,
+    "current_resolute_job_timeout_minutes": 23,
+    "previous_hosted_canary_test_sha256": "7c481fff96cc7b2e856d3b3b6761b55dc7ca58dfd6258878754531850c0e58f7",
+    "current_hosted_canary_test_sha256": "350eb642a0f402faf25fb716828fd93fe54ec0dea67376794cc0d7f926e1d239",
+    "files_sha256": {
+      "scripts/rc6_cp311_provider_elf_observation.py": "d8e79004a0bbfc1c215e96bf40eaf6c05bb6e40bd486a8f4a8cb8c05a522018b",
+      "tests/test_rc6_cp311_provider_elf_observation.py": "b4b5da3c22b07b6b06cc90229ebc15b5eb2cd7f49901524a68c202d6d2a6b6e2",
+      "ops/policy/rc6-cp311-static-requirements-union-20261228.json": "f2e769182d47e85f37e6676c9b08acc8796237783943996be52575f5abbc85e3"
+    }
   }
 }

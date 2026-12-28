@@ -30,7 +30,7 @@ def repo(tmp_path):
     (tmp_path / "scripts").mkdir()
     shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
     for path in (*guard.CONTROL_HOSTED_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES, *guard.LIVE_RCA_NEW_MEASUREMENT_FILES,
-                 *guard.LOCAL_BINDING_FILES, *guard.NEW_KEY_PROBE_FILES, *guard.DIRECT_NAMESPACE_FILES):
+                 *guard.LOCAL_BINDING_FILES, *guard.NEW_KEY_PROBE_FILES, *guard.DIRECT_NAMESPACE_FILES, *guard.ATTESTED_KEY_FILES, *guard.PROVIDER_ELF_FILES):
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, destination)
@@ -60,7 +60,7 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 12
+    assert evidence["catalog_size"] == 15
     assert len(guard.COMPACT_CATALOG) == 7
     assert evidence["compacted"] == 29
     assert evidence["physical_monitor"] == "NO_VERIFICADO"
@@ -724,7 +724,7 @@ def test_source_only_production_role_migration_preserves_historical_pins():
     assert guard._digest_rows(manifest["post_bridge_compaction"]["retained_sha256"]) == guard.COMPACT_RETAINED_PINS_SHA256
     actual = {p.name for p in (ROOT / guard.WORKFLOWS).glob("*.yml")}
     retired = {Path(r["path"]).name for r in manifest["retired"]}
-    assert len(actual) == 12 and not actual & (retired | set(expected))
+    assert len(actual) == 15 and not actual & (retired | set(expected))
     for old, new in expected.items():
         assert manifest["workflow_catalog"][old] in guard.PRODUCTION_HOST_ROLES
         previous = manifest["source_hold_credential_scope_revision_20261227"]["replacement_sha256"][old]
@@ -1115,3 +1115,170 @@ def test_verneed_layout_successor_preserves_prior_authority(repo, mutant):
     path.write_text(json.dumps(manifest))
     with pytest.raises(guard.WorkflowAuthorityRed, match="VERNEED_LAYOUT_SUCCESSOR_INVALID|TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"):
         guard.verify(repo)
+
+
+def test_attested_key_catalog_and_provider_observation_is_hold_only(repo):
+    manifest=json.loads((repo/"ops/policy/retired-workflows.json").read_text())
+    successor=manifest[guard.ATTESTED_KEY_SUCCESSOR]
+    assert successor["previous_live_rca_sha256"]==guard.LIVE_RCA_SUCCESSOR_SHA256
+    assert successor["previous_verneed_layout_sha256"]==guard.VERNEED_LAYOUT_SUCCESSOR_SHA256
+    assert successor["previous_ci_sha256"]==manifest[guard.LIVE_RCA_SUCCESSOR]["current_ci_sha256"]
+    assert set(successor["workflow_catalog_additions"])==set(guard.ATTESTED_KEY_CATALOG)
+    assert not set(successor["workflow_catalog_additions"]) & (set(manifest["workflow_catalog"]) |
+                                                               set(manifest["operating_workflows"]))
+    assert all(successor[k] is False for k in ("automatic_go","release_authority","guest_access","mutation_authority",
+                                               "physical_custody","numeric_job_attestation"))
+    assert guard.verify(repo)["catalog_size"]==15
+
+
+@pytest.mark.parametrize("role,defect", [
+    ("caller","push"),("caller","unprotected"),("caller","summary_success"),
+    ("caller","extra_role"),("caller","repository_write"),("caller","secret_inherit"),
+    ("caller","role_dependency"),("producer","manual"),("producer","wrong_source"),
+    ("producer","host_environment"),("producer","extra_permission"),
+    ("producer","unpin_action"),("producer","private_upload"),("producer","secret_token"),
+    ("recipient","push"),("recipient","guest_command"),("recipient","remove_consume"),
+    ("recipient","widen_artifact"),("recipient","output_permission"),("recipient","cleanup_removed")])
+def test_attested_key_workflow_contract_is_fail_closed(repo,role,defect):
+    name=guard.ATTESTED_KEY_CALLER if role=="caller" else guard.ATTESTED_KEY_ROLE_NAMES[role]
+    def change(doc):
+        if defect=="push":doc["on"]["push"]={"branches":["main"]}
+        elif defect=="manual":doc["on"]["workflow_dispatch"]={}
+        elif defect=="unprotected":doc["jobs"]["recipient"]["if"]="${{ always() }}"
+        elif defect=="summary_success":doc["jobs"]["summary"]["steps"][0]["run"]="exit 0"
+        elif defect=="extra_role":doc["jobs"]["host"]={"runs-on":"ubuntu-latest","steps":[{"run":"exit 0"}]}
+        elif defect=="repository_write":doc["jobs"]["recipient"]["permissions"]["contents"]="write"
+        elif defect=="secret_inherit":doc["jobs"]["recipient"]["secrets"]="inherit"
+        elif defect=="role_dependency":doc["jobs"]["producer"]["needs"]="recipient"
+        else:
+            job=doc["jobs"][role]
+            if defect=="wrong_source":job["if"]="${{ github.ref == 'refs/heads/other' }}"
+            elif defect=="host_environment":job["environment"]="production"
+            elif defect=="extra_permission":job["permissions"]["issues"]="write"
+            elif defect=="unpin_action":job["steps"][2]["uses"]="actions/attest@v4"
+            elif defect=="private_upload":job["steps"][3]["with"]["path"]="${{ runner.temp }}/private.pem"
+            elif defect=="secret_token":job["steps"][1]["env"]["GH_TOKEN"]="${{ secrets.OTHER_TOKEN }}"
+            elif defect=="guest_command":job["steps"][1]["run"]+="\nssh guest true"
+            elif defect=="remove_consume":job["steps"].pop(4)
+            elif defect=="widen_artifact":job["steps"][3]["with"]["path"]="${{ runner.temp }}"
+            elif defect=="output_permission":job["permissions"]["attestations"]="read"
+            elif defect=="cleanup_removed":job["steps"].pop()
+    edit(repo,name,change)
+    check_red(repo,"ATTESTED_KEY_WORKFLOW_CONTRACT")
+
+
+@pytest.mark.parametrize("defect", ["missing","previous","previous_ci","authority","metadata_pin","helper_pin",
+                                   "metadata_drift","helper_drift","test_drift","old_pin"])
+def test_attested_key_successor_preserves_prior_exact_custody(repo,defect):
+    p=repo/"ops/policy/retired-workflows.json";doc=json.loads(p.read_text())
+    successor=doc[guard.ATTESTED_KEY_SUCCESSOR]
+    code="ATTESTED_KEY_SUCCESSOR_INVALID"
+    if defect=="missing":del doc[guard.ATTESTED_KEY_SUCCESSOR]
+    elif defect=="previous":successor["previous_live_rca_sha256"]="a"*64
+    elif defect=="previous_ci":successor["previous_ci_sha256"]="a"*64
+    elif defect=="authority":successor["release_authority"]=True
+    elif defect=="metadata_pin":successor["files_sha256"][guard.PROVIDER_METADATA_SCRIPT]="a"*64
+    elif defect=="helper_pin":successor["files_sha256"][guard.ATTESTED_KEY_SCRIPT]="a"*64
+    elif defect in ("metadata_drift","helper_drift","test_drift"):
+        name={"metadata_drift":guard.PROVIDER_METADATA_SCRIPT,"helper_drift":guard.ATTESTED_KEY_SCRIPT,
+              "test_drift":guard.ATTESTED_KEY_TEST}[defect]
+        path=repo/name;path.write_bytes(path.read_bytes()+b"\n# source drift\n")
+        code="ATTESTED_KEY_SOURCE_BYTES_DRIFT"
+    elif defect=="old_pin":
+        doc[guard.LIVE_RCA_SUCCESSOR]["current_ci_sha256"]="a"*64
+        code="LIVE_RCA_SUCCESSOR_INVALID"
+    p.write_text(json.dumps(doc))
+    check_red(repo,code)
+
+
+@pytest.mark.parametrize("defect", ["token","secret","command","download","upload_directory","overwrite","fatal","missing","quorum"])
+def test_provider_metadata_observer_exact_nonfatal_public_only(defect):
+    doc=guard._yaml(ROOT/guard.WORKFLOWS/"ci.yml")
+    job=doc["jobs"]["control-custody-observation"]
+    guard._control_custody_observation_contract(doc)
+    step,upload=job["steps"][-2:]
+    if defect=="token":step["env"]={"GH_TOKEN":"${{ github.token }}"}
+    elif defect=="secret":step["env"]={"GH_TOKEN":"${{ secrets.TOKEN }}"}
+    elif defect=="command":step["run"]+="\nssh guest true"
+    elif defect=="download":step["run"]+="\ncurl https://fixture.invalid/archive.zip"
+    elif defect=="upload_directory":upload["with"]["path"]="${{ runner.temp }}"
+    elif defect=="overwrite":upload["with"]["overwrite"]=True
+    elif defect=="fatal":step["continue-on-error"]=False
+    elif defect=="missing":job["steps"].pop()
+    elif defect=="quorum":doc["jobs"]["application"]["needs"].append("control-custody-observation")
+    with pytest.raises(guard.WorkflowAuthorityRed,match="CONTROL_CUSTODY_OBSERVATION_"):
+        guard._control_custody_observation_contract(doc)
+
+
+def test_provider_elf_observation_successor_exact_and_non_authorizing(repo):
+    manifest=json.loads((repo/"ops/policy/retired-workflows.json").read_text())
+    successor=manifest[guard.PROVIDER_ELF_SUCCESSOR]
+    attested=manifest[guard.ATTESTED_KEY_SUCCESSOR]
+    assert successor["previous_attested_key_successor_sha256"] == guard.ATTESTED_KEY_SUCCESSOR_SHA256
+    assert successor["previous_ci_sha256"] == attested["current_ci_sha256"]
+    assert set(successor["files_sha256"]) == set(guard.PROVIDER_ELF_FILES)
+    assert successor["strict_stock_ownership_required"] is True
+    assert successor["cli_hold_exit"]==79 and successor["observer_budget_seconds"]==45
+    assert all(successor[key] is False for key in ("automatic_go","release_authority","guest_access",
+                                                   "mutation_authority","physical_custody","artifact_admission","network_access","payload_execution"))
+    receipt=guard.verify(repo)
+    assert receipt["catalog_size"]==15 and receipt["retired_count"]==193
+    assert receipt["automatic_go"] is False and receipt["stage"]=="SOURCE_BRIDGE_HOLD"
+
+
+@pytest.mark.parametrize("defect", ["unprotected","wrong_runner","job_auth","job_env","new_timeout",
+    "step_token","step_fatal","step_budget","exec_payload","fetch_payload","cli_args","wrong_module",
+    "output_dir","overwrite","upload_token","upload_fatal","missing_step","extra_quorum"])
+def test_provider_elf_step_exact_readonly_nonfatal_observer(defect):
+    doc=guard._yaml(ROOT/guard.WORKFLOWS/"ci.yml")
+    guard._control_custody_observation_contract(doc)
+    job=doc["jobs"]["control-resolute-observation"]
+    step,upload=job["steps"][-2:]
+    if defect=="unprotected":job["if"]="${{ always() }}"
+    elif defect=="wrong_runner":job["runs-on"]="ubuntu-24.04"
+    elif defect=="job_auth":job["permissions"]["id-token"]="write"
+    elif defect=="job_env":job["environment"]="production"
+    elif defect=="new_timeout":job["timeout-minutes"]=60
+    elif defect=="step_token":step["env"]={"GH_TOKEN":"${{ github.token }}"}
+    elif defect=="step_fatal":step["continue-on-error"]=False
+    elif defect=="step_budget":step["timeout-minutes"]=9
+    elif defect=="exec_payload":step["run"]+="\nldd ./candidate.so"
+    elif defect=="fetch_payload":step["run"]+="\ncurl https://fixture.invalid/package.zip"
+    elif defect=="cli_args":step["run"]=step["run"].replace("scripts.rc6_cp311_provider_elf_observation", "scripts.rc6_cp311_provider_elf_observation --root /var")
+    elif defect=="wrong_module":step["run"]=step["run"].replace("scripts.rc6_cp311_provider_elf_observation","scripts.rc6_control_ci_wheel_acquisition")
+    elif defect=="output_dir":upload["with"]["path"]="${{ runner.temp }}"
+    elif defect=="overwrite":upload["with"]["overwrite"]=True
+    elif defect=="upload_token":upload["env"]={"GH_TOKEN":"${{ secrets.TOKEN }}"}
+    elif defect=="upload_fatal":upload["continue-on-error"]=False
+    elif defect=="missing_step":job["steps"].pop()
+    elif defect=="extra_quorum":doc["jobs"]["application"]["needs"].append("control-resolute-observation")
+    with pytest.raises(guard.WorkflowAuthorityRed,match="CONTROL_(RESOLUTE|CUSTODY)_OBSERVATION_"):
+        guard._control_custody_observation_contract(doc)
+
+
+@pytest.mark.parametrize("defect", ["missing","previous","previous_ci","authority","helper_pin","helper_drift",
+                                   "test_drift","union_drift","old_pin","hosted_old_pin","hosted_new_pin","strict_mode","exit_zero","network"])
+def test_provider_elf_successor_preserves_previous_pins(repo,defect):
+    p=repo/"ops/policy/retired-workflows.json"
+    doc=json.loads(p.read_text()); successor=doc[guard.PROVIDER_ELF_SUCCESSOR]
+    code="PROVIDER_ELF_SUCCESSOR_INVALID"
+    if defect=="missing":del doc[guard.PROVIDER_ELF_SUCCESSOR]
+    elif defect=="previous":successor["previous_attested_key_successor_sha256"]="d"*64
+    elif defect=="previous_ci":successor["previous_ci_sha256"]="d"*64
+    elif defect=="authority":successor["artifact_admission"]=True
+    elif defect=="helper_pin":successor["files_sha256"][guard.PROVIDER_ELF_SCRIPT]="d"*64
+    elif defect=="hosted_old_pin":successor["previous_hosted_canary_test_sha256"]="d"*64
+    elif defect=="hosted_new_pin":successor["current_hosted_canary_test_sha256"]="d"*64
+    elif defect=="strict_mode":successor["strict_stock_ownership_required"]=False
+    elif defect=="exit_zero":successor["cli_hold_exit"]=0
+    elif defect=="network":successor["network_access"]=True
+    elif defect in ("helper_drift","test_drift","union_drift"):
+        name={"helper_drift":guard.PROVIDER_ELF_SCRIPT,"test_drift":guard.PROVIDER_ELF_TEST,
+              "union_drift":guard.PROVIDER_ELF_UNION}[defect]
+        path=repo/name;path.write_bytes(path.read_bytes()+b"\nsource drift\n")
+        code="PROVIDER_ELF_SOURCE_BYTES_DRIFT"
+    elif defect=="old_pin":
+        doc[guard.ATTESTED_KEY_SUCCESSOR]["current_ci_sha256"]="d"*64
+        code="ATTESTED_KEY_SUCCESSOR_INVALID"
+    p.write_text(json.dumps(doc))
+    check_red(repo,code)

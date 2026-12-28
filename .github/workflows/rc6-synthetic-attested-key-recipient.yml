@@ -1,0 +1,124 @@
+# Call only from the protected-main synthetic public fixture caller.
+# Independent role signer path, no secrets, no private material upload.
+name: RC6 synthetic attested key recipient
+on:
+  workflow_call:
+    inputs:
+      expected_sha:
+        description: Reviewed protected main commit SHA
+        required: true
+        type: string
+      workflow_id:
+        description: Independently observed caller workflow numeric ID
+        required: true
+        type: string
+      caller_sha256:
+        description: Reviewed caller workflow SHA256
+        required: true
+        type: string
+      recipient_sha256:
+        description: Reviewed recipient workflow SHA256
+        required: true
+        type: string
+      producer_sha256:
+        description: Reviewed producer workflow SHA256
+        required: true
+        type: string
+      helper_sha256:
+        description: Reviewed helper SHA256
+        required: true
+        type: string
+permissions: {}
+jobs:
+  recipient:
+    name: Recipient fixture
+    if: >-
+      ${{ github.repository == 'mbalbo2023/Porota-trading' &&
+      github.repository_id == '1338680554' &&
+      github.actor == 'mbalbo2023' &&
+      github.actor_id == '151845499' &&
+      github.triggering_actor == 'mbalbo2023' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == '1' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      inputs.expected_sha == github.sha &&
+      github.workflow_ref == 'mbalbo2023/Porota-trading/.github/workflows/rc6-synthetic-attested-key-handshake-readonly.yml@refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      RC6_EXPECTED_SHA: ${{ inputs.expected_sha }}
+      RC6_WORKFLOW_ID: ${{ inputs.workflow_id }}
+      RC6_CALLER_SHA256: ${{ inputs.caller_sha256 }}
+      RC6_RECIPIENT_SHA256: ${{ inputs.recipient_sha256 }}
+      RC6_PRODUCER_SHA256: ${{ inputs.producer_sha256 }}
+      RC6_HELPER_SHA256: ${{ inputs.helper_sha256 }}
+    steps:
+      - name: Checkout exact protected-main source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Prepare public recipient fixture
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RC6_HELPER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(/usr/bin/sha256sum scripts/rc6_control_attested_key_canary.py | /usr/bin/cut -d' ' -f1)" = "$RC6_HELPER_SHA256"
+          test "$(/usr/bin/sha256sum /usr/bin/python3.14 | /usr/bin/cut -d' ' -f1)" = "be9a2a5eada8c89c1c399fdfb8397179e877c20d8db0739c802f726d4d0e69fd"
+          test "$(/usr/bin/sha256sum /usr/bin/git | /usr/bin/cut -d' ' -f1)" = "8fb7c4c2a0e5ec847626098c2a375ff01d6a9e5f81352e3ae56f30b41ec850cd"
+          test "$(/usr/bin/sha256sum scripts/rc6_dual_suite_plan.py | /usr/bin/cut -d' ' -f1)" = "9f906591bba956ef089b3ce78a4af5dbcea75baee7912f932406f8be4b97fe4b"
+          test "$(/usr/bin/sha256sum scripts/rc6_r163_trusted_postrun_byte_audit.py | /usr/bin/cut -d' ' -f1)" = "dbb155348c00288c5d634ced26782d23fa60fc03fb55e35feac2ae0fe24c3ebe"
+          test -z "$(/usr/bin/git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain=v1 --untracked-files=all)"
+          /usr/bin/python3.14 -B -E -s -S -m scripts.rc6_control_attested_key_canary recipient prepare
+      - name: Attest exact recipient public fixture
+        uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26
+        with:
+          subject-name: recipient-key.json
+          subject-digest: sha256:${{ steps.prepare.outputs.subject_sha256 }}
+          push-to-registry: false
+          show-summary: false
+      - name: Upload only immutable recipient public fixture
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-synthetic-attested-key-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-attested-key-recipient/recipient-key.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
+      - name: Verify producer attestation and fixture possession
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RC6_HELPER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(/usr/bin/sha256sum scripts/rc6_control_attested_key_canary.py | /usr/bin/cut -d' ' -f1)" = "$RC6_HELPER_SHA256"
+          test "$(/usr/bin/sha256sum /usr/bin/python3.14 | /usr/bin/cut -d' ' -f1)" = "be9a2a5eada8c89c1c399fdfb8397179e877c20d8db0739c802f726d4d0e69fd"
+          test "$(/usr/bin/sha256sum /usr/bin/git | /usr/bin/cut -d' ' -f1)" = "8fb7c4c2a0e5ec847626098c2a375ff01d6a9e5f81352e3ae56f30b41ec850cd"
+          test "$(/usr/bin/sha256sum scripts/rc6_dual_suite_plan.py | /usr/bin/cut -d' ' -f1)" = "9f906591bba956ef089b3ce78a4af5dbcea75baee7912f932406f8be4b97fe4b"
+          test "$(/usr/bin/sha256sum scripts/rc6_r163_trusted_postrun_byte_audit.py | /usr/bin/cut -d' ' -f1)" = "dbb155348c00288c5d634ced26782d23fa60fc03fb55e35feac2ae0fe24c3ebe"
+          test -z "$(/usr/bin/git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain=v1 --untracked-files=all)"
+          /usr/bin/python3.14 -B -E -s -S -m scripts.rc6_control_attested_key_canary recipient consume
+      - name: Dispose only owned per-role key scratch
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RC6_HELPER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(/usr/bin/sha256sum scripts/rc6_control_attested_key_canary.py | /usr/bin/cut -d' ' -f1)" = "$RC6_HELPER_SHA256"
+          test "$(/usr/bin/sha256sum /usr/bin/python3.14 | /usr/bin/cut -d' ' -f1)" = "be9a2a5eada8c89c1c399fdfb8397179e877c20d8db0739c802f726d4d0e69fd"
+          test "$(/usr/bin/sha256sum /usr/bin/git | /usr/bin/cut -d' ' -f1)" = "8fb7c4c2a0e5ec847626098c2a375ff01d6a9e5f81352e3ae56f30b41ec850cd"
+          test "$(/usr/bin/sha256sum scripts/rc6_dual_suite_plan.py | /usr/bin/cut -d' ' -f1)" = "9f906591bba956ef089b3ce78a4af5dbcea75baee7912f932406f8be4b97fe4b"
+          test "$(/usr/bin/sha256sum scripts/rc6_r163_trusted_postrun_byte_audit.py | /usr/bin/cut -d' ' -f1)" = "dbb155348c00288c5d634ced26782d23fa60fc03fb55e35feac2ae0fe24c3ebe"
+          test -z "$(/usr/bin/git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain=v1 --untracked-files=all)"
+          /usr/bin/python3.14 -B -E -s -S -m scripts.rc6_control_attested_key_canary recipient cleanup
