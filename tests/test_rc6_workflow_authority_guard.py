@@ -133,6 +133,46 @@ def test_managed_same_document_pin_cannot_be_bypassed(monkeypatch):
         guard.verify(ROOT)
 
 
+
+def test_managed_retired_runtime_window_pin_cannot_be_bypassed(monkeypatch):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    monkeypatch.setattr(guard, "MANAGED_RETIRED_RUNTIME_WINDOW_REVISION_SHA256", "0"*64)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="MANAGED_RETIRED_RUNTIME_WINDOW_SOURCE_REVISION_INVALID"):
+        guard.verify(ROOT)
+
+
+def test_managed_retired_runtime_window_source_bytes_must_match(monkeypatch):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    path = ROOT / guard.MANAGED_RETIRED_RUNTIME_WINDOW_PATH
+    read_bytes = Path.read_bytes
+
+    def corrupt_rootless(self):
+        data = read_bytes(self)
+        return data + b"\n# unreviewed source drift" if self == path else data
+
+    monkeypatch.setattr(Path, "read_bytes", corrupt_rootless)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT"):
+        guard.verify(ROOT)
+
+
+def test_managed_retired_runtime_window_revision_rejected_in_hold(repo):
+    current = json.loads((ROOT / "ops/policy/retired-workflows.json").read_text())
+    if guard.MANAGED_RETIRED_RUNTIME_WINDOW_REVISION not in current:
+        assert guard.verify(repo)["automatic_go"] is False
+        return
+    path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(path.read_text())
+    manifest[guard.MANAGED_RETIRED_RUNTIME_WINDOW_REVISION] = current[guard.MANAGED_RETIRED_RUNTIME_WINDOW_REVISION]
+    path.write_text(json.dumps(manifest))
+    check_red(repo, "MANAGED_RETIRED_RUNTIME_WINDOW_STAGE_DENIED")
+
+
 def test_pinned_hold_fixture_keeps_historical_stage(repo):
     for path, (size, sha) in _HOLD_FILES.items():
         data = (repo / path).read_bytes()

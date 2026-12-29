@@ -1849,6 +1849,141 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
         self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])
 
+    def managed_deploy_fixture(self):
+        self.release.update(build_run_id=21, build_run_attempt=1)
+        managed_ci = {
+            "schema": "rc6.managed-ci.v1", "repository": "mbalbo2023/Porota-trading",
+            "source_sha": SHA, "source_tree": TREE, "ci_run_id": 11, "ci_run_attempt": 1,
+            "control_job_id": 12, "product_job_id": 13, "predeploy_run_id": 21,
+            "predeploy_run_attempt": 1,
+        }
+        code = json.dumps({"schema": "porota.code-tests.v1", "status": "PASS",
+                           "managed_ci": managed_ci}).encode()
+        (self.root / "code-tests.json").write_bytes(code)
+        self.release["members"]["code-tests.json"] = {
+            "bytes": len(code), "sha256": hashlib.sha256(code).hexdigest()}
+        download = {"schema": "porota.release.download.v1", "source_sha": SHA,
+                    "source_tree": TREE, "image_id": IMAGE, "deployment_sha": SHA,
+                    "run_id": 21, "run_attempt": 1, "artifact_id": 22,
+                    "artifact_digest": "sha256:" + "e" * 64, "managed_ci": managed_ci,
+                    "promotion_run_id": 31, "promotion_run_attempt": 1}
+        (self.root.parent / "download.json").write_text(json.dumps(download))
+
+    def managed_window_hold(self, phase):
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        current = self.identity.state / "current.json"
+        before = current.read_bytes()
+        marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
+        marker.parent.mkdir()
+        marker.write_text('{"validation_status":"VALIDADO_RUNTIME"}\n')
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value=phase), patch.object(
+                manager, "resume_cleanup", wraps=manager.resume_cleanup) as cleanup:
+            with self.assertRaisesRegex(host.Hold, "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED"):
+                manager.deploy(self.root, SHA, TREE, "31-1")
+            self.assertFalse((self.identity.state / "consumed-promotions").exists())
+            self.assertNotIn("managed_promotion_claim", manager.receipt)
+            cleanup.assert_not_called()
+            self.assertFalse(manager.receipt["scheduler_admission"]["writer_intent"])
+            self.assertEqual(current.read_bytes(), before)
+            self.assertEqual(marker.read_text(), '{"validation_status":"VALIDADO_RUNTIME"}\n')
+            self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
+            self.assertTrue(manager.docker.containers["4" * 64]["State"]["Running"])
+            self.assertTrue(all(call[:2] in (("container", "ls"), ("container", "inspect"))
+                                for call in manager.docker.calls))
+
+    def test_managed_open_window_hold_before_irreversible_claim(self):
+        self.managed_window_hold("OPEN")
+
+    def test_managed_preopen_window_hold_before_irreversible_claim(self):
+        self.managed_window_hold("PREOPEN")
+
+    def test_managed_closed_window_reserves_before_cleanup_and_deploys(self):
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        claim = self.identity.state / "consumed-promotions" / (TREE + ".json")
+        original_cleanup = manager.resume_cleanup
+        observed = []
+        def checked_cleanup(*args):
+            # The real retirement cleanup must remain behind a durable claim.
+            observed.append(json.loads(claim.read_text())["state"])
+            return original_cleanup(*args)
+        with patch.object(manager, "resume_cleanup", side_effect=checked_cleanup):
+            result = manager.deploy(self.root, SHA, TREE, "31-1")
+        self.assertTrue(observed)
+        self.assertEqual(set(observed), {"RESERVED_NO_REUSE"})
+        self.assertEqual(json.loads(claim.read_text()), result["managed_promotion_claim"])
+        self.assertEqual(result["state"], "VALIDADO_RUNTIME")
+        self.assertEqual(result["deployment_phases"]["physical_installation"]["state"], "DESPLEGADO")
+
+    def test_managed_modern_paper_only_open_window_keeps_normal_claim_order(self):
+        from scripts.rc6_retired_runtime_custody import inventory
+
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        current = self.identity.state / "current.json"
+        previous = json.loads(current.read_text())
+        previous["runtime_topology"] = host.PAPER_RUNTIME_TOPOLOGY
+        previous["retired_runtime_history"] = {"state": "RETIRED_HISTORY_PRESERVED",
+                                               "inventory": inventory(self.root / host.DB_RELATIVE)}
+        host.write_json(current, previous)
+        for role, cid in previous["roles"].items():
+            manager.docker.containers[cid]["HostConfig"].update(
+                Init=True, Memory=0, NanoCpus=0, CpuShares=host.CPU_SHARES[role])
+        claim = self.identity.state / "consumed-promotions" / (TREE + ".json")
+        original_cleanup = manager.resume_cleanup
+        observed = []
+        def checked_cleanup(*args):
+            observed.append(json.loads(claim.read_text())["state"])
+            return original_cleanup(*args)
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value="OPEN"), patch.object(
+                manager, "resume_cleanup", side_effect=checked_cleanup):
+            result = manager.deploy(self.root, SHA, TREE, "31-1")
+        self.assertTrue(observed)
+        self.assertEqual(set(observed), {"RESERVED_NO_REUSE"})
+        self.assertEqual(result["runtime_topology"], host.PAPER_RUNTIME_TOPOLOGY)
+        self.assertEqual(result["state"], "VALIDADO_RUNTIME")
+
+    def test_managed_market_race_at_quiesce_preserves_verified_predecessor(self):
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        current = self.identity.state / "current.json"
+        before = current.read_bytes()
+        marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
+        marker.parent.mkdir()
+        marker.write_text('{"validation_status":"VALIDADO_RUNTIME"}\n')
+
+        def phase(_now=None):
+            # Simulate a clock crossing into OPEN after admission and preparation,
+            # immediately before any old-runtime state mutation or retirement.
+            return "OPEN" if manager.receipt["phase"] == "QUIESCE" else "CLOSED"
+
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", side_effect=phase):
+            with self.assertRaisesRegex(host.Hold, "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED"):
+                manager.deploy(self.root, SHA, TREE, "31-1")
+        self.assertFalse(manager.receipt["transition_started"])
+        self.assertEqual(current.read_bytes(), before)
+        self.assertEqual(marker.read_text(), '{"validation_status":"VALIDADO_RUNTIME"}\n')
+        self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
+        self.assertTrue(manager.docker.containers["4" * 64]["State"]["Running"])
+        self.assertEqual(manager.receipt["cleanup"]["state"], "COMPLETE")
+        claim = self.identity.state / "consumed-promotions" / (TREE + ".json")
+        original_claim = claim.read_bytes()
+        self.assertEqual(json.loads(original_claim)["state"], "RESERVED_NO_REUSE")
+        # A late window flip must preserve the original claim; even a newly
+        # dispatched, correctly bound run may not replay its consumed tree.
+        sidecar = self.root.parent / "download.json"
+        download = json.loads(sidecar.read_text())
+        download["promotion_run_id"] = 32
+        sidecar.write_text(json.dumps(download))
+        retry = type(manager)(self.root, self.identity, manager.docker)
+        with patch.object(retry, "resume_cleanup", wraps=retry.resume_cleanup) as cleanup:
+            with self.assertRaisesRegex(host.Hold, "MANAGED_PROMOTION_ALREADY_RESERVED"):
+                retry.deploy(self.root, SHA, TREE, "32-1")
+            cleanup.assert_not_called()
+        self.assertEqual(claim.read_bytes(), original_claim)
+        self.assertEqual(current.read_bytes(), before)
+
     def test_open_spot_blocks_before_docker_load(self):
         manager = self.manager(previous=True)
         with sqlite3.connect(self.root / host.DB_RELATIVE) as ledger:

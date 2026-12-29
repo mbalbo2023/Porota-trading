@@ -286,6 +286,11 @@ FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR = "source_hold_family_historical_first_pa
 FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256 = "a2056d5fb0edf5bfb628ea688d1fcbf98e59620139c4732d213f99debca35361"
 MANAGED_SAME_DOCUMENT_REVISION = "github_managed_same_document_revision_20261228"
 MANAGED_SAME_DOCUMENT_REVISION_SHA256 = "161f38284e1038774a82d8451df7142ea32630ff723dfd04daf0c42317441c56"
+# Exact source-only successor of the managed physical host window guard. No role,
+# release permission, artifact admission, or runtime authority is introduced.
+MANAGED_RETIRED_RUNTIME_WINDOW_REVISION = "github_managed_retired_runtime_window_revision_20261229"
+MANAGED_RETIRED_RUNTIME_WINDOW_REVISION_SHA256 = "dc04771face0d3807df39dbcd8d4ce7d94ca098c972cae4a5cd4ec4a48b204b8"
+MANAGED_RETIRED_RUNTIME_WINDOW_PATH = "scripts/porota_rootless_host.py"
 MANAGED_SAME_DOCUMENT_PRIOR = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py')
 MANAGED_SAME_DOCUMENT_FILES = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/rc6_trader_same_cut_position_render.py', 'tests/test_rc6_trader_same_cut_position_render.py', 'scripts/rc6_trader_same_cut_source.py', 'tests/test_rc6_trader_same_cut_source.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py', 'scripts/porota_rootless_host.py', 'scripts/rc6_trader_same_cut_family_render.py', 'scripts/rc6_trader_same_cut_scalping_render.py', 'scripts/rc6_trader_same_cut_fixed_income_render.py', 'tests/test_rc6_trader_same_cut_family_render.py', 'tests/test_rc6_trader_same_cut_scalping_render.py', 'tests/test_rc6_trader_same_cut_fixed_income_render.py', 'scripts/rc6_trader_same_cut_decision_render.py', 'tests/test_rc6_trader_same_cut_decision_render.py', 'scripts/rc6_telegram_ack_postflight.py', 'tests/test_rc6_telegram_ack_postflight.py')
 FAMILY_HISTORICAL_FIRST_PAGE_FILES = (
@@ -1495,6 +1500,8 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 "live_readiness_authority")), "FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_INVALID")
     bounded_pins = {**bounded["current_files_sha256"], **family_pages["current_files_sha256"]}
     require(managed or MANAGED_SAME_DOCUMENT_REVISION not in manifest, "MANAGED_SAME_DOCUMENT_STAGE_DENIED")
+    require(managed or MANAGED_RETIRED_RUNTIME_WINDOW_REVISION not in manifest,
+            "MANAGED_RETIRED_RUNTIME_WINDOW_STAGE_DENIED")
     if managed:
         same_doc = manifest.get(MANAGED_SAME_DOCUMENT_REVISION)
         require(type(same_doc) is dict and _digest_rows(same_doc) == MANAGED_SAME_DOCUMENT_REVISION_SHA256
@@ -1509,6 +1516,24 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                     "universal_sql_authority", "same_document_runtime_authority")),
                 "MANAGED_SAME_DOCUMENT_SOURCE_REVISION_INVALID")
         bounded_pins.update(same_doc["current_files_sha256"])
+        retired_window = manifest.get(MANAGED_RETIRED_RUNTIME_WINDOW_REVISION)
+        require(type(retired_window) is dict
+                and _digest_rows(retired_window) == MANAGED_RETIRED_RUNTIME_WINDOW_REVISION_SHA256
+                and retired_window.get("schema") == "rc6.github-managed-retired-runtime-window-source-revision.v1"
+                and retired_window.get("source_stage") == "CONFIGURED_MAIN"
+                and retired_window.get("provenance_mode") == MANAGED_MODE
+                and retired_window.get("previous_same_document_revision_sha256") == MANAGED_SAME_DOCUMENT_REVISION_SHA256
+                and retired_window.get("prior_files_sha256") == {
+                    MANAGED_RETIRED_RUNTIME_WINDOW_PATH: bounded_pins[MANAGED_RETIRED_RUNTIME_WINDOW_PATH]}
+                and set(retired_window.get("current_files_sha256", {})) == {MANAGED_RETIRED_RUNTIME_WINDOW_PATH}
+                and retired_window.get("failed_promote_run_id") == 52538395101
+                and retired_window.get("failed_promote_run_attempt") == 1
+                and retired_window.get("failed_artifact_id") == 18151013269
+                and all(retired_window.get(k) is False for k in ("automatic_go", "release_authority",
+                    "mutation_authority", "artifact_admission", "runtime_authority",
+                    "universal_sql_authority", "same_document_runtime_authority")),
+                "MANAGED_RETIRED_RUNTIME_WINDOW_SOURCE_REVISION_INVALID")
+        bounded_pins.update(retired_window["current_files_sha256"])
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in bounded_pins.items()), "BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT")
