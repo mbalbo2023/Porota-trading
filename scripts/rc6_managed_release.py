@@ -7,6 +7,7 @@ external six-role signer/ledger, droplet custody, or runtime success.
 from __future__ import annotations
 
 import argparse
+from datetime import timedelta
 import hashlib
 import json
 import os
@@ -176,11 +177,23 @@ def _run(capture, *, run_id, workflow_id, source, path, name, event, completed):
         if event == 'workflow_dispatch':
             require(_owner(row.get('actor')) and _owner(row.get('triggering_actor')), 'DISPATCH_ACTOR')
     run, attempt = rows
-    start, created = _timestamp(attempt.get('run_started_at')), _timestamp(attempt.get('created_at'))
-    require(created <= start and _timestamp(run.get('run_started_at')) == start and
-            _timestamp(run.get('created_at')) == created and
-            all(_timestamp(row.get('updated_at')) >= start for row in rows), 'RUN_WINDOW')
-    return start, _timestamp(attempt.get('updated_at'))
+    start = _timestamp(attempt.get('run_started_at'))
+    run_created = _timestamp(run.get('created_at'))
+    attempt_created = _timestamp(attempt.get('created_at'))
+    run_updated = _timestamp(run.get('updated_at'))
+    attempt_updated = _timestamp(attempt.get('updated_at'))
+    same_creation = run_created == attempt_created <= start
+    # GitHub REST run 52571485919 reported an owner dispatch with run creation
+    # at the shared start, but first-attempt creation exactly one second later.
+    # Accept only this observed endpoint shape, never a broad clock tolerance.
+    # Identity, owner, attempt, start, job windows and REST pins remain exact.
+    dispatch_creation_second = (event == 'workflow_dispatch' and run_created == start
+                                and attempt_created - start == timedelta(seconds=1))
+    require(_timestamp(run.get('run_started_at')) == start and
+            (same_creation or dispatch_creation_second) and
+            run_updated >= max(start, run_created) and
+            attempt_updated >= max(start, attempt_created), 'RUN_WINDOW')
+    return start, attempt_updated
 
 
 def _steps(job, required, began, ended):
