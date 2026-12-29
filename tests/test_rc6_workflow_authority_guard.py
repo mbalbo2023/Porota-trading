@@ -1571,7 +1571,9 @@ def test_family_historical_successor_remains_bounded_source_only(repo, defect):
 def test_shared_catalog_fixture_cannot_drop_reviewed_pins(repo, defect):
     p = repo / "ops/policy/retired-workflows.json"
     manifest = json.loads(p.read_text()); row = manifest[guard.SHARED_CATALOG_FIXTURE_SUCCESSOR]
-    assert set(guard.BOUNDED_POSTFLIGHT_FILES) <= set(guard.SOURCE_HOLD_FIXTURE_FILES)
+    reviewed = {*guard.BOUNDED_POSTFLIGHT_FILES, *guard.MANAGED_SAME_DOCUMENT_FILES,
+                *guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES}
+    assert reviewed <= set(guard.SOURCE_HOLD_FIXTURE_FILES)
     assert row["previous_canary_test_sha256"] == manifest[guard.PROVIDER_ELF_SUCCESSOR]["current_hosted_canary_test_sha256"]
     assert guard.verify(repo)["automatic_go"] is False
     if defect == "missing": del manifest[guard.SHARED_CATALOG_FIXTURE_SUCCESSOR]
