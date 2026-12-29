@@ -41,6 +41,47 @@ class IntentMigrationTests(unittest.TestCase):
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
         self.assertEqual(receipt.read_bytes(), raw)
 
+    def test_deploy_host_and_existing_runtime_share_exact_pause_contract(self):
+        identity = host.Identity(os.getuid(), os.getgid(), 'fixture', self.home)
+        manager = host.Host(self.root, identity)
+        target = intent.directory(self.home) / 'paper-rearm-v1.json'
+        with patch.object(host.Identity, 'current', return_value=identity):
+            self.assertIsNone(manager.read_operator_pause())
+            self.assertFalse(target.parent.exists())
+            intent.private_directory(target.parent)
+            raw = json.dumps(self.paused, indent=2).encode()
+            intent.atomic_write(target, raw)
+            expected = intent.legacy.trusted_operator_pause(
+                now=self.now, context='rootless_host', directory=identity.operator)
+            self.assertIsNotNone(expected)
+            self.assertEqual(expected['receipt_sha256'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(manager.read_operator_pause(), expected)
+            with patch.object(intent.legacy, '_operator_receipt', return_value=(self.paused, raw)):
+                self.assertEqual(intent.legacy.trusted_operator_pause(
+                    now=self.now, context='runtime'), expected)
+            target.chmod(0o660)
+            self.assertIsNone(manager.read_operator_pause())
+            self.assertIsNone(intent.legacy.trusted_operator_pause(
+                now=self.now, context='rootless_host', directory=identity.operator))
+            target.chmod(0o600)
+            for invalid in (b'{}', raw.replace(b'"operator_comment_id": 123',
+                                             b'"operator_comment_id": 123, "operator_comment_id": 123'),
+                            json.dumps({**self.paused, 'issued_at_ar': '2099-11-14T10:00:00-03:00'}).encode()):
+                with self.subTest(invalid=invalid):
+                    intent.atomic_write(target, invalid)
+                    self.assertIsNone(manager.read_operator_pause())
+                    self.assertIsNone(intent.legacy.trusted_operator_pause(
+                        now=self.now, context='rootless_host', directory=identity.operator))
+            intent.atomic_write(target, raw)
+            other = target.with_name('alias.json')
+            os.link(target, other)
+            self.assertIsNone(manager.read_operator_pause())
+            other.unlink()
+            self.assertEqual(manager.read_operator_pause(), expected)
+        wrong_identity = host.Identity(os.getuid(), os.getgid(), 'forged', self.home)
+        with patch.object(host.Identity, 'current', return_value=wrong_identity):
+            self.assertIsNone(manager.read_operator_pause())
+
     def test_missing_intent_does_not_create_authorization(self):
         out = intent.migrate_intent(self.home, source=self.legacy, now=self.now)
         self.assertEqual(out['status'], 'ABSENT')

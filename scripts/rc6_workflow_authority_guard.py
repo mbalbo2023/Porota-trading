@@ -291,6 +291,22 @@ MANAGED_SAME_DOCUMENT_REVISION_SHA256 = "161f38284e1038774a82d8451df7142ea32630f
 MANAGED_RETIRED_RUNTIME_WINDOW_REVISION = "github_managed_retired_runtime_window_revision_20261229"
 MANAGED_RETIRED_RUNTIME_WINDOW_REVISION_SHA256 = "dc04771face0d3807df39dbcd8d4ce7d94ca098c972cae4a5cd4ec4a48b204b8"
 MANAGED_RETIRED_RUNTIME_WINDOW_PATH = "scripts/porota_rootless_host.py"
+# Preserve the failed-promotion window successor as evidence. The next source-only
+# revision permits a verified suspended transition, not promotion or runtime authority.
+MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION = "github_managed_suspended_runtime_transition_revision_20261229"
+MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION_SHA256 = "a918736cdc9c0a647d4f43ec93e65db01318df2015b560d8086d00720b18d8e5"
+MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES = (
+    "scripts/porota_rootless_host.py",
+    "scripts/rc6_operator_intent_read_contract.py",
+    "scripts/rc6_operator_paper_rearm.py",
+    "scripts/porota_operator_intent.py",
+    "scripts/porota_actions_intent.py",
+)
+MANAGED_SUSPENDED_RUNTIME_TRANSITION_UNPINNED_PRIOR = {
+    "scripts/rc6_operator_paper_rearm.py": "6f45e7d4655f8237f0b2903173cf86c48d6f90af9781695e3b5f6115ad133f76",
+    "scripts/porota_operator_intent.py": "c16fa960639a6eb5dc6890462c9236841ad7dab31e1f53e1711de15dae328cb9",
+    "scripts/porota_actions_intent.py": "fc66cd1593ad21664d837dc84618c69939a577438850cb73f4ad666239cd46be",
+}
 MANAGED_SAME_DOCUMENT_PRIOR = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py')
 MANAGED_SAME_DOCUMENT_FILES = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/rc6_trader_same_cut_position_render.py', 'tests/test_rc6_trader_same_cut_position_render.py', 'scripts/rc6_trader_same_cut_source.py', 'tests/test_rc6_trader_same_cut_source.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py', 'scripts/porota_rootless_host.py', 'scripts/rc6_trader_same_cut_family_render.py', 'scripts/rc6_trader_same_cut_scalping_render.py', 'scripts/rc6_trader_same_cut_fixed_income_render.py', 'tests/test_rc6_trader_same_cut_family_render.py', 'tests/test_rc6_trader_same_cut_scalping_render.py', 'tests/test_rc6_trader_same_cut_fixed_income_render.py', 'scripts/rc6_trader_same_cut_decision_render.py', 'tests/test_rc6_trader_same_cut_decision_render.py', 'scripts/rc6_telegram_ack_postflight.py', 'tests/test_rc6_telegram_ack_postflight.py')
 FAMILY_HISTORICAL_FIRST_PAGE_FILES = (
@@ -309,7 +325,8 @@ DIRECT_NAMESPACE_FILES = (f"{WORKFLOWS}/{DIRECT_NAMESPACE_NAME}", DIRECT_NAMESPA
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOSTED_FILES,
     *LOCAL_BINDING_FILES, *TOOLCHAIN_MEASUREMENT_FILES, *LIVE_RCA_NEW_MEASUREMENT_FILES,
     *NEW_KEY_PROBE_FILES, *DIRECT_NAMESPACE_FILES, *ATTESTED_KEY_FILES, *PROVIDER_ELF_FILES,
-    *BOUNDED_POSTFLIGHT_FILES, *MANAGED_SAME_DOCUMENT_FILES}))
+    *BOUNDED_POSTFLIGHT_FILES, *MANAGED_SAME_DOCUMENT_FILES,
+    *MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES}))
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -1502,6 +1519,8 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
     require(managed or MANAGED_SAME_DOCUMENT_REVISION not in manifest, "MANAGED_SAME_DOCUMENT_STAGE_DENIED")
     require(managed or MANAGED_RETIRED_RUNTIME_WINDOW_REVISION not in manifest,
             "MANAGED_RETIRED_RUNTIME_WINDOW_STAGE_DENIED")
+    require(managed or MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION not in manifest,
+            "MANAGED_SUSPENDED_RUNTIME_TRANSITION_STAGE_DENIED")
     if managed:
         same_doc = manifest.get(MANAGED_SAME_DOCUMENT_REVISION)
         require(type(same_doc) is dict and _digest_rows(same_doc) == MANAGED_SAME_DOCUMENT_REVISION_SHA256
@@ -1534,6 +1553,24 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                     "universal_sql_authority", "same_document_runtime_authority")),
                 "MANAGED_RETIRED_RUNTIME_WINDOW_SOURCE_REVISION_INVALID")
         bounded_pins.update(retired_window["current_files_sha256"])
+        suspended_transition = manifest.get(MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION)
+        require(type(suspended_transition) is dict
+                and _digest_rows(suspended_transition) == MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION_SHA256
+                and suspended_transition.get("schema") == "rc6.github-managed-suspended-runtime-transition-source-revision.v1"
+                and suspended_transition.get("source_stage") == "CONFIGURED_MAIN"
+                and suspended_transition.get("provenance_mode") == MANAGED_MODE
+                and suspended_transition.get("previous_retired_runtime_window_revision_sha256") == MANAGED_RETIRED_RUNTIME_WINDOW_REVISION_SHA256
+                and suspended_transition.get("prior_files_sha256") == {
+                    MANAGED_RETIRED_RUNTIME_WINDOW_PATH: bounded_pins[MANAGED_RETIRED_RUNTIME_WINDOW_PATH]}
+                and set(suspended_transition.get("current_files_sha256", {})) == set(MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES)
+                and suspended_transition.get("prior_unpinned_files_sha256") == MANAGED_SUSPENDED_RUNTIME_TRANSITION_UNPINNED_PRIOR
+                and suspended_transition["current_files_sha256"] != suspended_transition["prior_files_sha256"]
+                and suspended_transition.get("operator_checkpoint_comment_id") == 8190280451
+                and all(suspended_transition.get(k) is False for k in ("automatic_go", "release_authority",
+                    "mutation_authority", "artifact_admission", "runtime_authority",
+                    "universal_sql_authority", "same_document_runtime_authority")),
+                "MANAGED_SUSPENDED_RUNTIME_TRANSITION_SOURCE_REVISION_INVALID")
+        bounded_pins.update(suspended_transition["current_files_sha256"])
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in bounded_pins.items()), "BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT")

@@ -221,7 +221,8 @@ class ActionsIntentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary)
             (repository / 'scripts').mkdir()
-            for name in ('porota_operator_intent.py', 'rc6_operator_paper_rearm.py', 'porota_rootless_host.py'):
+            for name in ('porota_operator_intent.py', 'rc6_operator_paper_rearm.py', 'porota_rootless_host.py',
+                         'rc6_operator_intent_read_contract.py'):
                 (repository / 'scripts' / name).write_text('# Fixture source\n')
             with patch.object(self.mod.host, 'connection', connection), \
                  patch.object(self.mod.host, 'ssh_run', side_effect=ssh), \

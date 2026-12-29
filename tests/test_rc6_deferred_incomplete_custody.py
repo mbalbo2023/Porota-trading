@@ -48,8 +48,16 @@ def transition(tmp_path, monkeypatch):
     stopped = {"State":{"Running":False,"Restarting":False,"Pid":0},
                "HostConfig":{"RestartPolicy":{"Name":"no"}}}
     monkeypatch.setattr(manager,"check_role",lambda *_: stopped)
+    # The fixture exercises retired-history custody, not the rootless
+    # operator file reader. A historical market clock no longer grants
+    # permission to enter this path: supply explicit PAUSE fixture evidence.
+    pause = {"status":"PAPER_PAUSED_BY_OPERATOR","receipt_sha256":"6"*64,
+             "operator_comment_id":1,"rearm_run_id":2,
+             "issued_at_ar":"2026-12-29T09:00:00-03:00",
+             "candidate_sha":"7"*40,"candidate_tree_sha":"8"*40}
+    monkeypatch.setattr(manager,"read_operator_pause",lambda: dict(pause))
     import co_market_sessions_hf6 as market
-    monkeypatch.setattr(market,"byma_paper_spot_phase",lambda *_:"CLOSED")
+    monkeypatch.setattr(market,"byma_paper_spot_phase",lambda *_:"OPEN")
     return manager, old, saved, stopped, called, manifest
 
 
@@ -59,6 +67,19 @@ def test_unfinished_historical_transition_fails_before_inventory_or_image_reads(
     with host.user_lock(mgr.identity.state/"deploy.lock") as fd:
         with pytest.raises(host.Hold,match="RETIRED_HISTORY_PENDING_MUTATION"):
             mgr.retired_history_preflight(dict(old, **{key:{"state":"PREPARED"}}),fd)
+    assert called == [] and saved.read_bytes()==b"old-incomplete-archive"
+
+
+def test_retired_history_missing_pause_fails_before_inventory(transition, monkeypatch):
+    mgr,old,saved,_,called,_=transition
+    monkeypatch.setattr(mgr,"read_operator_pause",lambda: None)
+    from scripts import rc6_retired_runtime_custody as custody
+    def must_not_inventory(*_args, **_kwargs):
+        pytest.fail("Missing PAUSE must be held before historical inventory")
+    monkeypatch.setattr(custody, "inventory", must_not_inventory)
+    with host.user_lock(mgr.identity.state/"deploy.lock") as fd:
+        with pytest.raises(host.Hold,match="PAPER_TRANSITION_PAUSE_UNVERIFIED"):
+            mgr.retired_history_preflight(old,fd)
     assert called == [] and saved.read_bytes()==b"old-incomplete-archive"
 
 

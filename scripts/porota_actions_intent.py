@@ -136,7 +136,8 @@ def apply(authorization, repository, *, env=None):
     with tempfile.TemporaryDirectory(prefix='porota-intent-') as temporary:
         source = Path(temporary) / 'source'
         (source / 'scripts').mkdir(parents=True)
-        for name in ('porota_operator_intent.py', 'rc6_operator_paper_rearm.py', 'porota_rootless_host.py'):
+        for name in ('porota_operator_intent.py', 'rc6_operator_paper_rearm.py',
+                     'rc6_operator_intent_read_contract.py', 'porota_rootless_host.py'):
             shutil.copyfile(Path(repository) / 'scripts' / name, source / 'scripts' / name)
         required = sum(path.stat().st_size for path in source.rglob('*') if path.is_file()) + 65536
         with host.connection(env) as (ssh, scp, target):

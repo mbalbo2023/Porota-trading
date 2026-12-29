@@ -3615,5 +3615,34 @@
     "runtime_authority": false,
     "universal_sql_authority": false,
     "same_document_runtime_authority": false
+  },
+  "github_managed_suspended_runtime_transition_revision_20261229": {
+    "schema": "rc6.github-managed-suspended-runtime-transition-source-revision.v1",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "previous_retired_runtime_window_revision_sha256": "dc04771face0d3807df39dbcd8d4ce7d94ca098c972cae4a5cd4ec4a48b204b8",
+    "prior_files_sha256": {
+      "scripts/porota_rootless_host.py": "c7c10da619fa08702254328a4b91b2ee57b2007b82c422532b58c3861762f1bc"
+    },
+    "current_files_sha256": {
+      "scripts/porota_rootless_host.py": "76d8d2bbd7cc415964dd63cb6d0e7799b0f7abe71340989133918ebf189f2987",
+      "scripts/rc6_operator_intent_read_contract.py": "c678ccdc773a14d300e26f72ea4b2a2495ebe95dc8405dcfdd54cc44249b6da8",
+      "scripts/rc6_operator_paper_rearm.py": "12cb99589bc02f4752ae2a0b19785226208c4abe7bacac9423b5f456df0db4d6",
+      "scripts/porota_operator_intent.py": "844a8600cd30d901d67e90e8325e2b4613adf454ce91db72483a1a68e075bc77",
+      "scripts/porota_actions_intent.py": "3c1b6f89b473be209850275c2aaf50c048908e54c5ad460d176173152594cd04"
+    },
+    "operator_checkpoint_comment_id": 8190280451,
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "artifact_admission": false,
+    "runtime_authority": false,
+    "universal_sql_authority": false,
+    "same_document_runtime_authority": false,
+    "prior_unpinned_files_sha256": {
+      "scripts/rc6_operator_paper_rearm.py": "6f45e7d4655f8237f0b2903173cf86c48d6f90af9781695e3b5f6115ad133f76",
+      "scripts/porota_operator_intent.py": "c16fa960639a6eb5dc6890462c9236841ad7dab31e1f53e1711de15dae328cb9",
+      "scripts/porota_actions_intent.py": "fc66cd1593ad21664d837dc84618c69939a577438850cb73f4ad666239cd46be"
+    }
   }
 }

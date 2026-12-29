@@ -173,6 +173,67 @@ def test_managed_retired_runtime_window_revision_rejected_in_hold(repo):
     check_red(repo, "MANAGED_RETIRED_RUNTIME_WINDOW_STAGE_DENIED")
 
 
+def test_managed_suspended_runtime_transition_pin_cannot_be_bypassed(monkeypatch):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    monkeypatch.setattr(guard, "MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION_SHA256", "0"*64)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="MANAGED_SUSPENDED_RUNTIME_TRANSITION_SOURCE_REVISION_INVALID"):
+        guard.verify(ROOT)
+
+
+@pytest.mark.parametrize("path", guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES[1:])
+def test_managed_suspended_runtime_transition_dependency_is_pinned(monkeypatch, path):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    target = ROOT / path
+    observed = Path.read_bytes
+
+    def tampered(self):
+        data = observed(self)
+        return data + b"\n# unreviewed source drift" if self == target else data
+
+    monkeypatch.setattr(Path, "read_bytes", tampered)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT"):
+        guard.verify(ROOT)
+
+
+def test_managed_suspended_runtime_transition_is_mandatory(monkeypatch):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    path = ROOT / "ops/policy/retired-workflows.json"
+    original_read_text = Path.read_text
+
+    def without_successor(self, *args, **kwargs):
+        source = original_read_text(self, *args, **kwargs)
+        if self == path:
+            source = json.loads(source)
+            source.pop(guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION)
+            return json.dumps(source)
+        return source
+
+    monkeypatch.setattr(Path, "read_text", without_successor)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="MANAGED_SUSPENDED_RUNTIME_TRANSITION_SOURCE_REVISION_INVALID"):
+        guard.verify(ROOT)
+
+
+def test_managed_suspended_runtime_transition_revision_rejected_in_hold(repo):
+    current = json.loads((ROOT / "ops/policy/retired-workflows.json").read_text())
+    if guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION not in current:
+        assert guard.verify(repo)["automatic_go"] is False
+        return
+    path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(path.read_text())
+    manifest[guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION] = current[guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION]
+    path.write_text(json.dumps(manifest))
+    check_red(repo, "MANAGED_SUSPENDED_RUNTIME_TRANSITION_STAGE_DENIED")
+
+
 def test_pinned_hold_fixture_keeps_historical_stage(repo):
     for path, (size, sha) in _HOLD_FILES.items():
         data = (repo / path).read_bytes()
@@ -1510,7 +1571,9 @@ def test_family_historical_successor_remains_bounded_source_only(repo, defect):
 def test_shared_catalog_fixture_cannot_drop_reviewed_pins(repo, defect):
     p = repo / "ops/policy/retired-workflows.json"
     manifest = json.loads(p.read_text()); row = manifest[guard.SHARED_CATALOG_FIXTURE_SUCCESSOR]
-    assert set(guard.BOUNDED_POSTFLIGHT_FILES) <= set(guard.SOURCE_HOLD_FIXTURE_FILES)
+    reviewed = {*guard.BOUNDED_POSTFLIGHT_FILES, *guard.MANAGED_SAME_DOCUMENT_FILES,
+                *guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES}
+    assert reviewed <= set(guard.SOURCE_HOLD_FIXTURE_FILES)
     assert row["previous_canary_test_sha256"] == manifest[guard.PROVIDER_ELF_SUCCESSOR]["current_hosted_canary_test_sha256"]
     assert guard.verify(repo)["automatic_go"] is False
     if defect == "missing": del manifest[guard.SHARED_CATALOG_FIXTURE_SUCCESSOR]
