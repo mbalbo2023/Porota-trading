@@ -167,8 +167,93 @@ def acquire_args(fixture,tmp_path):
             'promotion_run_id':PROMOTE,'promotion_run_attempt':1}
 
 
-def test_control_exact_receipt_and_no_download(fixture):
+def provider_created_skew(rows, run_id):
+    run = rows[f'/actions/runs/{run_id}']
+    attempt = rows[f'/actions/runs/{run_id}/attempts/1']
+    run['created_at'] = run['run_started_at']
+    start = datetime.fromisoformat(run['run_started_at'].replace('Z', '+00:00'))
+    attempt['created_at'] = (start + timedelta(seconds=1)).isoformat().replace('+00:00', 'Z')
+
+
+def observed_dispatch_window(completed):
+    # Exact created/start relationship reported by GitHub REST for run
+    # 52571485919; other fields are synthetic, not live authority evidence.
+    run_id = 52571485919
+    source = 'a'*40
+    args = dict(run_id=run_id, workflow_id=62, source=source,
+                path=managed.PREDEPLOY_PATH, name=managed.PREDEPLOY_NAME,
+                event='workflow_dispatch', completed=completed)
+    run = make_run(run_id, 62, source, args['path'], args['name'], args['event'], 0, 1)
+    start = '2026-12-29T17:09:23Z'
+    updated = '2026-12-29T17:10:00Z' if completed else '2026-12-29T17:09:24Z'
+    run.update(run_started_at=start, created_at=start, updated_at=updated,
+               status='completed' if completed else 'in_progress',
+               conclusion='success' if completed else None)
+    prefix = f'/actions/runs/{run_id}'
+    rows = {prefix: run, prefix+'/attempts/1': copy.deepcopy(run)}
+    provider_created_skew(rows, run_id)
+    return REST(rows, b''), args, prefix
+
+
+@pytest.mark.parametrize('completed', [False, True])
+def test_dispatch_attempt_one_accepts_exact_observed_provider_second_skew(completed):
+    client, args, prefix = observed_dispatch_window(completed)
+    capture = managed._Capture(client)
+    assert managed._run(capture, **args) == (
+        managed._timestamp(client.rows[prefix]['run_started_at']),
+        managed._timestamp(client.rows[prefix+'/attempts/1']['updated_at']))
+    capture.reobserve()
+
+
+@pytest.mark.parametrize('completed', [False, True])
+@pytest.mark.parametrize('defect,reason', [
+    ('over_one_second', 'RUN_WINDOW'), ('reverse_skew', 'RUN_WINDOW'),
+    ('queue_skew', 'RUN_WINDOW'), ('run_created_after_start', 'RUN_WINDOW'),
+    ('start_drift', 'RUN_WINDOW'), ('run_updated_before_start', 'RUN_WINDOW'),
+    ('attempt_updated_before_creation', 'RUN_WINDOW'), ('push_skew', 'RUN_WINDOW'),
+    ('retry', 'RUN_IDENTITY'), ('replay', 'RUN_IDENTITY'),
+    ('wrong_actor', 'DISPATCH_ACTOR'), ('wrong_triggering_actor', 'DISPATCH_ACTOR'),
+])
+def test_dispatch_second_skew_does_not_relax_other_run_windows(completed, defect, reason):
+    client, args, prefix = observed_dispatch_window(completed)
+    run, attempt = client.rows[prefix], client.rows[prefix+'/attempts/1']
+    if defect == 'over_one_second': attempt['created_at'] = '2026-12-29T17:09:25Z'
+    elif defect == 'reverse_skew': attempt['created_at'] = '2026-12-29T17:09:22Z'
+    elif defect == 'queue_skew':
+        run['created_at'] = '2026-12-29T17:09:20Z'
+        attempt['created_at'] = '2026-12-29T17:09:21Z'
+    elif defect == 'run_created_after_start': run['created_at'] = attempt['created_at']
+    elif defect == 'start_drift': attempt['run_started_at'] = '2026-12-29T17:09:24Z'
+    elif defect == 'run_updated_before_start': run['updated_at'] = '2026-12-29T17:09:22Z'
+    elif defect == 'attempt_updated_before_creation': attempt['updated_at'] = attempt['run_started_at']
+    elif defect == 'push_skew':
+        run['event'] = attempt['event'] = args['event'] = 'push'
+    elif defect == 'retry': attempt['run_attempt'] = 2
+    elif defect == 'replay': attempt['id'] -= 1
+    elif defect == 'wrong_actor': attempt['actor'] = {'login':'other','id':2}
+    else: attempt['triggering_actor'] = {'login':'other','id':2}
+    with pytest.raises(managed.ManagedHold, match='MANAGED_RELEASE_'+reason):
+        managed._run(managed._Capture(client), **args)
+
+
+@pytest.mark.parametrize('completed', [False, True])
+def test_dispatch_created_second_remains_pinned_per_endpoint_on_reobservation(completed):
+    client, args, prefix = observed_dispatch_window(completed)
+    capture = managed._Capture(client)
+    managed._run(capture, **args)
+    # The new pair would independently satisfy the strict equality path, but
+    # a changed immutable field on either endpoint cannot replace pinned data.
+    client.rows[prefix+'/attempts/1']['created_at'] = client.rows[prefix]['created_at']
+    with pytest.raises(managed.ManagedHold, match='MANAGED_RELEASE_REST_DRIFT'):
+        capture.reobserve()
+
+
+@pytest.mark.parametrize('skew', [False, True])
+def test_control_exact_receipt_and_no_download(fixture, skew):
+
     kwargs=common(fixture,in_progress=True)
+    if skew:
+        provider_created_skew(kwargs['client'].rows, PD)
     assert managed.control(**kwargs)==fixture[1]
     assert not kwargs['client'].downloads
     assert kwargs['client'].calls.count('/branches/main') == 2
@@ -199,8 +284,12 @@ def test_control_fails_closed(fixture,defect):
     assert not client.downloads
 
 
-def test_acquire_actual_zip_release_tree_and_control_receipt(fixture,tmp_path):
+@pytest.mark.parametrize('skew', [False, True])
+def test_acquire_actual_zip_release_tree_and_control_receipt(fixture,tmp_path,skew):
     kwargs=acquire_args(fixture,tmp_path)
+    if skew:
+        provider_created_skew(kwargs['client'].rows, PD)
+        provider_created_skew(kwargs['client'].rows, PROMOTE)
     receipt=managed.acquire(**kwargs)
     assert receipt['managed_ci']==fixture[1] and receipt['artifact_id']==ART
     assert receipt['promotion_run_id']==PROMOTE and receipt['promotion_run_attempt']==1
