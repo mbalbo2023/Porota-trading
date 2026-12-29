@@ -1,0 +1,61 @@
+name: 'RC6 #322 retired history preclaim observation'
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rc6-retired-history-preclaim-readonly
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    name: Observe exact predecessor metadata only
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 }}
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout exact reviewed main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Authenticate exact failed Promote receipt before host credentials
+        shell: bash
+        timeout-minutes: 3
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          python3 -B -m scripts.rc6_retired_history_preclaim --verify-failure
+
+      - name: Observe fixed predecessor inventory via strict read-only transport
+        shell: bash
+        timeout-minutes: 3
+        env:
+          DO_HOST: ${{ secrets.RC6_PRODUCTION_HOST }}
+          DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
+          DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
+          RC6_EXPECTED_DO_ID: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}
+          RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
+        run: |
+          set -Eeuo pipefail
+          python3 -B -m scripts.rc6_retired_history_preclaim
+
+      - name: Preserve typed observation only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        timeout-minutes: 2
+        with:
+          name: rc6-retired-history-preclaim-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-retired-history-preclaim.json
+          if-no-files-found: error
+          retention-days: 7

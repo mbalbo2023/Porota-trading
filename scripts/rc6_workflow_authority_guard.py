@@ -320,13 +320,30 @@ DIRECT_NAMESPACE_NAME = "rc6-provider-direct-namespace-observation-readonly.yml"
 DIRECT_NAMESPACE_SCRIPT = "scripts/rc6_provider_direct_namespace_observation.py"
 DIRECT_NAMESPACE_FILES = (f"{WORKFLOWS}/{DIRECT_NAMESPACE_NAME}", DIRECT_NAMESPACE_SCRIPT,
                           "tests/test_rc6_provider_direct_namespace_observation.py")
+# Strictly additive, managed-main metadata-only authority. The previous
+# operating catalogue, Promote gates and production secret aliases stay fixed.
+PRECLAIM_REVISION = "github_managed_retired_history_preclaim_readonly_revision_20261229"
+PRECLAIM_REVISION_SHA256 = "7aebd6bfc108693fc7344a6ecb3cd672990eaa409524a7fb923c4bb8e848c5a4"
+PRECLAIM_NAME = "rc6-retired-history-preclaim-readonly.yml"
+PRECLAIM_ROLE = "EXACT_PREDECESSOR_METADATA_READ_ONLY"
+PRECLAIM_NEW_FILES = (
+    f"{WORKFLOWS}/{PRECLAIM_NAME}",
+    "scripts/rc6_retired_history_preclaim.py",
+    "scripts/rc6_retired_history_preclaim_probe.py",
+    "tests/test_rc6_retired_history_preclaim_readonly.py",
+    "docs/audit/RC6_RETIRED_HISTORY_PRECLAIM_READONLY_20261229.md",
+)
+PRECLAIM_SOURCE_FILES = (*PRECLAIM_NEW_FILES,
+    "scripts/porota_actions_host.py", "scripts/rc6_droplet_identity_guard.py",
+    "scripts/rc6_operator_intent_read_contract.py", "scripts/rc6_retired_runtime_custody.py", "scripts/rc6_r163_trusted_postrun_byte_audit.py",
+    "tests/test_rc6_retired_cold_custody.py", "tests/test_rc6_workflow_authority_guard.py", ATTESTED_KEY_HOSTED_TEST)
 # The two independent synthetic catalog fixtures must copy the identical
 # reviewed source inventory. A new pin may never silently omit test inputs.
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOSTED_FILES,
     *LOCAL_BINDING_FILES, *TOOLCHAIN_MEASUREMENT_FILES, *LIVE_RCA_NEW_MEASUREMENT_FILES,
     *NEW_KEY_PROBE_FILES, *DIRECT_NAMESPACE_FILES, *ATTESTED_KEY_FILES, *PROVIDER_ELF_FILES,
     *BOUNDED_POSTFLIGHT_FILES, *MANAGED_SAME_DOCUMENT_FILES,
-    *MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES}))
+    *MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES, *PRECLAIM_SOURCE_FILES}))
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -1415,6 +1432,80 @@ def _managed_revision(manifest, previous):
     return revision["current_sha256"]
 
 
+def _preclaim_workflow_contract(doc):
+    # No arbitrary inputs or additional job, secret, action, command/tool or
+    # artifact path. A source pass is not an assertion of server-side RBAC.
+    gate = ("github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && "
+            "github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && "
+            "github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && "
+            "github.run_attempt == 1")
+    aliases = {**PRODUCTION_HOST_SECRET_MAP, **PROMOTE_IDENTITY_SECRET_MAP}
+    expected = {
+        "name": "RC6 #322 retired history preclaim observation",
+        "on": {"workflow_dispatch": {}},
+        "permissions": {"contents": "read", "actions": "read"},
+        "concurrency": {"group": "rc6-retired-history-preclaim-readonly", "cancel-in-progress": False},
+        "jobs": {"observe": {
+            "name": "Observe exact predecessor metadata only",
+            "if": "${{ " + gate + " }}",
+            "environment": "production", "runs-on": "ubuntu-24.04", "timeout-minutes": 12,
+            "steps": [
+                {"name": "Checkout exact reviewed main",
+                 "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+                 "timeout-minutes": 3,
+                 "with": {"ref": "${{ github.sha }}", "fetch-depth": 1, "persist-credentials": False}},
+                {"name": "Authenticate exact failed Promote receipt before host credentials",
+                 "shell": "bash", "timeout-minutes": 3,
+                 "env": {"GITHUB_TOKEN": "${{ github.token }}"},
+                 "run": "set -Eeuo pipefail\npython3 -B -m scripts.rc6_retired_history_preclaim --verify-failure\n"},
+                {"name": "Observe fixed predecessor inventory via strict read-only transport",
+                 "shell": "bash", "timeout-minutes": 3,
+                 "env": {key: "${{ secrets." + alias + " }}" for key, alias in aliases.items()},
+                 "run": "set -Eeuo pipefail\npython3 -B -m scripts.rc6_retired_history_preclaim\n"},
+                {"name": "Preserve typed observation only", "if": "always()",
+                 "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                 "timeout-minutes": 2,
+                 "with": {"name": "rc6-retired-history-preclaim-${{ github.run_id }}-${{ github.run_attempt }}",
+                          "path": "${{ runner.temp }}/rc6-retired-history-preclaim.json",
+                          "if-no-files-found": "error", "retention-days": 7}},
+            ]}},
+    }
+    require(_digest_rows(doc) == _digest_rows(expected), "PRECLAIM_WORKFLOW_CONTRACT")
+
+
+def _preclaim_catalog_contract(root, manifest, *, managed):
+    if not managed:
+        require(PRECLAIM_REVISION not in manifest, "PRECLAIM_STAGE_DENIED")
+        return set()
+    row = manifest.get(PRECLAIM_REVISION)
+    require(type(row) is dict and _digest_rows(row) == PRECLAIM_REVISION_SHA256
+            and row.get("schema") == "rc6.github-managed-retired-history-preclaim-readonly-revision.v1"
+            and row.get("source_stage") == "CONFIGURED_MAIN" and row.get("provenance_mode") == MANAGED_MODE
+            and row.get("role") == PRECLAIM_ROLE and row.get("workflow") == f"{WORKFLOWS}/{PRECLAIM_NAME}"
+            and row.get("previous_managed_revision_sha256") == MANAGED_REVISION_SHA256
+            and row.get("previous_canary_test_sha256") ==
+                _managed_revision_row(manifest)["current_source_sha256"][ATTESTED_KEY_HOSTED_TEST]
+            and row.get("failed_promote_run_id") == 52596782086 and row.get("failed_promote_run_attempt") == 1
+            and row.get("failed_promote_artifact_id") == 18177421085
+            and row.get("failed_promote_zip_sha256") == "ca095eb69d9ec6158c8ea5cc8257934c35cbb093333d43f5d1a0b3738fb9d188"
+            and row.get("failed_promote_receipt_sha256") == "c4af84c955a6f1f1d186f3e45521a2c11b4769181f6fb29a1839661c982233a9"
+            and row.get("failed_promote_claim_absence_prepost") is True
+            and row.get("predecessor_run_id") == 51943299218 and row.get("predecessor_artifact_id") == 17910712129
+            and row.get("metadata_observation_only") is True
+            and row.get("retire_before_final_product_promote") is True
+            and row.get("distinct_dispatch_uniqueness") == "OPERATOR_LEDGER_ONLY"
+            and all(row.get(k) is False for k in ("automatic_go", "release_authority", "artifact_admission",
+                        "mutation_authority", "runtime_authority", "deletion_authority", "server_enforced_read_only"))
+            and set(row.get("files_sha256", {})) == set(PRECLAIM_SOURCE_FILES)
+            and PRECLAIM_NAME not in set(manifest["operating_workflows"]) | set(manifest["workflow_catalog"]),
+            "PRECLAIM_REVISION_INVALID")
+    _preclaim_workflow_contract(_yaml(root / WORKFLOWS / PRECLAIM_NAME))
+    require(all((root / path).is_file() and not (root / path).is_symlink()
+                and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                for path, sha in row["files_sha256"].items()), "PRECLAIM_SOURCE_BYTES_DRIFT")
+    return {PRECLAIM_NAME}
+
+
 def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False):
     require((stage == "SOURCE_BRIDGE_HOLD" and ref is None and not managed)
             or (managed and stage == "CONFIGURED_MAIN" and ref == "main"), "COMPACT_ACTIVATION_NOT_ADMITTED")
@@ -1680,7 +1771,8 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 for path, sha in provider_elf_pins.items()), "PROVIDER_ELF_SOURCE_BYTES_DRIFT")
     require(not set(ATTESTED_KEY_CATALOG) & (set(current) | set(catalog) | set(manifest["operating_workflows"])),
             "ATTESTED_KEY_SUCCESSOR_INVALID")
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG),
+    preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed)
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names,
             "CATALOG_EXACT_MISMATCH")
     _attested_key_workflow_contract(root)
     attested_pins = dict(attested["files_sha256"])
@@ -1745,6 +1837,9 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             require(managed_row["previous_source_sha256"] == {path: hosted_pins[path] for path in paths},
                     "MANAGED_REVISION_PREVIOUS_SOURCE_PIN")
             hosted_pins.update(managed_row["current_source_sha256"])
+            # The old canary test pin is preserved in the reviewed revision;
+            # only this new exact fixture/catalog successor changes its bytes.
+            hosted_pins[ATTESTED_KEY_HOSTED_TEST] = manifest[PRECLAIM_REVISION]["files_sha256"][ATTESTED_KEY_HOSTED_TEST]
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")

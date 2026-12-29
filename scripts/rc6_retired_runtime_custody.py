@@ -4,6 +4,7 @@ An operator-authorized permanent retirement does not assert the old analysis
 completed. Hash the fenced historical byte inventory without changing it.
 """
 from hashlib import sha256
+import errno
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,52 @@ MAX_ENTRIES = 8192
 MAX_SECONDS = 90
 _ARTIFACT_NAMES = ("dynamic-shadow", "dynamic-shadow-deferred",
                    "dynamic-shadow-deferred-archive", "dynamic-shadow-deferred-incomplete")
+_FIXED_INVENTORY_REASONS = frozenset({
+    "RETIRED_HISTORY_DIRECTORY_INVALID", "RETIRED_HISTORY_PARENT_MISSING",
+    "RETIRED_HISTORY_DEPTH", "RETIRED_HISTORY_CHANGED", "RETIRED_HISTORY_PATH_INVALID",
+    "RETIRED_HISTORY_BUDGET",
+})
+_BUDGET_DIMENSIONS = frozenset({"DIRECTORY_ENTRIES", "TOTAL_ENTRIES", "TOTAL_BYTES", "DEADLINE_SECONDS"})
+_IO_REASONS = {
+    errno.EACCES: "RETIRED_HISTORY_ACCESS_DENIED",
+    errno.EPERM: "RETIRED_HISTORY_ACCESS_DENIED",
+    errno.ENOENT: "RETIRED_HISTORY_ENTRY_MISSING",
+    errno.ENOTDIR: "RETIRED_HISTORY_DIRECTORY_INVALID",
+    errno.ELOOP: "RETIRED_HISTORY_PATH_INVALID",
+    errno.ESTALE: "RETIRED_HISTORY_STALE_FILE_HANDLE",
+}
+
+
+class InventoryBudgetError(ValueError):
+    """Keep the historical fixed exception code; retain a typed bound separately."""
+
+    def __init__(self, dimension, observed, limit):
+        super().__init__("RETIRED_HISTORY_BUDGET")
+        self.dimension = dimension
+        self.observed = observed
+        self.limit = limit
+
+
+def inventory_failure_detail(exc):
+    """Return allowlisted public diagnostics only; never exception text or paths."""
+    result = {"schema": "rc6.retired-history-inventory-failure.v1"}
+    if type(exc) is InventoryBudgetError:
+        result["reason"] = "RETIRED_HISTORY_BUDGET"
+        if (type(exc.dimension) is str and exc.dimension in _BUDGET_DIMENSIONS
+                and type(exc.limit) is int and exc.limit >= 0
+                and (exc.dimension == "DEADLINE_SECONDS" and exc.observed is None
+                     or exc.dimension != "DEADLINE_SECONDS" and type(exc.observed) is int
+                     and exc.observed > exc.limit)):
+            result.update(dimension=exc.dimension, observed=exc.observed, limit=exc.limit)
+    elif isinstance(exc, OSError):
+        result["reason"] = (_IO_REASONS.get(exc.errno, "RETIRED_HISTORY_IO_ERROR")
+                            if type(exc.errno) is int else "RETIRED_HISTORY_IO_ERROR")
+    elif (type(exc) is ValueError and len(exc.args) == 1 and type(exc.args[0]) is str
+          and exc.args[0] in _FIXED_INVENTORY_REASONS):
+        result["reason"] = exc.args[0]
+    else:
+        result["reason"] = "RETIRED_HISTORY_VALUE_ERROR"
+    return result
 
 
 def _identity(info):
@@ -52,7 +99,7 @@ def inventory(database, *, hash_bytes=True, clock=time.monotonic,
             for item in found:
                 result.append(Path(item.path))
                 if len(result) > max_entries:
-                    raise ValueError("RETIRED_HISTORY_BUDGET")
+                    raise InventoryBudgetError("DIRECTORY_ENTRIES", len(result), max_entries)
             return sorted(result)
 
     roots = []
@@ -70,8 +117,12 @@ def inventory(database, *, hash_bytes=True, clock=time.monotonic,
     deadline = clock() + MAX_SECONDS
 
     def check_budget():
-        if clock() >= deadline or entries > max_entries or total > max_bytes:
-            raise ValueError("RETIRED_HISTORY_BUDGET")
+        if clock() >= deadline:
+            raise InventoryBudgetError("DEADLINE_SECONDS", None, MAX_SECONDS)
+        if entries > max_entries:
+            raise InventoryBudgetError("TOTAL_ENTRIES", entries, max_entries)
+        if total > max_bytes:
+            raise InventoryBudgetError("TOTAL_BYTES", total, max_bytes)
 
     def visit(path, *, depth=0, optional=False):
         nonlocal files, entries, total
