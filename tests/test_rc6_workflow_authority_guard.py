@@ -173,6 +173,49 @@ def test_managed_retired_runtime_window_revision_rejected_in_hold(repo):
     check_red(repo, "MANAGED_RETIRED_RUNTIME_WINDOW_STAGE_DENIED")
 
 
+def test_managed_suspended_runtime_transition_pin_cannot_be_bypassed(monkeypatch):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    monkeypatch.setattr(guard, "MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION_SHA256", "0"*64)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="MANAGED_SUSPENDED_RUNTIME_TRANSITION_SOURCE_REVISION_INVALID"):
+        guard.verify(ROOT)
+
+
+def test_managed_suspended_runtime_transition_is_mandatory(monkeypatch):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    path = ROOT / "ops/policy/retired-workflows.json"
+    original_read_text = Path.read_text
+
+    def without_successor(self, *args, **kwargs):
+        source = original_read_text(self, *args, **kwargs)
+        if self == path:
+            source = json.loads(source)
+            source.pop(guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION)
+            return json.dumps(source)
+        return source
+
+    monkeypatch.setattr(Path, "read_text", without_successor)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="MANAGED_SUSPENDED_RUNTIME_TRANSITION_SOURCE_REVISION_INVALID"):
+        guard.verify(ROOT)
+
+
+def test_managed_suspended_runtime_transition_revision_rejected_in_hold(repo):
+    current = json.loads((ROOT / "ops/policy/retired-workflows.json").read_text())
+    if guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION not in current:
+        assert guard.verify(repo)["automatic_go"] is False
+        return
+    path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(path.read_text())
+    manifest[guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION] = current[guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION]
+    path.write_text(json.dumps(manifest))
+    check_red(repo, "MANAGED_SUSPENDED_RUNTIME_TRANSITION_STAGE_DENIED")
+
+
 def test_pinned_hold_fixture_keeps_historical_stage(repo):
     for path, (size, sha) in _HOLD_FILES.items():
         data = (repo / path).read_bytes()

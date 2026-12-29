@@ -3615,5 +3615,25 @@
     "runtime_authority": false,
     "universal_sql_authority": false,
     "same_document_runtime_authority": false
+  },
+  "github_managed_suspended_runtime_transition_revision_20261229": {
+    "schema": "rc6.github-managed-suspended-runtime-transition-source-revision.v1",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "previous_retired_runtime_window_revision_sha256": "dc04771face0d3807df39dbcd8d4ce7d94ca098c972cae4a5cd4ec4a48b204b8",
+    "prior_files_sha256": {
+      "scripts/porota_rootless_host.py": "c7c10da619fa08702254328a4b91b2ee57b2007b82c422532b58c3861762f1bc"
+    },
+    "current_files_sha256": {
+      "scripts/porota_rootless_host.py": "222dda7bc0436c960f6bb215cceae7e05474facf70d33ad392f7043fdc9df492"
+    },
+    "operator_checkpoint_comment_id": 8190280451,
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "artifact_admission": false,
+    "runtime_authority": false,
+    "universal_sql_authority": false,
+    "same_document_runtime_authority": false
   }
 }

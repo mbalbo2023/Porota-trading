@@ -136,14 +136,6 @@ def paper_only_runtime(document):
     return False
 
 
-def require_retired_runtime_closed_transition(document):
-    """Pure market-phase guard; the caller holds the exclusive deploy lock."""
-    if not paper_only_runtime(document):
-        from co_market_sessions_hf6 import byma_paper_spot_phase
-        require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
-                "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED")
-
-
 def runtime_roles(document):
     if paper_only_runtime(document):
         return ROLES
@@ -699,7 +691,7 @@ def install_scheduler_launcher(identity, plan):
 
 @contextmanager
 def deploy_owner_lock(identity, *, wait_seconds, admission):
-    """Do not admit new readers while a closed-window v2 deploy drains.
+    """Do not admit new readers while an authorized v2 deploy drains.
 
     The initial v1 upgrade still needs a natural EX acquisition. The advisory
     admission gate never replaces the real main lock or deferred/EXIT guards.
@@ -1911,6 +1903,16 @@ print(json.dumps(receipt))
 '''
 
 
+OPERATOR_PAUSE_PROBE = """import json
+from datetime import datetime, timezone
+from rc6_paper_admission_gate import operator_pause_reason
+from scripts.rc6_operator_paper_rearm import trusted_operator_pause
+now = datetime.now(timezone.utc)
+proof = trusted_operator_pause(now=now, context='runtime')
+print(json.dumps({'pause': proof, 'gate': operator_pause_reason(now)}))
+"""
+
+
 RUNTIME_PROBE = '''import json,os,sqlite3
 if os.getenv('POROTA_RC6_MARKET_PROVIDER')!='IOL_REST':
     raise SystemExit(21)
@@ -2024,13 +2026,51 @@ class Host:
         finally:
             os.close(probe)
 
-    def exit_handoff(self, current, before, *, same_iol, predecessor, **options):
+    def read_operator_pause(self):
+        from scripts.rc6_operator_paper_rearm import trusted_operator_pause
+        return trusted_operator_pause(now=datetime.now(timezone.utc),
+                                      context="rootless_host", directory=self.identity.operator)
+
+    def transition_pause(self, lock_fd, *, expected=None, required=False):
+        """Read-only, host-custody proof under the actual exclusive deploy lock.
+
+        A market clock, a missing/invalid intent or a conversation statement is
+        not proof of suspension. Persistent PAUSE is release-independent consent
+        provenance; require the same exact bytes throughout a physical handoff.
+        """
+        self.retirement_lock_held(lock_fd)
+        observed = self.read_operator_pause()
+        if expected is not None:
+            require(observed == expected, "PAPER_TRANSITION_PAUSE_CHANGED")
+        elif required:
+            require(observed is not None, "PAPER_TRANSITION_PAUSE_UNVERIFIED")
+        return observed
+
+    def observe_transition_pause(self, document, proof):
+        """Confirm the exact mounted intent and effective entry gate in the owner."""
+        require(document and "observer" in document["roles"],
+                "PAPER_TRANSITION_GATE_UNVERIFIED")
+        state = self.check_role(document, "observer")["State"]
+        if (state.get("Running") is False and state.get("Restarting") is False
+                and state.get("Pid") == 0):
+            return "OBSERVER_STOPPED"
+        require(state.get("Running") is True and state.get("Restarting") is False,
+                "PAPER_TRANSITION_GATE_UNVERIFIED")
+        report = self.docker.json("container", "exec", document["roles"]["observer"],
+                                  "python", "-B", "-c", OPERATOR_PAUSE_PROBE, timeout=10)
+        require(type(report) is dict and report.get("pause") == proof and
+                report.get("gate") == "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM",
+                "PAPER_TRANSITION_GATE_UNVERIFIED")
+        return "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM"
+
+    def exit_handoff(self, current, before, *, same_iol, predecessor,
+                     force_reservation=False, **options):
         active = self.observer_owns_exit(current)
         if predecessor is not None:
             # Both phases take a fresh observation. Stopping during image
             # load must not make an open native ledger invisible at cutover.
             predecessor.stopped_host = None if active else self
-        elif not active:
+        elif not active and not force_reservation:
             return nullcontext()
         return paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol,
                                   predecessor=predecessor, **options)
@@ -2062,7 +2102,8 @@ class Host:
         return {**{k: current[k] for k in ("source_sha", "source_tree", "image_id", "release_manifest_sha256")},
                 "scope": "EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY"}
 
-    def retired_history_preflight(self, current, lock_fd, *, initial_migration_retry=False):
+    def retired_history_preflight(self, current, lock_fd, *, initial_migration_retry=False,
+                                  pause=None):
         from scripts.rc6_retired_runtime_custody import inventory
         self.retirement_lock_held(lock_fd)
         # No interrupted, uncommitted historical mutation is silently erased.
@@ -2088,7 +2129,7 @@ class Host:
                         previous.get("inventory") == observed, "RETIRED_HISTORY_CHANGED")
                 self.receipt["retired_runtime_history"] = previous
             else:
-                require_retired_runtime_closed_transition(current)
+                self.transition_pause(lock_fd, expected=pause, required=True)
                 require(current["source_sha"] != self.receipt["source_sha"] and
                         current["source_tree"] != self.receipt["source_tree"],
                         "RETIRED_RUNTIME_NEW_RELEASE_REQUIRED")
@@ -2098,11 +2139,11 @@ class Host:
         except (OSError, ValueError) as exc:
             raise Hold("RETIRED_HISTORY_INVENTORY_UNVERIFIED") from exc
 
-    def index_transition_fence(self, current, lock_fd):
-        self.retirement_lock_held(lock_fd)
-        from co_market_sessions_hf6 import byma_paper_spot_phase
-        require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
-                "RC6_INDEX_DEPLOY_CLOSED_WINDOW_REQUIRED")
+    def index_transition_fence(self, current, lock_fd, pause):
+        # The index migrator holds its own SQLite EXCLUSIVE lock; do not open
+        # a second database connection here. The physical inventory, restart
+        # fence and exact persistent PAUSE are independent conditions.
+        self.transition_pause(lock_fd, expected=pause, required=True)
         documents = [document for document in (current, self.receipt) if document]
         known = {cid for document in documents for cid in document["roles"].values()}
         observed = set(self.docker.call("container", "ls", "--all", "--quiet", "--no-trunc").splitlines())
@@ -2452,16 +2493,20 @@ class Host:
         }
         private_dir(self.identity.state)
         wait_seconds = DEPLOY_LOCK_WAIT_SECONDS if transition is None else 0
-        # Advisory only: a known v2 launcher can honor writer intent, and
-        # PREOPEN/OPEN must not suppress new source jobs for this drain. The
-        # authoritative deferred and EXIT checks remain under the main EX lock.
+        # Advisory only: a known v2 launcher can honor writer intent once
+        # explicit PAUSE is observed (or an ordinary modern CLOSED deploy).
+        # No in-market source-job drain without independently trusted PAUSE.
+        # Authoritative suspension, custody and EXIT checks remain under EX.
         admission = False
         if transition is None and (self.identity.state / "current.json").exists():
             from co_market_sessions_hf6 import byma_paper_spot_phase
             try:
                 seen_launcher, _ = scheduler_launcher_plan(self.identity)
+                seen_current = decode(read_regular(self.identity.state / "current.json"))
                 admission = (seen_launcher["sha256"] == seen_launcher["expected_sha256"]
-                             and byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED")
+                             and (self.read_operator_pause() is not None or
+                                  paper_only_runtime(seen_current) and
+                                  byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED"))
             except Hold:
                 pass  # No writer intent without verified launcher custody.
         with deploy_owner_lock(self.identity, wait_seconds=wait_seconds, admission=admission) as deploy_lock_fd:
@@ -2493,12 +2538,58 @@ class Host:
             if transition is not None:
                 self.receipt["migration_pending"] = True
             initial_migration_retry = False
+            self.receipt["phase"] = "RETIRED_HISTORY_PREFLIGHT"
+            legacy_transition = bool(current and not paper_only_runtime(current))
+            pause = self.transition_pause(deploy_lock_fd, required=legacy_transition)
+            if pause is not None:
+                self.receipt["operator_pause"] = {"intent": pause}
+                if current and current["roles"]:
+                    self.receipt["operator_pause"]["predecessor_gate"] = (
+                        self.observe_transition_pause(current, pause))
+            from scripts.rc6_sqlite_index_deploy import (IndexDeployHold, preflight as index_preflight,
+                                                         perform as index_perform)
+
+            def checked_index(operation, *args, **kwargs):
+                try:
+                    return operation(*args, **kwargs)
+                except IndexDeployHold as exc:
+                    raise Hold(str(exc)) from exc
+                except (ValueError, sqlite3.Error, OSError) as exc:
+                    raise Hold("RC6_INDEX_DEPLOY_CONTRACT_UNVERIFIED") from exc
+
+            # Pure checks before any irreversible managed claim: exact PAPER/0
+            # ledger, historical custody, index drain and safe EXIT continuity.
+            # Reserve before any cleanup, release staging or runtime mutation.
+            before = database_snapshot(self.root / DB_RELATIVE)
+            self.receipt["database"] = before
+            index_prepared = None
             if managed_ci is not None:
-                # Reject a predictable, mutation-free window hold before consuming
-                # the exact tree. Never move resume_cleanup or runtime changes
-                # ahead of the irreversible claim; recheck before actual retirement.
+                if pause is not None:
+                    self.retired_history_preflight(current, deploy_lock_fd, pause=pause)
+                self.receipt["phase"] = "SQLITE_INDEX_PREFLIGHT"
+                index_prepared = checked_index(index_preflight, self.root / DB_RELATIVE, before)
+                self.receipt["sqlite_index_preflight"] = index_prepared
+                if index_prepared["state"] == "DRAIN_REQUIRED":
+                    pause = self.transition_pause(deploy_lock_fd, expected=pause, required=True)
+                    self.receipt.setdefault("operator_pause", {"intent": pause})
+                    self.receipt["operator_pause"]["predecessor_gate"] = (
+                        self.observe_transition_pause(current, pause))
+                if pause is not None:
+                    self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
+                    same_iol = current.get("market_provider") == "IOL_REST"
+                    if not same_iol:
+                        require_iol_cutover_flat(self.root / DB_RELATIVE)
+                    previous_owner = (NativeFundTransfer(self.identity, current,
+                                      {**self.receipt, "market_provider": "IOL_REST"})
+                                      if same_iol and current.get("source_sha") != source_sha
+                                      and current.get("source_tree") != source_tree
+                                      and current.get("attempt") != attempt else None)
+                    with self.exit_handoff(current, before, same_iol=same_iol,
+                                           predecessor=previous_owner, read_only=True,
+                                           force_reservation=True):
+                        pass
+                    self.transition_pause(deploy_lock_fd, expected=pause, required=True)
                 self.receipt["phase"] = "RETIRED_HISTORY_PREFLIGHT"
-                require_retired_runtime_closed_transition(current)
                 self.receipt["managed_promotion_claim"] = reserve_managed_promotion(
                     self.identity.state, release=release, raw_download=raw_download,
                     managed_ci=managed_ci, attempt=attempt, current=current)
@@ -2517,32 +2608,26 @@ class Host:
                 )
                 self.receipt["phase"] = "RETIRED_HISTORY_PREFLIGHT"
                 self.retired_history_preflight(current, deploy_lock_fd,
-                                               initial_migration_retry=initial_migration_retry)
+                                               initial_migration_retry=initial_migration_retry,
+                                               pause=pause)
                 if current.get("fi_admin_committed"):
                     self.receipt["fi_admin_committed"] = verify_committed_fi_admin(
                         self.root / DB_RELATIVE, current["fi_admin_committed"])
             directory = private_attempts_dir(self.identity) / attempt
             require(not directory.exists(), "ATTEMPT_EXISTS_READ_ONLY_RCA_REQUIRED")
             private_dir(directory)
-            before = database_snapshot(self.root / DB_RELATIVE)
-            self.receipt["database"] = before
-            from scripts.rc6_sqlite_index_deploy import (IndexDeployHold, preflight as index_preflight,
-                                                         perform as index_perform)
+            require(database_snapshot(self.root / DB_RELATIVE) == before, "DATABASE_CHANGED_IDENTITY")
             self.receipt["phase"] = "SQLITE_INDEX_PREFLIGHT"
-            def checked_index(operation, *args, **kwargs):
-                try:
-                    return operation(*args, **kwargs)
-                except IndexDeployHold as exc:
-                    raise Hold(str(exc)) from exc
-                except (ValueError, sqlite3.Error, OSError) as exc:
-                    raise Hold("RC6_INDEX_DEPLOY_CONTRACT_UNVERIFIED") from exc
-
-            index_prepared = checked_index(index_preflight, self.root / DB_RELATIVE, before)
+            if index_prepared is None:
+                index_prepared = checked_index(index_preflight, self.root / DB_RELATIVE, before)
             self.receipt["sqlite_index_preflight"] = index_prepared
             if index_prepared["state"] == "DRAIN_REQUIRED":
-                from co_market_sessions_hf6 import byma_paper_spot_phase
-                require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
-                        "RC6_INDEX_DEPLOY_CLOSED_WINDOW_REQUIRED")
+                prior_pause = pause
+                pause = self.transition_pause(deploy_lock_fd, expected=pause, required=True)
+                self.receipt.setdefault("operator_pause", {"intent": pause})
+                if current and prior_pause is None:
+                    self.receipt["operator_pause"]["predecessor_gate"] = (
+                        self.observe_transition_pause(current, pause))
             self.prepare_environment(directory, release)
             first_iol = (self.receipt.get("market_provider") == "IOL_REST" and
                          (current or {}).get("market_provider", "PPI") == "PPI")
@@ -2580,7 +2665,8 @@ class Host:
                         admin = FiAdminCancellation(self, predecessor, fi_admin)
                         self.receipt["fi_admin_cancellation"] = admin.receipt
                     with self.exit_handoff(current, before, same_iol=same_iol, read_only=True,
-                                           predecessor=predecessor, **({"fi_admin": admin} if admin else {})):
+                                           predecessor=predecessor, force_reservation=pause is not None,
+                                           **({"fi_admin": admin} if admin else {})):
                         pass
                 self.receipt["phase"] = "LOAD"
                 self.docker.call("image", "load", "--input", release_dir / "porota-predeploy-image.tar.gz", timeout=600)
@@ -2614,11 +2700,12 @@ class Host:
                 carried_by_state = {}
                 transfer_receipt = {}
                 if transition is None:
-                    self.retired_history_preflight(current, deploy_lock_fd)
+                    self.retired_history_preflight(current, deploy_lock_fd, pause=pause)
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
                     handoff = self.exit_handoff(current, before, same_iol=same_iol,
                                                 carried_by_state=carried_by_state, predecessor=predecessor,
                                                 transfer_receipt=transfer_receipt,
+                                                force_reservation=pause is not None,
                                                 **({"fi_admin": admin} if admin else {}))
                 with handoff as carried_funds:
                     if carried_funds is not None:
@@ -2629,8 +2716,13 @@ class Host:
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }
                     self.receipt["phase"] = "QUIESCE"
-                    if current:
-                        require_retired_runtime_closed_transition(current)
+                    if pause is not None or legacy_transition:
+                        self.transition_pause(deploy_lock_fd, expected=pause, required=True)
+                        if current:
+                            require(decode(read_regular(current_path)) == current,
+                                    "PAPER_TRANSITION_PREDECESSOR_CHANGED")
+                            if current["roles"]:
+                                self.observe_transition_pause(current, pause)
                     transitioned = True  # A partial stop is a mutation attempt.
                     if current:
                         current.update(state="NO_VERIFICADO", fix_forward_ready=False)
@@ -2671,7 +2763,7 @@ class Host:
                     write_json(journal, self.receipt)
 
                     def index_fence():
-                        self.index_transition_fence(current, deploy_lock_fd)
+                        self.index_transition_fence(current, deploy_lock_fd, pause)
                         if guard:
                             guard()
 
@@ -2683,6 +2775,8 @@ class Host:
                     require(checked_index(index_preflight, self.root / DB_RELATIVE, before)["state"] == "NOT_REQUIRED",
                             "RC6_INDEX_DEPLOY_SCHEMA_CHANGED_DURING_DRAIN")
                 self.receipt["phase"] = "START"
+                if pause is not None:
+                    self.transition_pause(deploy_lock_fd, expected=pause, required=True)
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)
                 for role in runtime_roles(self.receipt):
@@ -2694,6 +2788,12 @@ class Host:
                 self.receipt["phase"] = "POSTFLIGHT"
                 write_json(journal, self.receipt)
                 self.receipt["health"] = self.postflight(self.receipt, started, guard=guard)
+                if pause is not None:
+                    self.transition_pause(deploy_lock_fd, expected=pause, required=True)
+                    gate = self.observe_transition_pause(self.receipt, pause)
+                    require(gate == "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM",
+                            "PAPER_TRANSITION_GATE_UNVERIFIED")
+                    self.receipt["operator_pause"]["successor_gate"] = gate
                 self.receipt["health"]["retired_history_unchanged"] = self.confirm_retired_history(deploy_lock_fd)
                 if guard:
                     guard()
@@ -2725,6 +2825,8 @@ class Host:
                 physical_evidence = {"startup_verified": True,
                                      "data_free_bytes": shutil.disk_usage(self.root / "data").free,
                                      "docker_free_bytes": shutil.disk_usage(self.identity.store).free}
+                if pause is not None:
+                    self.transition_pause(deploy_lock_fd, expected=pause, required=True)
                 publish_release_marker(self.root, release, validated=True, manifest=manifest, download=download,
                                        provider=provider, physical_evidence=physical_evidence)
                 phases["physical_installation"].update(state="DESPLEGADO", observed_at=datetime.now(timezone.utc).isoformat())
