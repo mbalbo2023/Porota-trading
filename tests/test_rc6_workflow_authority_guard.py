@@ -183,6 +183,24 @@ def test_managed_suspended_runtime_transition_pin_cannot_be_bypassed(monkeypatch
         guard.verify(ROOT)
 
 
+@pytest.mark.parametrize("path", guard.MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES[1:])
+def test_managed_suspended_runtime_transition_dependency_is_pinned(monkeypatch, path):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    target = ROOT / path
+    observed = Path.read_bytes
+
+    def tampered(self):
+        data = observed(self)
+        return data + b"\n# unreviewed source drift" if self == target else data
+
+    monkeypatch.setattr(Path, "read_bytes", tampered)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT"):
+        guard.verify(ROOT)
+
+
 def test_managed_suspended_runtime_transition_is_mandatory(monkeypatch):
     evidence = guard.verify(ROOT)
     if evidence["stage"] != "CONFIGURED_MAIN":

@@ -2027,9 +2027,14 @@ class Host:
             os.close(probe)
 
     def read_operator_pause(self):
-        from scripts.rc6_operator_paper_rearm import trusted_operator_pause
-        return trusted_operator_pause(now=datetime.now(timezone.utc),
-                                      context="rootless_host", directory=self.identity.operator)
+        from scripts.rc6_operator_intent_read_contract import trusted_rootless_pause
+        try:
+            identity = Identity.current()
+            require(identity == self.identity, "OPERATOR_ROOTLESS_CANONICAL_PATH_REQUIRED")
+            return trusted_rootless_pause(now=datetime.now(timezone.utc), home=identity.home,
+                                          directory=identity.operator)
+        except Hold:
+            return None
 
     def transition_pause(self, lock_fd, *, expected=None, required=False):
         """Read-only, host-custody proof under the actual exclusive deploy lock.
@@ -2494,9 +2499,9 @@ class Host:
         private_dir(self.identity.state)
         wait_seconds = DEPLOY_LOCK_WAIT_SECONDS if transition is None else 0
         # Advisory only: a known v2 launcher can honor writer intent once
-        # explicit PAUSE is observed (or an ordinary modern CLOSED deploy).
-        # No in-market source-job drain without independently trusted PAUSE.
-        # Authoritative suspension, custody and EXIT checks remain under EX.
+        # explicit PAUSE is observed (or a non-managed modern CLOSED deploy).
+        # Canonical managed promotions require PAUSE at every market phase;
+        # authoritative suspension, custody and EXIT checks remain under EX.
         admission = False
         if transition is None and (self.identity.state / "current.json").exists():
             from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -2505,7 +2510,7 @@ class Host:
                 seen_current = decode(read_regular(self.identity.state / "current.json"))
                 admission = (seen_launcher["sha256"] == seen_launcher["expected_sha256"]
                              and (self.read_operator_pause() is not None or
-                                  paper_only_runtime(seen_current) and
+                                  managed_ci is None and paper_only_runtime(seen_current) and
                                   byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED"))
             except Hold:
                 pass  # No writer intent without verified launcher custody.
@@ -2539,8 +2544,11 @@ class Host:
                 self.receipt["migration_pending"] = True
             initial_migration_retry = False
             self.receipt["phase"] = "RETIRED_HISTORY_PREFLIGHT"
-            legacy_transition = bool(current and not paper_only_runtime(current))
-            pause = self.transition_pause(deploy_lock_fd, required=legacy_transition)
+            # Canonical managed promotions are deliberately suspension-only.
+            # This also covers a modern no-drain predecessor: an ACTIVE or
+            # missing intent cannot bypass the gate by changing topology.
+            pause_required = managed_ci is not None or bool(current and not paper_only_runtime(current))
+            pause = self.transition_pause(deploy_lock_fd, required=pause_required)
             if pause is not None:
                 self.receipt["operator_pause"] = {"intent": pause}
                 if current and current["roles"]:
@@ -2716,7 +2724,7 @@ class Host:
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }
                     self.receipt["phase"] = "QUIESCE"
-                    if pause is not None or legacy_transition:
+                    if pause is not None or pause_required:
                         self.transition_pause(deploy_lock_fd, expected=pause, required=True)
                         if current:
                             require(decode(read_regular(current_path)) == current,

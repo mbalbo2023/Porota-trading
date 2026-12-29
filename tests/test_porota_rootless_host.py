@@ -1948,12 +1948,9 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertEqual(result["state"], "VALIDADO_RUNTIME")
         self.assertEqual(result["deployment_phases"]["physical_installation"]["state"], "DESPLEGADO")
 
-    def test_managed_modern_paper_only_open_window_keeps_normal_claim_order(self):
+    def modern_paper_predecessor(self, manager):
         from scripts.rc6_retired_runtime_custody import inventory
 
-        self.managed_deploy_fixture()
-        manager = self.manager(previous=True)
-        self.pause = None
         current = self.identity.state / "current.json"
         previous = json.loads(current.read_text())
         previous["runtime_topology"] = host.PAPER_RUNTIME_TOPOLOGY
@@ -1963,6 +1960,74 @@ class DeploymentFailureTests(unittest.TestCase):
         for role, cid in previous["roles"].items():
             manager.docker.containers[cid]["HostConfig"].update(
                 Init=True, Memory=0, NanoCpus=0, CpuShares=host.CPU_SHARES[role])
+        return current
+
+    def managed_modern_pause_hold(self, phase, *, active=False):
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        self.pause = None
+        current = self.modern_paper_predecessor(manager)
+        before = current.read_bytes()
+        marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
+        marker.parent.mkdir()
+        marker.write_text('{"validation_status":"VALIDADO_RUNTIME"}\n')
+        if active:
+            # Exercise actual protected-custody reader, not an asserted status.
+            self.pause_probe.stop()
+            identity_probe = patch.object(host.Identity, "current", return_value=self.identity)
+            identity_probe.start()
+            self.addCleanup(identity_probe.stop)
+            host.private_dir(self.identity.operator)
+            host.write_json(self.identity.operator / "paper-rearm-v1.json", {
+                "schema": "RC6_OPERATOR_PAPER_INTENT_V2", "status": "PAPER_REARM_AUTHORIZED",
+                "candidate_sha": "a"*40, "candidate_tree_sha": "b"*40,
+                "image_id": "sha256:" + "c"*64, "operator_comment_id": 1,
+                "operator_github_login": "mbalbo2023", "rearm_run_id": 2,
+                "deploy_run_id": 3, "deploy_run_attempt": 1, "runtime_validation_run_id": 4,
+                "issued_at_ar": "2026-10-29T09:00:00-03:00", "paper_mode": "PRODUCTION_PAPER",
+                "real_orders_sent": 0, "real_order_routes": "NOT_CALLED", "ppi_watch_untouched": True,
+            })
+            from scripts.rc6_operator_intent_read_contract import (
+                _strict_object, _validated_intent, private_directory, private_read, TZ)
+            # Independently assert that protected custody and the ACTIVE schema
+            # are valid, not rejected because of an unrelated fixture defect.
+            raw = private_read(private_directory(self.identity.operator, create=False) / "paper-rearm-v1.json")
+            from datetime import datetime
+            self.assertEqual(_validated_intent(_strict_object(raw), datetime.now(TZ)),
+                             "PAPER_REARM_AUTHORIZED")
+            self.assertIsNone(manager.read_operator_pause())
+        from scripts.rc6_sqlite_index_deploy import preflight as index_preflight
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value=phase), patch.object(
+                manager, "resume_cleanup", wraps=manager.resume_cleanup) as cleanup, patch(
+                "scripts.rc6_sqlite_index_deploy.preflight", wraps=index_preflight) as index:
+            with self.assertRaisesRegex(host.Hold, "PAPER_TRANSITION_PAUSE_UNVERIFIED"):
+                manager.deploy(self.root, SHA, TREE, "31-1")
+            cleanup.assert_not_called()
+            index.assert_not_called()
+        self.assertFalse((self.identity.state / "consumed-promotions").exists())
+        self.assertNotIn("managed_promotion_claim", manager.receipt)
+        self.assertFalse(manager.receipt["scheduler_admission"]["writer_intent"])
+        self.assertEqual(current.read_bytes(), before)
+        self.assertEqual(marker.read_text(), '{"validation_status":"VALIDADO_RUNTIME"}\n')
+        self.assertTrue(manager.docker.containers["3"*64]["State"]["Running"])
+        self.assertNotIn(("image", "load"), [call[:2] for call in manager.docker.calls])
+
+    def test_managed_modern_missing_pause_open_held_before_claim(self):
+        self.managed_modern_pause_hold("OPEN")
+
+    def test_managed_modern_missing_pause_preopen_held_before_claim(self):
+        self.managed_modern_pause_hold("PREOPEN")
+
+    def test_managed_modern_missing_pause_closed_held_before_claim(self):
+        self.managed_modern_pause_hold("CLOSED")
+
+    def test_managed_modern_active_intent_held_before_claim(self):
+        self.managed_modern_pause_hold("OPEN", active=True)
+
+    def test_managed_modern_paused_open_keeps_safe_claim_order(self):
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        self.modern_paper_predecessor(manager)
         claim = self.identity.state / "consumed-promotions" / (TREE + ".json")
         original_cleanup = manager.resume_cleanup
         observed = []
@@ -1976,6 +2041,21 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertEqual(set(observed), {"RESERVED_NO_REUSE"})
         self.assertEqual(result["runtime_topology"], host.PAPER_RUNTIME_TOPOLOGY)
         self.assertEqual(result["state"], "VALIDADO_RUNTIME")
+        self.assertEqual(result["operator_pause"]["intent"], self.pause)
+        self.assertEqual(result["operator_pause"]["predecessor_gate"], "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM")
+        self.assertEqual(result["operator_pause"]["successor_gate"], "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM")
+
+    def test_nonmanaged_modern_unpaused_open_preserves_existing_handoff(self):
+        manager = self.manager(previous=True)
+        self.pause = None
+        self.modern_paper_predecessor(manager)
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value="OPEN"):
+            result = manager.deploy(self.root, SHA, TREE, "next")
+        self.assertEqual(result["state"], "VALIDADO_RUNTIME")
+        self.assertEqual(result["runtime_topology"], host.PAPER_RUNTIME_TOPOLOGY)
+        self.assertNotIn("operator_pause", result)
+        self.assertFalse(result["scheduler_admission"]["writer_intent"])
+        self.assertFalse((self.identity.state / "consumed-promotions").exists())
 
     def test_managed_pause_drift_at_quiesce_preserves_verified_predecessor(self):
         self.managed_deploy_fixture()
@@ -2096,10 +2176,11 @@ class DeploymentFailureTests(unittest.TestCase):
             manager.docker.containers[cid]["HostConfig"].update(
                 Init=True, Memory=0, NanoCpus=0, CpuShares=host.CPU_SHARES[role])
         with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value="OPEN"), patch(
-                "scripts.rc6_sqlite_index_deploy.preflight", return_value={"state": "DRAIN_REQUIRED"}), patch(
+                "scripts.rc6_sqlite_index_deploy.preflight", return_value={"state": "DRAIN_REQUIRED"}) as preflight, patch(
                 "scripts.rc6_sqlite_index_deploy.perform") as perform:
             with self.assertRaisesRegex(host.Hold, "PAPER_TRANSITION_PAUSE_UNVERIFIED"):
                 manager.deploy(self.root, SHA, TREE, "31-1")
+            preflight.assert_not_called()  # Suspension precedes even index classification.
             perform.assert_not_called()
         self.assertFalse((self.identity.state / "consumed-promotions").exists())
         self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])

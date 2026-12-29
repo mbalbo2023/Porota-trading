@@ -294,7 +294,19 @@ MANAGED_RETIRED_RUNTIME_WINDOW_PATH = "scripts/porota_rootless_host.py"
 # Preserve the failed-promotion window successor as evidence. The next source-only
 # revision permits a verified suspended transition, not promotion or runtime authority.
 MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION = "github_managed_suspended_runtime_transition_revision_20261229"
-MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION_SHA256 = "1b24452aa7387bc98dc2dafd74034c0e62c06ea25cdcd1be945f1dbe03e3d1a1"
+MANAGED_SUSPENDED_RUNTIME_TRANSITION_REVISION_SHA256 = "a918736cdc9c0a647d4f43ec93e65db01318df2015b560d8086d00720b18d8e5"
+MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES = (
+    "scripts/porota_rootless_host.py",
+    "scripts/rc6_operator_intent_read_contract.py",
+    "scripts/rc6_operator_paper_rearm.py",
+    "scripts/porota_operator_intent.py",
+    "scripts/porota_actions_intent.py",
+)
+MANAGED_SUSPENDED_RUNTIME_TRANSITION_UNPINNED_PRIOR = {
+    "scripts/rc6_operator_paper_rearm.py": "6f45e7d4655f8237f0b2903173cf86c48d6f90af9781695e3b5f6115ad133f76",
+    "scripts/porota_operator_intent.py": "c16fa960639a6eb5dc6890462c9236841ad7dab31e1f53e1711de15dae328cb9",
+    "scripts/porota_actions_intent.py": "fc66cd1593ad21664d837dc84618c69939a577438850cb73f4ad666239cd46be",
+}
 MANAGED_SAME_DOCUMENT_PRIOR = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py')
 MANAGED_SAME_DOCUMENT_FILES = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/rc6_trader_same_cut_position_render.py', 'tests/test_rc6_trader_same_cut_position_render.py', 'scripts/rc6_trader_same_cut_source.py', 'tests/test_rc6_trader_same_cut_source.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py', 'scripts/porota_rootless_host.py', 'scripts/rc6_trader_same_cut_family_render.py', 'scripts/rc6_trader_same_cut_scalping_render.py', 'scripts/rc6_trader_same_cut_fixed_income_render.py', 'tests/test_rc6_trader_same_cut_family_render.py', 'tests/test_rc6_trader_same_cut_scalping_render.py', 'tests/test_rc6_trader_same_cut_fixed_income_render.py', 'scripts/rc6_trader_same_cut_decision_render.py', 'tests/test_rc6_trader_same_cut_decision_render.py', 'scripts/rc6_telegram_ack_postflight.py', 'tests/test_rc6_telegram_ack_postflight.py')
 FAMILY_HISTORICAL_FIRST_PAGE_FILES = (
@@ -1549,7 +1561,8 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 and suspended_transition.get("previous_retired_runtime_window_revision_sha256") == MANAGED_RETIRED_RUNTIME_WINDOW_REVISION_SHA256
                 and suspended_transition.get("prior_files_sha256") == {
                     MANAGED_RETIRED_RUNTIME_WINDOW_PATH: bounded_pins[MANAGED_RETIRED_RUNTIME_WINDOW_PATH]}
-                and set(suspended_transition.get("current_files_sha256", {})) == {MANAGED_RETIRED_RUNTIME_WINDOW_PATH}
+                and set(suspended_transition.get("current_files_sha256", {})) == set(MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES)
+                and suspended_transition.get("prior_unpinned_files_sha256") == MANAGED_SUSPENDED_RUNTIME_TRANSITION_UNPINNED_PRIOR
                 and suspended_transition["current_files_sha256"] != suspended_transition["prior_files_sha256"]
                 and suspended_transition.get("operator_checkpoint_comment_id") == 8190280451
                 and all(suspended_transition.get(k) is False for k in ("automatic_go", "release_authority",
