@@ -136,6 +136,14 @@ def paper_only_runtime(document):
     return False
 
 
+def require_retired_runtime_closed_transition(document):
+    """Pure market-phase guard; the caller holds the exclusive deploy lock."""
+    if not paper_only_runtime(document):
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+        require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
+                "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED")
+
+
 def runtime_roles(document):
     if paper_only_runtime(document):
         return ROLES
@@ -2080,9 +2088,7 @@ class Host:
                         previous.get("inventory") == observed, "RETIRED_HISTORY_CHANGED")
                 self.receipt["retired_runtime_history"] = previous
             else:
-                from co_market_sessions_hf6 import byma_paper_spot_phase
-                require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
-                        "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED")
+                require_retired_runtime_closed_transition(current)
                 require(current["source_sha"] != self.receipt["source_sha"] and
                         current["source_tree"] != self.receipt["source_tree"],
                         "RETIRED_RUNTIME_NEW_RELEASE_REQUIRED")
@@ -2488,6 +2494,11 @@ class Host:
                 self.receipt["migration_pending"] = True
             initial_migration_retry = False
             if managed_ci is not None:
+                # Reject a predictable, mutation-free window hold before consuming
+                # the exact tree. Never move resume_cleanup or runtime changes
+                # ahead of the irreversible claim; recheck before actual retirement.
+                self.receipt["phase"] = "RETIRED_HISTORY_PREFLIGHT"
+                require_retired_runtime_closed_transition(current)
                 self.receipt["managed_promotion_claim"] = reserve_managed_promotion(
                     self.identity.state, release=release, raw_download=raw_download,
                     managed_ci=managed_ci, attempt=attempt, current=current)
@@ -2618,12 +2629,10 @@ class Host:
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }
                     self.receipt["phase"] = "QUIESCE"
+                    if current:
+                        require_retired_runtime_closed_transition(current)
                     transitioned = True  # A partial stop is a mutation attempt.
                     if current:
-                        if not paper_only_runtime(current):
-                            from co_market_sessions_hf6 import byma_paper_spot_phase
-                            require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
-                                    "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED")
                         current.update(state="NO_VERIFICADO", fix_forward_ready=False)
                         if admin is not None:
                             current["fi_admin_pending_custody"] = dict(admin.request)

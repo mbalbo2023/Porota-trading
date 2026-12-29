@@ -112,6 +112,37 @@ def test_deploy_product_head_distinct_from_source_and_known_match_stays_advisory
     assert observation["run_conclusion"] == "NOT_OBSERVED"
 
 
+@pytest.mark.parametrize("overrides,expected_code,expected_phase", [
+    ({}, "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED", "RETIRED_HISTORY_PREFLIGHT"),
+    ({"phase": "COMPLETE"}, "UNKNOWN", "COMPLETE"),
+    ({"failure_signature": "OTHER"}, "UNKNOWN", "RETIRED_HISTORY_PREFLIGHT"),
+    ({"transport_failure": "OTHER"}, "UNKNOWN", "RETIRED_HISTORY_PREFLIGHT"),
+    ({"state": "NO_VERIFICADO"}, "UNKNOWN", "RETIRED_HISTORY_PREFLIGHT"),
+])
+def test_retired_runtime_market_window_hold_is_typed_but_not_a_confirmed_rca(
+        overrides, expected_code, expected_phase):
+    data = args("deploy")
+    row = {"phase": "RETIRED_HISTORY_PREFLIGHT",
+           "failure_signature": "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED",
+           "deployment_phases": {"physical_installation": {"state": "NO_VERIFICADO"},
+                                 "initial_health": {"state": "NO_VERIFICADO"},
+                                 "integral_audit": {"state": "BLOQUEADO",
+                                                    "reason": "HOST_PROCEDURE_INCOMPLETE",
+                                                    "checks": {}}}}
+    row.update(overrides)
+    data["receipt"] = raw_receipt(data, typed.DEPLOY, **row)
+    result = observe(**data, registry=REGISTRY)
+    group, = result["groups"]
+    assert group["dimensions"]["error_code"] == expected_code
+    assert group["dimensions"]["failure_phase"] == expected_phase
+    assert group["dimensions"]["component"] == (
+        "retired_runtime_transition" if expected_code != "UNKNOWN" else "deploy")
+    assert group["classification"] == "UNKNOWN"
+    assert group["registry_rca"] is None and not group["root_cause_confirmed_by_analyzer"]
+    assert result["confirmed_rca_count"] == 0 and result["go_decision"] == "NO_AUTOMATIC_GO"
+    assert result["workflow_observation"]["run_conclusion"] == "NOT_OBSERVED"
+
+
 def test_green_code_receipt_keeps_identity_and_never_reports_global_success():
     data = args()
     data["receipt"] = raw_receipt(data, typed.CODE_TESTS)
