@@ -333,9 +333,18 @@ def require_independent_detail_inventory(page):
                    cell.className = 'empty'; cell.textContent = 'Sin registros en este scope.';}""")
     empty = visual.audit_row_details(page, float("inf"))
     assert empty["available"] == 0 and dashboard_table_details_complete(empty), empty
-    page.close()
     return {"complete": True, "missing_trigger_blocked": True, "blank_body_blocked": True,
             "explicit_empty_observed": True, "non_dialog_table_distinguished": True}
+
+
+@contextmanager
+def fixture_page(browser):
+    """Explicit, isolated browser ownership for each synthetic scenario."""
+    context = browser.new_context(service_workers="block", accept_downloads=False)
+    try:
+        yield context.new_page()
+    finally:
+        context.close()
 
 
 def run_exact(output, channel):
@@ -350,13 +359,19 @@ def run_exact(output, channel):
             safety_script_sent = Event()
             with serve_fixture(database, slow_navigation=True, safety_script_sent=safety_script_sent) as base_url:
                 with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
-                    result["detail_inventory"] = require_independent_detail_inventory(browser.new_page())
-                    require_daily_volume(browser.new_page(), Path(temporary) / "volume.db", now,
-                                         result.setdefault("daily_volume", {}))
-                    result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)
+                    with fixture_page(browser) as page:
+                        result["detail_inventory"] = require_independent_detail_inventory(page)
+                    with fixture_page(browser) as page:
+                        require_daily_volume(page, Path(temporary) / "volume.db", now,
+                                             result.setdefault("daily_volume", {}))
+                    with fixture_page(browser) as page:
+                        result["strategy_profile"] = require_strategy_reason_wrap(page, database, now)
                     result["strategy_reason_wrap_widths"] = list(REASON_WIDTHS)
-                    result["daily_journal_session"] = require_journal_session(browser.new_page(), base_url, now)
-                    result["retired_routes_fixture"] = visual.audit_paper_only_navigation(browser.new_page(), base_url)
+                    with fixture_page(browser) as page:
+                        result["daily_journal_session"] = require_journal_session(page, base_url, now)
+                # The canonical navigation already checks every retired route
+                # in an explicitly owned context; require_full_coverage binds
+                # that evidence. Do not run the same negative check twice.
                 visual.navigate(base_url, result, channel=channel)
                 visual.require_full_coverage(result)
                 assert safety_script_sent.is_set(), "The partial safety document was never exercised"
