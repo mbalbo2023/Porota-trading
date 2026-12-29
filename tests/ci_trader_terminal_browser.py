@@ -263,6 +263,15 @@ def daily_volume_fixture(path, now):
     return counts
 
 
+# Fixture oracle: monetary amounts, unlike sample_size, retain decimals.
+# Source CI checks the same expectations against independent SQL and real HTML.
+DAILY_VOLUME_EXPECTED_CELLS = (
+    ("Muestra (trades)", "174"),
+    ("PnL neto", "Resultado positivo: 348,00 ARS"),
+    ("Costos", "696,00 ARS"),
+)
+
+
 def require_daily_volume(page, path, now, proof):
     """Use the real submenu, production schema and production date filters."""
     from playwright.sync_api import expect
@@ -281,8 +290,7 @@ def require_daily_volume(page, path, now, proof):
             "HOLD del motor PAPER 4421. Gates de admisión · BLOCKED 277 · HOLD 31.")
         group = page.locator("#main-table tr[data-row]")
         expect(group).to_have_count(1)
-        for label, value in (("Muestra (trades)", "174,00"), ("PnL neto", "Resultado positivo: 348,00 ARS"),
-                             ("Costos", "696,00 ARS")):
+        for label, value in DAILY_VOLUME_EXPECTED_CELLS:
             expect(group.locator(f"td[data-label='{label}']")).to_have_text(value)
         group.locator("button[data-detail-dialog]").click()
         expect(group.get_by_role("dialog")).to_contain_text("174/174 cierres con causa registrada")
