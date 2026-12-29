@@ -78,3 +78,29 @@ def test_archival_resource_budget_fails_closed(historical):
     with pytest.raises(ValueError, match="RETIRED_HISTORY_BUDGET"):
         inventory(database, max_entries=1)
     assert manifest.read_bytes() == b'{"historical_only":true}' and pack.exists()
+
+
+def test_inventory_failure_detail_types_bounds_without_exposing_raw_errors(historical):
+    import errno
+    from scripts.rc6_retired_runtime_custody import inventory_failure_detail
+    database, _, _, _ = historical
+    with pytest.raises(ValueError, match="RETIRED_HISTORY_BUDGET") as caught:
+        inventory(database, max_entries=1)
+    detail = inventory_failure_detail(caught.value)
+    assert detail["reason"] == "RETIRED_HISTORY_BUDGET"
+    assert detail["dimension"] in {"DIRECTORY_ENTRIES", "TOTAL_ENTRIES"}
+    assert detail["observed"] > detail["limit"] == 1
+    ticks = iter((0, 90))
+    with pytest.raises(ValueError, match="RETIRED_HISTORY_BUDGET") as caught:
+        inventory(database, clock=lambda: next(ticks))
+    detail = inventory_failure_detail(caught.value)
+    assert detail["reason"] == "RETIRED_HISTORY_BUDGET"
+    assert detail["dimension"] == "DEADLINE_SECONDS" and detail["limit"] == 90
+    for exc, reason in (
+        (ValueError("RETIRED_HISTORY_PATH_INVALID"), "RETIRED_HISTORY_PATH_INVALID"),
+        (ValueError("private-marker /private/path"), "RETIRED_HISTORY_VALUE_ERROR"),
+        (PermissionError(errno.EACCES, "private-marker", "/private/path"), "RETIRED_HISTORY_ACCESS_DENIED"),
+        (OSError(errno.EIO, "private-marker", "/private/path"), "RETIRED_HISTORY_IO_ERROR"),
+    ):
+        assert inventory_failure_detail(exc) == {
+            "schema": "rc6.retired-history-inventory-failure.v1", "reason": reason}

@@ -78,6 +78,10 @@ def repo(tmp_path):
     # still runs against exact predecessor HOLD bytes, not YAML regenerated
     # by flipping booleans or removing the current authority controls.
     restore_exact_hold_fixture(tmp_path)
+    # This is the exact historical HOLD fixture, not the new managed catalogue.
+    # The newly introduced workflow and source paths did not exist in HOLD.
+    for path in guard.PRECLAIM_NEW_FILES:
+        (tmp_path / path).unlink()
     return tmp_path
 
 
@@ -103,7 +107,7 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 15
+    assert evidence["catalog_size"] == 16
     assert len(guard.COMPACT_CATALOG) == 7
     assert evidence["compacted"] == 29
     assert evidence["physical_monitor"] == "NO_VERIFICADO"

@@ -710,7 +710,15 @@ class SourceBridgeControlTests(unittest.TestCase):
                 self.assertEqual(receipt["scope"], "SOURCE_ONLY")
                 self.assertFalse(receipt["release_admission"])
                 self.assertEqual(receipt["runtime"], "NO_VERIFICADO")
-            self.assertEqual(receipt["catalog_size"], 15)
+            # A managed, exact metadata-only extension adds one coordinate.
+            # Historical source HOLD and the compacted catalogue remain 15.
+            preclaim = authority.PRECLAIM_REVISION in manifest
+            if preclaim:
+                self.assertTrue(managed)
+                self.assertEqual(manifest[authority.PRECLAIM_REVISION]["workflow"],
+                                 ".github/workflows/" + authority.PRECLAIM_NAME)
+            diagnostic = {authority.PRECLAIM_NAME} if preclaim else set()
+            self.assertEqual(receipt["catalog_size"], 15 + len(diagnostic))
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)
             # Historical names remain pinned in COMPACT_CATALOG. Assert the
@@ -726,8 +734,8 @@ class SourceBridgeControlTests(unittest.TestCase):
             effective = (set(authority.COMPACT_CATALOG) - set(migration)) | {
                 target for target, _ in migration.values()} | {
                     authority.SECURITY_METADATA_NAME, authority.CONTROL_CANARY_NAME,
-                    "rc6-security-local-provider-binding-readonly.yml", authority.NEW_KEY_PROBE_NAME, authority.DIRECT_NAMESPACE_NAME} | set(authority.ATTESTED_KEY_CATALOG)
-            self.assertEqual(len(effective), 15)
+                    "rc6-security-local-provider-binding-readonly.yml", authority.NEW_KEY_PROBE_NAME, authority.DIRECT_NAMESPACE_NAME} | set(authority.ATTESTED_KEY_CATALOG) | diagnostic
+            self.assertEqual(len(effective), 15 + len(diagnostic))
             self.assertEqual(paths, {".github/workflows/" + name for name in effective})
             self.assertFalse(paths & {".github/workflows/" + name for name in migration})
             self.assertEqual(receipt["remote_exclusivity"], "NO_VERIFICADO")
