@@ -710,14 +710,19 @@ class SourceBridgeControlTests(unittest.TestCase):
                 self.assertEqual(receipt["scope"], "SOURCE_ONLY")
                 self.assertFalse(receipt["release_admission"])
                 self.assertEqual(receipt["runtime"], "NO_VERIFICADO")
-            # A managed, exact metadata-only extension adds one coordinate.
-            # Historical source HOLD and the compacted catalogue remain 15.
+            # The distinct access inspection replaces, never adds to, the
+            # consumed preclaim coordinate. Historical HOLD remains 15.
             preclaim = authority.PRECLAIM_REVISION in manifest
+            access = authority.ACCESS_REVISION in manifest
             if preclaim:
                 self.assertTrue(managed)
+                self.assertTrue(access)
                 self.assertEqual(manifest[authority.PRECLAIM_REVISION]["workflow"],
-                                 ".github/workflows/" + authority.PRECLAIM_NAME)
-            diagnostic = {authority.PRECLAIM_NAME} if preclaim else set()
+                                 authority.PRECLAIM_WORKFLOW_PATH)
+                self.assertNotIn(authority.PRECLAIM_WORKFLOW_PATH, paths)
+                self.assertEqual(manifest[authority.ACCESS_REVISION]["workflow"],
+                                 ".github/workflows/" + authority.ACCESS_NAME)
+            diagnostic = {authority.ACCESS_NAME} if access else set()
             self.assertEqual(receipt["catalog_size"], 15 + len(diagnostic))
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)

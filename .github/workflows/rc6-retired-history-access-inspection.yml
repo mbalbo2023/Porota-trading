@@ -1,4 +1,4 @@
-name: 'RC6 #322 retired history preclaim observation'
+name: 'RC6 #322 retired history access inspection'
 
 on:
   workflow_dispatch: {}
@@ -8,13 +8,13 @@ permissions:
   actions: read
 
 concurrency:
-  group: rc6-retired-history-preclaim-readonly
+  group: rc6-unified-paper-deploy
   cancel-in-progress: false
 
 jobs:
-  observe:
-    name: Observe exact predecessor metadata only
-    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 }}
+  inspect:
+    name: Inspect exact predecessor access metadata only
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && github.run_number == 1 }}
     environment: production
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -27,16 +27,16 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Authenticate exact failed Promote receipt before host credentials
+      - name: Authenticate exact failed Promote and prior diagnostic receipts before host credentials
         shell: bash
         timeout-minutes: 3
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          python3 -B -m scripts.rc6_retired_history_preclaim --verify-failure
+          python3 -B -m scripts.rc6_retired_history_preclaim --verify-access-predecessors
 
-      - name: Observe fixed predecessor inventory via strict read-only transport
+      - name: Inspect fixed predecessor access via strict read-only transport
         shell: bash
         timeout-minutes: 3
         env:
@@ -48,14 +48,14 @@ jobs:
           RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
         run: |
           set -Eeuo pipefail
-          python3 -B -m scripts.rc6_retired_history_preclaim
+          python3 -B -m scripts.rc6_retired_history_preclaim --access-inspection
 
       - name: Preserve typed observation only
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         timeout-minutes: 2
         with:
-          name: rc6-retired-history-preclaim-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/rc6-retired-history-preclaim.json
+          name: rc6-retired-history-access-inspection-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-retired-history-access-inspection.json
           if-no-files-found: error
           retention-days: 7

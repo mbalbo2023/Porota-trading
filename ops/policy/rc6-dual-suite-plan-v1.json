@@ -1030,11 +1030,11 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 51,
-      "declared_selector_sha256": "d2ea9b497acb3465c7a492a2ab640f3d4e06d3edbb02f7141f0bf32d01463bf7",
+      "declared_selector_sha256": "9f8aba820bd6cf4af638f2c6b196e754d0aba4469b09b4686c6324eb3248722f",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "57aa7ea7adf63167a9220b7615a729d319cf59f0",
-      "source_sha256": "5b1e23104740dfd7bcdb0e393fe390aa91a9e211e416770e7d43b2db58677d8e",
+      "source_blob": "6795099b82cd7f6d413ce48887d5063dee3e02b3",
+      "source_sha256": "d9e0d889427e21e3c32007a9655b0933cdd40ba08e7925398c37bf7aa67cc0c8",
       "whole_historical": false
     },
     {
@@ -1351,11 +1351,11 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 97,
-      "declared_selector_sha256": "4b2dd89ce0bf27aeb68b3af612f71c449ab899ec25744445203693ba337f7968",
+      "declared_selector_sha256": "fb0141c99c76ca9bd1e18e04bedfdf49b7b02f25660ddf2748208b0569f76ebd",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "4beac3b7588634bd2f0824d5cc06d2869253948d",
-      "source_sha256": "b52eab80f219df4ff2881bfbac7d085dd89aa95475d39c6396005c07d11efffd",
+      "source_blob": "809f4865c1aef76e1bacec80799651ad425f2472",
+      "source_sha256": "94a5bbd902c95320385ff9ae6ad6497fa32e9764cc8fcf5a491cbadbd29fc16d",
       "whole_historical": false
     },
     {

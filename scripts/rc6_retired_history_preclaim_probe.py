@@ -5,8 +5,9 @@ writes (including lock creation), and no runtime or deletion authority. A
 bounded advisory shared lock stabilizes the deploy owner receipt; the live
 writer can still append, so metadata is not a fenced byte inventory.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -323,16 +324,291 @@ def observation(home, uid, root, source_sha, run_id):
     return receipt
 
 
+# The consumed v1 receipt remains readable for historic validation, but this
+# successor is a distinct metadata-only diagnostic, not an inventory gate.
+ACCESS_SCHEMA = "rc6.retired-history-access-inspection.v1"
+PRIOR_DIAGNOSTIC_RUN_ID = "52614869777"
+ACCESS_FAMILIES = ("shared", "shadow", "performance", "cold2")
+ACCESS_OPERATIONS = ("OPEN_DIRECTORY", "LSTAT", "SCANDIR", "RECHECK", "FSTAT")
+ACCESS_LOCATIONS = ("DATABASE_ANCESTOR", "SHADOW_ARTIFACT_PARENT", "SHADOW_ARTIFACT_ROOT",
+    "DATABASE_PARENT", "COLD2_DEPLOY_ROOT", "SHADOW_ROOT", "PERFORMANCE_ROOT",
+    "COLD2_ROOT", "DESCENDANT")
+ACCESS_FAILURE_REASONS = ("ACCESS_DENIED", "IO_ERROR", "SHAPE_INVALID", "CHANGED",
+    "BUDGET", "ENTRY_MISSING")
+
+
+class AccessFailure(ValueError):
+    def __init__(self, detail):
+        super().__init__(detail["reason"])
+        self.detail = detail
+
+
+def access_inspection(database):
+    """Bound the same fixed namespaces, without reading their file payloads.
+
+    Follow the old discovery order, then sort roots lexically, but use nofollow
+    directory descriptors so ancestor replacement cannot redirect enumeration.
+    A denial is a *new* observation, not proof of the old failing pathname.
+    No partial census, names, path hashes, raw exceptions, or authorization.
+    """
+    database = Path(database).absolute()
+    deadline = time.monotonic() + MAX_CENSUS_SECONDS
+    result = {k: {"files": 0, "entries": 0, "logical_bytes": 0} for k in FAMILIES}
+    uid, groups = os.geteuid(), {os.getegid(), *os.getgroups()}
+    visited = scanned = 0
+    path_flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    read_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+
+    def fail(reason, scope, operation, observed=None, relation="NONE", errno_name=None):
+        family, location, depth = scope
+        metadata = None if observed is None else {"uid": observed.st_uid, "gid": observed.st_gid,
+            "mode": stat.S_IMODE(observed.st_mode), "owner_matches": observed.st_uid == uid,
+            "group_matches": observed.st_gid in groups}
+        raise AccessFailure({"reason": reason, "family": family, "operation": operation,
+            "location": location, "depth": depth, "metadata_relation": relation,
+            "metadata": metadata, "errno": errno_name, "ancestor_metadata_drift": False}) from None
+
+    def check(scope, operation, observed=None, relation="NONE"):
+        if time.monotonic() >= deadline:
+            fail("BUDGET", scope, operation, observed, relation)
+
+    def io_reason(exc):
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return "ACCESS_DENIED"
+        if exc.errno == errno.ENOENT:
+            return "ENTRY_MISSING"
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            return "SHAPE_INVALID"
+        if exc.errno == errno.ESTALE:
+            return "CHANGED"
+        return "IO_ERROR"
+
+    def errno_name(exc):
+        return {errno.EACCES: "EACCES", errno.EPERM: "EPERM", errno.ENOENT: "ENOENT",
+            errno.ENOTDIR: "ENOTDIR", errno.ELOOP: "ELOOP", errno.ESTALE: "ESTALE"}.get(exc.errno, "OTHER")
+
+    def measured(call, scope, operation, observed=None, relation="NONE", *, optional=False):
+        check(scope, operation, observed, relation)
+        try:
+            value = call()
+        except OSError as exc:
+            if optional and exc.errno == errno.ENOENT:
+                check(scope, operation, observed, relation)
+                return None
+            fail(io_reason(exc), scope, operation, observed, relation, errno_name(exc))
+        check(scope, operation, observed, relation)
+        return value
+
+    def inode(meta):
+        return (*identity(meta), meta.st_gid)
+
+    def lstat(name, parent, scope, meta=None, *, operation="LSTAT", relation="PARENT", optional=False):
+        return measured(lambda: os.stat(name, dir_fd=parent, follow_symlinks=False),
+            scope, operation, meta, relation if meta is not None else "NONE", optional=optional)
+
+    @contextmanager
+    def directory(name, parent, scope, before):
+        if not stat.S_ISDIR(before.st_mode):
+            fail("SHAPE_INVALID", scope, "LSTAT", before, "TARGET")
+        fd = None
+        try:
+            # Assign the descriptor before the post-open deadline check, so it
+            # is still closed if the deadline expires during the syscall.
+            check(scope, "OPEN_DIRECTORY", before, "TARGET")
+            try:
+                fd = os.open(name, path_flags, dir_fd=parent)
+            except OSError as exc:
+                fail(io_reason(exc), scope, "OPEN_DIRECTORY", before, "TARGET", errno_name(exc))
+            check(scope, "OPEN_DIRECTORY", before, "TARGET")
+            opened = measured(lambda: os.fstat(fd), scope, "FSTAT", before, "TARGET")
+            if inode(opened) != inode(before):
+                fail("CHANGED", scope, "FSTAT", before, "TARGET")
+            def verify_after(denial=None):
+                # Full identity is required for a successful census. For a
+                # blocked access syscall, unrelated directory entry churn must
+                # not erase the observed errno/location, but is explicitly
+                # flagged. Replacement, owner or mode drift still invalidates
+                # the original attribution. This never upgrades blocked to GO.
+                after = measured(lambda: os.fstat(fd), scope, "FSTAT", before, "TARGET")
+                named = lstat(name, parent, scope, before, operation="RECHECK", relation="TARGET")
+                if inode(after) != inode(before) or inode(named) != inode(before):
+                    def custody(meta):
+                        return (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_uid, meta.st_gid)
+                    if (denial is not None and denial.detail["reason"] == "ACCESS_DENIED"
+                            and custody(before) == custody(after) == custody(named)):
+                        denial.detail["ancestor_metadata_drift"] = True
+                        return
+                    fail("CHANGED", scope, "RECHECK", before, "TARGET")
+            try:
+                yield fd
+            except AccessFailure as exc:
+                # The first exhausted bound ends the census; do not let
+                # unwinding rechecks overwrite its location or exceed the cap.
+                if exc.detail["reason"] != "BUDGET":
+                    verify_after(exc)
+                raise
+            else:
+                verify_after()
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def children(fd, scope, before):
+        nonlocal scanned
+        read_fd = None
+        try:
+            check(scope, "OPEN_DIRECTORY", before, "TARGET")
+            try:
+                read_fd = os.open(".", read_flags, dir_fd=fd)
+            except OSError as exc:
+                fail(io_reason(exc), scope, "OPEN_DIRECTORY", before, "TARGET", errno_name(exc))
+            check(scope, "OPEN_DIRECTORY", before, "TARGET")
+            opened = measured(lambda: os.fstat(read_fd), scope, "FSTAT", before, "TARGET")
+            if inode(opened) != inode(before):
+                fail("CHANGED", scope, "FSTAT", before, "TARGET")
+            found = []
+            try:
+                with os.scandir(read_fd) as iterator:
+                    for item in iterator:
+                        scanned += 1
+                        if scanned > MAX_CENSUS_ENTRIES:
+                            fail("BUDGET", scope, "SCANDIR", before, "TARGET")
+                        check(scope, "SCANDIR", before, "TARGET")
+                        found.append(item.name)
+            except OSError as exc:
+                fail(io_reason(exc), scope, "SCANDIR", before, "TARGET", errno_name(exc))
+            check(scope, "SCANDIR", before, "TARGET")
+            return sorted(found)
+        finally:
+            if read_fd is not None:
+                os.close(read_fd)
+
+    def visit(name, fd, parent_meta, family, location, depth=0, *, optional=False):
+        nonlocal visited
+        scope = (family, location, depth)
+        if depth > 16:
+            fail("BUDGET", scope, "LSTAT", parent_meta, "PARENT")
+        before = lstat(name, fd, scope, parent_meta, optional=optional)
+        if before is None:
+            return
+        visited += 1
+        if visited > MAX_CENSUS_ENTRIES:
+            fail("BUDGET", scope, "LSTAT", before, "TARGET")
+        count = result[family]
+        count["entries"] += 1
+        if stat.S_ISDIR(before.st_mode):
+            with directory(name, fd, scope, before) as child_fd:
+                for child in children(child_fd, scope, before):
+                    visit(child, child_fd, before, family, "DESCENDANT", depth + 1)
+        elif stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size >= 0:
+            count["files"] += 1
+            count["logical_bytes"] += before.st_size
+            if inode(lstat(name, fd, scope, before, operation="RECHECK", relation="TARGET")) != inode(before):
+                fail("CHANGED", scope, "RECHECK", before, "TARGET")
+        else:
+            fail("SHAPE_INVALID", scope, "LSTAT", before, "TARGET")
+
+    try:
+        # Retain each proven ancestor while walking; no symlink traversal even
+        # if an ancestor name is concurrently replaced. The live writer is not
+        # fenced by the shared deploy lock, so a changed census is discarded.
+        with ExitStack() as stack:
+            ancestors = {}
+            for depth, path in enumerate(reversed(database.parents)):
+                location = "DATABASE_PARENT" if path == database.parent else "DATABASE_ANCESTOR"
+                scope = ("shared", location, depth)
+                parent_fd, parent_meta = ancestors.get(path.parent, (None, None))
+                name = str(path) if parent_fd is None else path.name
+                before = lstat(name, parent_fd, scope, parent_meta)
+                fd = stack.enter_context(directory(name, parent_fd, scope, before))
+                ancestors[path] = fd, before
+            db_fd, db_meta = ancestors[database.parent]
+            data_fd, data_meta = ancestors[database.parent.parent]
+            roots = []
+            # Match old inventory's fixed root discovery order; nested entries
+            # are visited only after sorting the discovered root names.
+            scope = ("shadow", "SHADOW_ARTIFACT_PARENT", 0)
+            artifact_parent = lstat("artifacts", db_fd, scope, db_meta, optional=True)
+            if artifact_parent is not None:
+                artifact_fd = stack.enter_context(directory("artifacts", db_fd, scope, artifact_parent))
+                scope = ("shadow", "SHADOW_ARTIFACT_ROOT", 0)
+                artifact = lstat(database.name, artifact_fd, scope, artifact_parent, optional=True)
+                if artifact is not None:
+                    root_fd = stack.enter_context(directory(database.name, artifact_fd, scope, artifact))
+                    for name in ("dynamic-shadow", "dynamic-shadow-deferred",
+                                 "dynamic-shadow-deferred-archive", "dynamic-shadow-deferred-incomplete"):
+                        roots.append((database.parent / "artifacts" / database.name / name,
+                                      name, root_fd, artifact, "shadow", "SHADOW_ROOT", True))
+            for name in children(db_fd, ("performance", "DATABASE_PARENT", 0), db_meta):
+                if name.startswith(database.name + ".performance.sqlite"):
+                    roots.append((database.parent / name, name, db_fd, db_meta,
+                                  "performance", "PERFORMANCE_ROOT", False))
+            scope = ("cold2", "COLD2_DEPLOY_ROOT", 0)
+            deploy = lstat("deploy", data_fd, scope, data_meta, optional=True)
+            if deploy is not None:
+                deploy_fd = stack.enter_context(directory("deploy", data_fd, scope, deploy))
+                for name in children(deploy_fd, scope, deploy):
+                    if name.startswith("rc6-failed-cold-"):
+                        roots.append((database.parent.parent / "deploy" / name, name, deploy_fd,
+                                      deploy, "cold2", "COLD2_ROOT", False))
+            for _, name, parent, meta, family, location, optional in sorted(roots):
+                visit(name, parent, meta, family, location, optional=optional)
+        return {"state": "OBSERVED_METADATA_ONLY", "families": result}
+    except AccessFailure as exc:
+        return {"state": "BLOCKED", "failure": exc.detail}
+
+
+def access_observation(home, uid, root, source_sha, run_id):
+    receipt = {"schema": ACCESS_SCHEMA, "state": "BLOCKED", "source_sha": source_sha,
+        "run_id": run_id, "run_attempt": 1, "failed_promote_run_id": FAILURE_RUN_ID,
+        "prior_diagnostic_run_id": PRIOR_DIAGNOSTIC_RUN_ID,
+        "predecessor_attempt": PREDECESSOR["attempt"], "read_only": True,
+        "inventory_hash_bytes": False, "runtime_validation": "NO_VERIFICADO",
+        "claim_absence_verified": False, "deletion_authority": False,
+        "live_database_safety": "NO_VERIFICADO", "live_roles": "NO_VERIFICADO",
+        "effective_pause_gate": "NO_VERIFICADO", "predecessor_receipt_verified": False,
+        "persistent_pause_verified": False}
+    state = home / ".local/state/porota-rc6"
+    operator = home / ".config/porota-rc6/operator"
+    try:
+        with shared_existing_locks(state, uid):
+            prior = bound_predecessor(state, uid)
+            claim_before = absent_failed_claim(state, uid)
+            pause = trusted_rootless_pause(home=home, directory=operator, now=datetime.now(timezone.utc))
+            require(pause is not None, "PAUSE_UNVERIFIED")
+            receipt["predecessor_receipt_verified"] = receipt["persistent_pause_verified"] = True
+            result = access_inspection(root / DB_RELATIVE)
+            receipt["access_inspection"] = result
+            receipt["state"] = result["state"]
+            if receipt["state"] == "BLOCKED":
+                receipt["reason"] = "RETIRED_HISTORY_INVENTORY_UNVERIFIED"
+            require(bound_predecessor(state, uid) == prior and
+                    trusted_rootless_pause(home=home, directory=operator,
+                        now=datetime.now(timezone.utc)) == pause and
+                    absent_failed_claim(state, uid) == claim_before, "PREDECESSOR_CHANGED")
+            receipt["claim_absence_verified"] = True
+    except (Block, OSError, ValueError) as exc:
+        receipt.pop("access_inspection", None)
+        receipt["predecessor_receipt_verified"] = receipt["persistent_pause_verified"] = False
+        receipt["claim_absence_verified"] = False
+        receipt["state"] = "BLOCKED"
+        receipt["reason"] = str(exc) if type(exc) is Block and str(exc) in BLOCK_REASONS else "PROBE_UNVERIFIED"
+    return receipt
+
+
 def main():
     args = sys.argv[1:]
-    if len(args) != 2 or not re.fullmatch(r"[a-f0-9]{40}", args[0]) or not re.fullmatch(r"[1-9][0-9]{0,19}", args[1]):
+    if (len(args) != 3 or args[0] != "--access-inspection" or
+            not re.fullmatch(r"[a-f0-9]{40}", args[1]) or
+            not re.fullmatch(r"[1-9][0-9]{0,19}", args[2]) or
+            args[2] in (FAILURE_RUN_ID, PRIOR_DIAGNOSTIC_RUN_ID)):
         return 2
     try:
         uid = os.getuid()
         account = pwd.getpwuid(uid)
         require(uid == os.geteuid() > 0 and os.getgid() == os.getegid()
                 and account.pw_name == "porotaadmin", "ACCOUNT_UNVERIFIED")
-        receipt = observation(Path(account.pw_dir), uid, ROOT, *args)
+        receipt = access_observation(Path(account.pw_dir), uid, ROOT, *args[1:])
     except (OSError, ValueError, KeyError):
         return 2
     print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))

@@ -9,6 +9,8 @@ artifact integrity or runtime health; those independent checks still apply.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -337,13 +339,36 @@ PRECLAIM_SOURCE_FILES = (*PRECLAIM_NEW_FILES,
     "scripts/porota_actions_host.py", "scripts/rc6_droplet_identity_guard.py",
     "scripts/rc6_operator_intent_read_contract.py", "scripts/rc6_retired_runtime_custody.py", "scripts/rc6_r163_trusted_postrun_byte_audit.py",
     "tests/test_rc6_retired_cold_custody.py", "tests/test_rc6_workflow_authority_guard.py", ATTESTED_KEY_HOSTED_TEST)
+# The prior one-shot workflow has no authority in this current tree. Its
+# exact bytes are retained as inert evidence; the successor is strictly
+# distinct and may run only once, on a protected main first attempt.
+PRECLAIM_WORKFLOW_PATH = f"{WORKFLOWS}/{PRECLAIM_NAME}"
+PRECLAIM_ARCHIVE = "docs/audit/RC6_RETIRED_HISTORY_PRECLAIM_READONLY_SOURCE_CUSTODY_20261229.json"
+ACCESS_REVISION = "github_managed_retired_history_access_inspection_20261229"
+ACCESS_REVISION_SHA256 = "be588f6007b682099fe4a6a2473a0ca05305350c63b2cd4f4f49ed1194db7efd"
+ACCESS_NAME = "rc6-retired-history-access-inspection.yml"
+ACCESS_ROLE = "EXACT_PREDECESSOR_ACCESS_METADATA_READ_ONLY"
+ACCESS_NEW_FILES = (
+    f"{WORKFLOWS}/{ACCESS_NAME}",
+    "docs/audit/RC6_RETIRED_HISTORY_ACCESS_INSPECTION_20261229.md",
+    PRECLAIM_ARCHIVE,
+)
+ACCESS_SOURCE_FILES = (*(p for p in PRECLAIM_SOURCE_FILES if p != PRECLAIM_WORKFLOW_PATH),
+                       *ACCESS_NEW_FILES)
+ACCESS_CHANGED_PRECLAIM_FILES = frozenset({
+    "scripts/rc6_retired_history_preclaim.py",
+    "scripts/rc6_retired_history_preclaim_probe.py",
+    "tests/test_rc6_retired_history_preclaim_readonly.py",
+    "tests/test_rc6_workflow_authority_guard.py",
+    ATTESTED_KEY_HOSTED_TEST,
+})
 # The two independent synthetic catalog fixtures must copy the identical
 # reviewed source inventory. A new pin may never silently omit test inputs.
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOSTED_FILES,
     *LOCAL_BINDING_FILES, *TOOLCHAIN_MEASUREMENT_FILES, *LIVE_RCA_NEW_MEASUREMENT_FILES,
     *NEW_KEY_PROBE_FILES, *DIRECT_NAMESPACE_FILES, *ATTESTED_KEY_FILES, *PROVIDER_ELF_FILES,
     *BOUNDED_POSTFLIGHT_FILES, *MANAGED_SAME_DOCUMENT_FILES,
-    *MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES, *PRECLAIM_SOURCE_FILES}))
+    *MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES, *ACCESS_SOURCE_FILES}))
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -1432,7 +1457,7 @@ def _managed_revision(manifest, previous):
     return revision["current_sha256"]
 
 
-def _preclaim_workflow_contract(doc):
+def _preclaim_expected_workflow():
     # No arbitrary inputs or additional job, secret, action, command/tool or
     # artifact path. A source pass is not an assertion of server-side RBAC.
     gate = ("github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && "
@@ -1470,13 +1495,34 @@ def _preclaim_workflow_contract(doc):
                           "if-no-files-found": "error", "retention-days": 7}},
             ]}},
     }
-    require(_digest_rows(doc) == _digest_rows(expected), "PRECLAIM_WORKFLOW_CONTRACT")
+    return expected
 
 
-def _preclaim_catalog_contract(root, manifest, *, managed):
-    if not managed:
-        require(PRECLAIM_REVISION not in manifest, "PRECLAIM_STAGE_DENIED")
-        return set()
+def _preclaim_workflow_contract(doc):
+    require(_digest_rows(doc) == _digest_rows(_preclaim_expected_workflow()), "PRECLAIM_WORKFLOW_CONTRACT")
+
+
+def _access_workflow_contract(doc):
+    # Explicit differences from the already reviewed previous workflow:
+    # distinct source/run identity, shared deployment mutex and fixed commands.
+    expected = _preclaim_expected_workflow()
+    expected["name"] = "RC6 #322 retired history access inspection"
+    expected["concurrency"]["group"] = "rc6-unified-paper-deploy"
+    job = expected["jobs"].pop("observe")
+    expected["jobs"]["inspect"] = job
+    job["name"] = "Inspect exact predecessor access metadata only"
+    job["if"] = job["if"].removesuffix(" }}") + " && github.run_number == 1 }}"
+    proof, host, upload = job["steps"][1:]
+    proof["name"] = "Authenticate exact failed Promote and prior diagnostic receipts before host credentials"
+    proof["run"] = "set -Eeuo pipefail\npython3 -B -m scripts.rc6_retired_history_preclaim --verify-access-predecessors\n"
+    host["name"] = "Inspect fixed predecessor access via strict read-only transport"
+    host["run"] = "set -Eeuo pipefail\npython3 -B -m scripts.rc6_retired_history_preclaim --access-inspection\n"
+    upload["with"]["name"] = "rc6-retired-history-access-inspection-${{ github.run_id }}-${{ github.run_attempt }}"
+    upload["with"]["path"] = "${{ runner.temp }}/rc6-retired-history-access-inspection.json"
+    require(_digest_rows(doc) == _digest_rows(expected), "ACCESS_WORKFLOW_CONTRACT")
+
+
+def _preclaim_previous_row(manifest):
     row = manifest.get(PRECLAIM_REVISION)
     require(type(row) is dict and _digest_rows(row) == PRECLAIM_REVISION_SHA256
             and row.get("schema") == "rc6.github-managed-retired-history-preclaim-readonly-revision.v1"
@@ -1499,11 +1545,81 @@ def _preclaim_catalog_contract(root, manifest, *, managed):
             and set(row.get("files_sha256", {})) == set(PRECLAIM_SOURCE_FILES)
             and PRECLAIM_NAME not in set(manifest["operating_workflows"]) | set(manifest["workflow_catalog"]),
             "PRECLAIM_REVISION_INVALID")
-    _preclaim_workflow_contract(_yaml(root / WORKFLOWS / PRECLAIM_NAME))
+    return row
+
+def _preclaim_archive_members(root, prior, archive_sha256):
+    """Verify historical bytes strictly as inert evidence, never execute/extract."""
+    archive = root / PRECLAIM_ARCHIVE
+    require(archive.is_file() and not archive.is_symlink() and archive.stat().st_size <= 256 * 1024,
+            "PRECLAIM_ARCHIVE_INVALID")
+    raw = archive.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == archive_sha256, "PRECLAIM_ARCHIVE_INVALID")
+    try:
+        document = json.loads(raw, object_pairs_hook=_json_map)
+        require(type(document) is dict and set(document) == {"schema", "previous_revision_sha256", "files"}
+                and document["schema"] == "rc6.preclaim-readonly-source-custody.v1"
+                and document["previous_revision_sha256"] == PRECLAIM_REVISION_SHA256
+                and type(document["files"]) is dict and set(document["files"]) == set(PRECLAIM_NEW_FILES),
+                "PRECLAIM_ARCHIVE_INVALID")
+        members = {}
+        for path, item in document["files"].items():
+            require(type(item) is dict and set(item) == {"sha256", "size", "base64"}
+                    and type(item["size"]) is int and 0 < item["size"] <= 128 * 1024
+                    and item["sha256"] == prior["files_sha256"][path] and type(item["base64"]) is str,
+                    "PRECLAIM_ARCHIVE_INVALID")
+            content = base64.b64decode(item["base64"], validate=True)
+            require(len(content) == item["size"] and hashlib.sha256(content).hexdigest() == item["sha256"],
+                    "PRECLAIM_ARCHIVE_INVALID")
+            members[path] = content
+        return members
+    except (ValueError, TypeError, KeyError, binascii.Error):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PRECLAIM_ARCHIVE_INVALID") from None
+
+
+def _preclaim_catalog_contract(root, manifest, *, managed):
+    if not managed:
+        require(PRECLAIM_REVISION not in manifest and ACCESS_REVISION not in manifest, "PRECLAIM_STAGE_DENIED")
+        return set()
+    prior = _preclaim_previous_row(manifest)
+    row = manifest.get(ACCESS_REVISION)
+    retained = set(PRECLAIM_SOURCE_FILES) - {PRECLAIM_WORKFLOW_PATH}
+    require(type(row) is dict and _digest_rows(row) == ACCESS_REVISION_SHA256
+            and row.get("schema") == "rc6.github-managed-retired-history-access-inspection.v1"
+            and row.get("source_stage") == "CONFIGURED_MAIN" and row.get("provenance_mode") == MANAGED_MODE
+            and row.get("role") == ACCESS_ROLE and row.get("workflow") == f"{WORKFLOWS}/{ACCESS_NAME}"
+            and row.get("previous_preclaim_revision_sha256") == PRECLAIM_REVISION_SHA256
+            and row.get("retired_workflow") == PRECLAIM_WORKFLOW_PATH
+            and row.get("retired_workflow_sha256") == prior["files_sha256"][PRECLAIM_WORKFLOW_PATH]
+            and row.get("archive") == PRECLAIM_ARCHIVE
+            and row.get("prior_diagnostic_run_id") == 52614869777 and row.get("prior_diagnostic_run_attempt") == 1
+            and row.get("prior_diagnostic_workflow_id") == 473516353
+            and row.get("prior_diagnostic_source_sha") == "4e6d11e113e7cfbae241603c977e4e887c5c6efb"
+            and row.get("prior_diagnostic_source_tree") == "44655d0e505ff0d0e0dd3963bada41fcc57fa654"
+            and row.get("prior_diagnostic_zip_bytes") == 608
+            and row.get("prior_diagnostic_artifact_id") == 18184077117
+            and row.get("prior_diagnostic_zip_sha256") == "e6f2b420e4e7ed0ca6f02d7ff394e15518bb45b2acb08dd57929ba804fb63b17"
+            and row.get("prior_diagnostic_receipt_sha256") == "ae33512407634bdeae950b2ac58a96bac8f6df5869f573616e00d6bbbef01154"
+            and row.get("prior_diagnostic_result") == "RETIRED_HISTORY_ACCESS_DENIED"
+            and row.get("metadata_observation_only") is True and row.get("retire_before_final_product_promote") is True
+            and row.get("distinct_dispatch_uniqueness") == "FIRST_WORKFLOW_RUN_FIRST_ATTEMPT"
+            and row.get("source_workflow_absent_required") is True
+            and row.get("remote_disable") == "NO_VERIFICADO_BY_SOURCE"
+            and all(row.get(k) is False for k in ("automatic_go", "release_authority", "artifact_admission",
+                        "mutation_authority", "runtime_authority", "deletion_authority", "server_enforced_read_only"))
+            and type(row.get("files_sha256")) is dict and set(row["files_sha256"]) == set(ACCESS_SOURCE_FILES)
+            and all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) for v in row["files_sha256"].values())
+            and all(row["files_sha256"][p] == prior["files_sha256"][p]
+                    for p in retained - ACCESS_CHANGED_PRECLAIM_FILES)
+            and not {ACCESS_NAME, PRECLAIM_NAME} & (set(manifest["operating_workflows"]) | set(manifest["workflow_catalog"])),
+            "ACCESS_REVISION_INVALID")
+    source = root / PRECLAIM_WORKFLOW_PATH
+    require(not source.exists() and not source.is_symlink(), "PRECLAIM_WORKFLOW_REINTRODUCED")
+    _preclaim_archive_members(root, prior, row["files_sha256"][PRECLAIM_ARCHIVE])
+    _access_workflow_contract(_yaml(root / WORKFLOWS / ACCESS_NAME))
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in row["files_sha256"].items()), "PRECLAIM_SOURCE_BYTES_DRIFT")
-    return {PRECLAIM_NAME}
+                for path, sha in row["files_sha256"].items()), "ACCESS_SOURCE_BYTES_DRIFT")
+    return {ACCESS_NAME}
 
 
 def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False):
@@ -1839,7 +1955,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             hosted_pins.update(managed_row["current_source_sha256"])
             # The old canary test pin is preserved in the reviewed revision;
             # only this new exact fixture/catalog successor changes its bytes.
-            hosted_pins[ATTESTED_KEY_HOSTED_TEST] = manifest[PRECLAIM_REVISION]["files_sha256"][ATTESTED_KEY_HOSTED_TEST]
+            hosted_pins[ATTESTED_KEY_HOSTED_TEST] = manifest[ACCESS_REVISION]["files_sha256"][ATTESTED_KEY_HOSTED_TEST]
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
