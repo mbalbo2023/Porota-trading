@@ -3799,7 +3799,7 @@
       "scripts/rc6_retired_runtime_custody.py": "da0c18790197b9006b4b81ef061d67ffa507d49e464c401626aa3e9d98c4c670",
       "tests/test_rc6_control_provenance_canary.py": "e81588cfbb25d4a5c8b71fdcbcada621802bb937ef6b5720248ec15f1524d9c1",
       "tests/test_rc6_retired_cold_custody.py": "1fb1e40a490023388704fee3950c648e182b8f9edf6add3393baabeeec1b910d",
-      "tests/test_rc6_retired_history_preclaim_readonly.py": "e7a227d6ff9e5b8c42eb8698ebd5c8f8a73e48346ec9320a2fd73ca8d50f1ba2",
+      "tests/test_rc6_retired_history_preclaim_readonly.py": "b863c08626176d0d1622cc772f3f0e289d983e1ce0ea8963f51cbb1079cb80be",
       "tests/test_rc6_workflow_authority_guard.py": "3935e3c2b6e70e88893305bb0cc778eafefd2ccab9d5eb6c49970c7c10690d1c"
     },
     "prior_bounded_files_sha256": {

@@ -1,6 +1,7 @@
 """Local, synthetic only tests for the fixed preclaim observation boundary."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import ast
 import fcntl
 import errno
 import stat
@@ -10,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -284,12 +286,58 @@ def test_preclaim_manifest_successor_and_source_pins_fail_closed(tmp_path,defect
 
 
 def test_bundled_probe_is_importable_in_isolated_memory_only():
-    import subprocess
     payload=launcher._bundle(ROOT)
     payload=payload.removesuffix(b"raise SystemExit(m.main())\n")+b"assert callable(m.observation)\n"
-    result=subprocess.run(["/usr/bin/python3","-I","-B","-S","-"], input=payload,
+    # Local exact-image tests use its pinned interpreter, not the Droplet's
+    # fixed absolute interpreter. Keep isolated flags and the remote contract.
+    result=subprocess.run([sys.executable,"-I","-B","-S","-"], input=payload,
                           capture_output=True,timeout=10)
     assert result.returncode==0 and result.stdout==b"" and result.stderr==b""
+
+
+def _literal_absolute_local_python_calls(source):
+    """Detect direct local subprocess Python literals, not remote argv assertions."""
+    tree = ast.parse(source)
+    subprocess_names = {"subprocess"}
+    methods = {"run", "Popen", "call", "check_call", "check_output"}
+    imported_methods = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            subprocess_names.update(a.asname or a.name for a in node.names if a.name == "subprocess")
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            imported_methods.update(a.asname or a.name for a in node.names if a.name in methods)
+    violations = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        direct = (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                  and fn.value.id in subprocess_names and fn.attr in methods)
+        direct = direct or (isinstance(fn, ast.Name) and fn.id in imported_methods)
+        if not direct:
+            continue
+        argv = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
+        if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts:
+            argv = argv.elts[0]
+        executable = next((k.value for k in node.keywords if k.arg == "executable"), None)
+        for candidate in (argv, executable):
+            if (isinstance(candidate, ast.Constant) and isinstance(candidate.value, str)
+                    and re.fullmatch(r"/(?:[^/]+/)*python(?:\d+(?:\.\d+)*)?", candidate.value)):
+                violations.append((node.lineno, candidate.value))
+    return violations
+
+
+def test_local_python_subprocess_paths_are_portable():
+    # RED controls reproduce the failure, including alias and executable override.
+    assert _literal_absolute_local_python_calls('import subprocess\nsubprocess.run(["/usr/bin/python3", "-I"])') == [(2, "/usr/bin/python3")]
+    assert _literal_absolute_local_python_calls('from subprocess import Popen as launch\nlaunch(["python"], executable="/usr/local/bin/python3.12")') == [(2, "/usr/local/bin/python3.12")]
+    # Fixed remote transport remains intentionally absolute and is not a local launch.
+    assert not _literal_absolute_local_python_calls('import subprocess\nassert command == ["/usr/bin/python3", "-I"]\nsubprocess.run([sys.executable, "-I"])')
+    failures = []
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        failures.extend((str(path.relative_to(ROOT)), line, executable)
+                        for line, executable in _literal_absolute_local_python_calls(path.read_bytes()))
+    assert not failures, f"Local test Python must use sys.executable (keep remote contracts fixed): {failures}"
 
 
 @pytest.mark.parametrize("defect", ["present", "symlink", "created", "changed_parent", "unsafe_parent"])
@@ -769,7 +817,9 @@ def test_fixed_stdin_transport_and_no_old_cli(monkeypatch):
         with patch.object(launcher,'execute',side_effect=AssertionError('retired authority')):
             with pytest.raises(SystemExit) as exc:launcher.main()
         assert exc.value.code==2
-    remote=subprocess.run(['/usr/bin/python3','-I','-B','-S','-',SHA,RUN],input=launcher._bundle(launcher.REPO),capture_output=True,timeout=10)
+    # Synthetic local invocation; the SSH command above still requires the
+    # exact remote /usr/bin/python3 transport.
+    remote=subprocess.run([sys.executable,'-I','-B','-S','-',SHA,RUN],input=launcher._bundle(launcher.REPO),capture_output=True,timeout=10)
     assert remote.returncode==2 and remote.stdout==b'' and remote.stderr==b''
 
 
