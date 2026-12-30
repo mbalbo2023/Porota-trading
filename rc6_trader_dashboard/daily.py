@@ -5,7 +5,7 @@ import re
 
 from rc6_action4_audit import published_audit_is_safe
 from rc6_performance.metrics import realized_drawdown
-from .projection import JSON_LIMIT, TZ, age, json_object, utc_clock
+from .primitives import JSON_LIMIT, TZ, age, json_object, utc_clock
 
 
 def report_session(p, publication):

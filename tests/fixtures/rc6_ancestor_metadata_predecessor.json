@@ -1,0 +1,307 @@
+{
+  "artifacts": {
+    "artifacts": [
+      {
+        "created_at": "2026-12-30T22:24:04Z",
+        "digest": "sha256:4df14a6198e50921bc04c96d323acfebf1fafa4bb950dea9038ce8d89c796b70",
+        "expired": false,
+        "expires_at": "2027-01-06T22:24:02Z",
+        "id": 18281978020,
+        "name": "rc6-fci-promote6-52851583920-1",
+        "size_in_bytes": 662,
+        "updated_at": "2026-12-30T22:24:04Z",
+        "workflow_run": {
+          "head_branch": "main",
+          "head_repository_id": 1338680554,
+          "head_sha": "7477de917cd85de8b58c748e29a4e1c89c882c56",
+          "id": 52851583920,
+          "repository_id": 1338680554
+        }
+      }
+    ],
+    "total_count": 1
+  },
+  "attempt": {
+    "actor": {
+      "id": 151845499,
+      "login": "mbalbo2023"
+    },
+    "conclusion": "failure",
+    "created_at": "2026-12-30T22:18:33Z",
+    "event": "workflow_dispatch",
+    "head_branch": "main",
+    "head_repository": {
+      "full_name": "mbalbo2023/Porota-trading",
+      "id": 1338680554
+    },
+    "head_sha": "7477de917cd85de8b58c748e29a4e1c89c882c56",
+    "id": 52851583920,
+    "name": "RC6 #323 Promote6 FCI namespace diagnostic",
+    "path": ".github/workflows/rc6-fci-promote6-namespace-diagnostic.yml",
+    "repository": {
+      "full_name": "mbalbo2023/Porota-trading",
+      "id": 1338680554
+    },
+    "run_attempt": 1,
+    "run_number": 1,
+    "run_started_at": "2026-12-30T22:18:33Z",
+    "status": "completed",
+    "triggering_actor": {
+      "id": 151845499,
+      "login": "mbalbo2023"
+    },
+    "updated_at": "2026-12-30T22:24:08Z",
+    "workflow_id": 474945523
+  },
+  "fixture_note": "Exact observed endpoint projections; synthetic workflow list from observed run projection; archive bytes exact.",
+  "jobs": {
+    "jobs": [
+      {
+        "completed_at": "2026-12-30T22:21:28Z",
+        "conclusion": "success",
+        "head_sha": "7477de917cd85de8b58c748e29a4e1c89c882c56",
+        "id": 163610293383,
+        "name": "Authenticate exact Promote6 physical failure and spent broad receipt",
+        "run_attempt": 1,
+        "run_id": 52851583920,
+        "started_at": "2026-12-30T22:18:36Z",
+        "status": "completed",
+        "steps": [
+          {
+            "completed_at": "2026-12-30T22:18:38Z",
+            "conclusion": "success",
+            "name": "Set up job",
+            "number": 1,
+            "started_at": "2026-12-30T22:18:37Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:19:50Z",
+            "conclusion": "success",
+            "name": "Checkout exact protected diagnostic source",
+            "number": 2,
+            "started_at": "2026-12-30T22:18:38Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:04Z",
+            "conclusion": "success",
+            "name": "Checkout exact historical physical source",
+            "number": 3,
+            "started_at": "2026-12-30T22:19:50Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:04Z",
+            "conclusion": "success",
+            "name": "Select reviewed Python",
+            "number": 4,
+            "started_at": "2026-12-30T22:21:04Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:08Z",
+            "conclusion": "success",
+            "name": "Install exact control lock",
+            "number": 5,
+            "started_at": "2026-12-30T22:21:04Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:26Z",
+            "conclusion": "success",
+            "name": "Authenticate original and one-shot lease",
+            "number": 6,
+            "started_at": "2026-12-30T22:21:08Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:26Z",
+            "conclusion": "skipped",
+            "name": "Preserve sanitized admission HOLD only",
+            "number": 7,
+            "started_at": "2026-12-30T22:21:26Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:26Z",
+            "conclusion": "success",
+            "name": "Post Select reviewed Python",
+            "number": 12,
+            "started_at": "2026-12-30T22:21:26Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:26Z",
+            "conclusion": "success",
+            "name": "Post Checkout exact historical physical source",
+            "number": 13,
+            "started_at": "2026-12-30T22:21:26Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:26Z",
+            "conclusion": "success",
+            "name": "Post Checkout exact protected diagnostic source",
+            "number": 14,
+            "started_at": "2026-12-30T22:21:26Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:21:26Z",
+            "conclusion": "success",
+            "name": "Complete job",
+            "number": 15,
+            "started_at": "2026-12-30T22:21:26Z",
+            "status": "completed"
+          }
+        ],
+        "workflow_name": "RC6 #323 Promote6 FCI namespace diagnostic"
+      },
+      {
+        "completed_at": "2026-12-30T22:24:07Z",
+        "conclusion": "failure",
+        "head_sha": "7477de917cd85de8b58c748e29a4e1c89c882c56",
+        "id": 163611858499,
+        "name": "Fixed exact Promote6 FCI namespace metadata only",
+        "run_attempt": 1,
+        "run_id": 52851583920,
+        "started_at": "2026-12-30T22:21:31Z",
+        "status": "completed",
+        "steps": [
+          {
+            "completed_at": "2026-12-30T22:21:34Z",
+            "conclusion": "success",
+            "name": "Set up job",
+            "number": 1,
+            "started_at": "2026-12-30T22:21:32Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:22:34Z",
+            "conclusion": "success",
+            "name": "Checkout exact protected diagnostic source",
+            "number": 2,
+            "started_at": "2026-12-30T22:21:34Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:23:31Z",
+            "conclusion": "success",
+            "name": "Checkout exact historical physical source",
+            "number": 3,
+            "started_at": "2026-12-30T22:22:34Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:23:32Z",
+            "conclusion": "success",
+            "name": "Select reviewed Python",
+            "number": 4,
+            "started_at": "2026-12-30T22:23:31Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:23:37Z",
+            "conclusion": "success",
+            "name": "Install exact control lock",
+            "number": 5,
+            "started_at": "2026-12-30T22:23:32Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:23:59Z",
+            "conclusion": "success",
+            "name": "Refresh original and lease",
+            "number": 6,
+            "started_at": "2026-12-30T22:23:37Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:24:02Z",
+            "conclusion": "failure",
+            "name": "Observe exact Promote6 FCI namespace without mutation",
+            "number": 7,
+            "started_at": "2026-12-30T22:23:59Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:24:04Z",
+            "conclusion": "success",
+            "name": "Preserve sanitized metadata receipt only",
+            "number": 8,
+            "started_at": "2026-12-30T22:24:02Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:24:04Z",
+            "conclusion": "skipped",
+            "name": "Post Select reviewed Python",
+            "number": 14,
+            "started_at": "2026-12-30T22:24:04Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:24:04Z",
+            "conclusion": "success",
+            "name": "Post Checkout exact historical physical source",
+            "number": 15,
+            "started_at": "2026-12-30T22:24:04Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:24:04Z",
+            "conclusion": "success",
+            "name": "Post Checkout exact protected diagnostic source",
+            "number": 16,
+            "started_at": "2026-12-30T22:24:04Z",
+            "status": "completed"
+          },
+          {
+            "completed_at": "2026-12-30T22:24:04Z",
+            "conclusion": "success",
+            "name": "Complete job",
+            "number": 17,
+            "started_at": "2026-12-30T22:24:04Z",
+            "status": "completed"
+          }
+        ],
+        "workflow_name": "RC6 #323 Promote6 FCI namespace diagnostic"
+      }
+    ],
+    "total_count": 2
+  },
+  "run": {
+    "actor": {
+      "id": 151845499,
+      "login": "mbalbo2023"
+    },
+    "conclusion": "failure",
+    "created_at": "2026-12-30T22:18:33Z",
+    "event": "workflow_dispatch",
+    "head_branch": "main",
+    "head_repository": {
+      "full_name": "mbalbo2023/Porota-trading",
+      "id": 1338680554
+    },
+    "head_sha": "7477de917cd85de8b58c748e29a4e1c89c882c56",
+    "id": 52851583920,
+    "name": "RC6 #323 Promote6 FCI namespace diagnostic",
+    "path": ".github/workflows/rc6-fci-promote6-namespace-diagnostic.yml",
+    "repository": {
+      "full_name": "mbalbo2023/Porota-trading",
+      "id": 1338680554
+    },
+    "run_attempt": 1,
+    "run_number": 1,
+    "run_started_at": "2026-12-30T22:18:33Z",
+    "status": "completed",
+    "triggering_actor": {
+      "id": 151845499,
+      "login": "mbalbo2023"
+    },
+    "updated_at": "2026-12-30T22:24:08Z",
+    "workflow_id": 474945523
+  },
+  "zip_base64": "UEsDBBQACAAIAAGznl0AAAAAAAAAAAAAAAAVAAAAcmM2LWZjaS1wcm9tb3RlNi5qc29ubVJda+MwEPwvek6KI/n7zWe7XCCxe45T7p7EWl7FAkcKklwox/33w2npQa+vuzPDzOz+JmDFpF6Qw+InY5V/JbmE2eGGwOLNFbwS/GI+hmKxFrXng9Kj0heSk6blz3W3f9yXRdWSDZmU88YqATOfjPP8Zo3AcbFIcvLt0P441//hlPZ4sTBzWEblP+GUdh7mGUfulsF5uKxC5bnr6qbnXV1UvGjK+tS3HT+2VU025Lp48MroLzIZqy5Kw7y6upo7yC6aq5HkEU0pi9I0YsmG3KZXd7fm1IgCLBcT6Au6L/JahJkbO6J13KH2JNfLPN/nzmiSk31z6ovDoa74qT13Zc3PzZtAXd3p0qKbvvBqzbxGrX8WZc8fyz1/6tpj29cxb4pjfXoqypof676oir7gbXP4xZ93q+CivboityhQ3Tx3E9AoJjmJBzYIySBNk12QZDCGu0SGYSBCRjFJY8pEkIgEZBxBzJAh0BARojFlsUxpRDbEiQmvQHJiRfwghdq+1YjxVsMV3Q0Ebtejbyczjw8vqx2H9gUtRy2NFThyizByo+d/OZ1ZrMDVJ8lJlA0sgCEOUholNInCNKUyY8MuiSikgLs4opiFI/ngeYtrTYgsoEkWyAzSkUqGUkommAizMJMQQyCByUGKlfj+RJ8P87by6+p7e6jIn79QSwcI8zlAePoBAAAeAwAAUEsBAi0DFAAIAAgAAbOeXfM5QHj6AQAAHgMAABUAAAAAAAAAAAAgAICBAAAAAHJjNi1mY2ktcHJvbW90ZTYuanNvblBLBQYAAAAAAQABAEMAAAA9AgAAAAA="
+}

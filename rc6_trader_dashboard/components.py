@@ -8,7 +8,7 @@ import json
 from urllib.parse import urlencode
 import re
 
-from .projection import UNKNOWN, TZ
+from .primitives import UNKNOWN, TZ, decimal_amount, series_label
 
 
 def e(value):
@@ -300,7 +300,6 @@ def value_html(row, field):
                          "age_seconds|Edad de la evaluación (s)|number;freshness|Vigencia de la evaluación|status")
         return "<ul>" + "".join(f"<li>{definition_list(evaluation, columns)}</li>" for evaluation in value) + "</ul>"
     if field.kind in {"exact_cash", "exact_number"}:
-        from .projection import decimal_amount
         amount = decimal_amount(value)
         if amount is None or abs(amount.adjusted()) > 80 or len(amount.as_tuple().digits) > 80:
             return unverified(field_reason(row, field, value))
@@ -397,7 +396,6 @@ def value_html(row, field):
         columns += tuple(field for field in clocks if lookup(value, field.key) is not None)
         return definition_list(value, columns)
     if "series_limit" in row and field.key in {"currency", "settlement", "market", "price_basis", "adjustment_basis"}:
-        from .annual import series_label
         label = series_label(field.key, value)
         if label != value:
             return e(label)
