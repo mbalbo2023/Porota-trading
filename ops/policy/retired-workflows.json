@@ -3851,5 +3851,97 @@
       "scripts/rc6_retired_runtime_custody.py": "51a2ba46364cad87ecca9c07c2a4a14024807e25580204719873366987e3e86f",
       "tests/test_rc6_retired_history_preclaim_readonly.py": "79bbbea14d801f8622da9b10d1f8551a0321f1dc0495823474af75c814995e4d"
     }
+  },
+  "github_managed_predeploy_schedule_diagnostic_successor_20261230": {
+    "schema": "rc6.github-managed-predeploy-schedule-diagnostic-successor.v1",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "role": "OFFHOST_DIAGNOSTIC_ONLY",
+    "previous_managed_revision_sha256": "40dc47776b5aebe838a577a9d6f8d49ddf30c19e1a5a44586623060b5322cac3",
+    "prior_sha256": {
+      "porota-predeploy-v2.yml": "c7458f0e0b9e897794bfafd8f46cb62793f03dcb95152d55d6e0313c27664f84"
+    },
+    "current_sha256": {
+      "porota-predeploy-v2.yml": "139d2085a12843d5c373091537bfdd700b006fcf7cc64a2e85427e2e57c20c10"
+    },
+    "prior_source_sha256": {
+      "scripts/rc6_ci_parallel_runner.py": "ff85ccf7154f344055c4ea4110be45de7dc8882da18c5c5a1b55e5ca02625ee3",
+      "tests/test_rc6_ci_parallel_runner.py": "4a5aec73fd49e61d020bc587b205e540f0f03fce1d433ae234b22cd3de1dff2a",
+      "scripts/rc6_ci_source_product.py": "64388074d0045226d698b3af0a0ebd961ebc791244a231d15a30c143ae7f2460",
+      "scripts/porota_ci.py": "1e2d5fc322b279c1317605fffa0bae295e63eebaaede5dd900b691cf39ae6902"
+    },
+    "current_source_sha256": {
+      "scripts/rc6_ci_parallel_runner.py": "fe415eb5838bb5283a520c2ec430cd9f244938f0d0fb0fb3d7fd88a78829c1d3",
+      "tests/test_rc6_ci_parallel_runner.py": "e7bf88ccf228c28be02b936a156e72b058b49a8fbc9f8983cd635802149abfc1",
+      "scripts/rc6_ci_source_product.py": "dcbb957f9e79a85b33c8d9b8b911274d5475714c68dabe6f613cac528df75071",
+      "scripts/porota_ci.py": "a960217d2bfc9e3282fa3d7b97d63b3cc0a7c056f606efe7050dac0a81be5135",
+      "scripts/rc6_ci_shard_schedule_diagnostic.py": "f2b5214a1aef8c5bff608779fe78e3c35f30aea28630d377ff486d1226c0c085",
+      "tests/test_rc6_ci_shard_schedule_diagnostic.py": "41e46e9dbbe269beb04c99bfbc0ad807947d7e2fbc9bb77e758575526c069329",
+      "tests/test_rc6_ci_shard_schedule_adapters.py": "1694b5aa4122c3fae816becc4486bd99c684c5d2a2623bebf9794643f653d8b8",
+      "tests/test_rc6_ci_schedule_diagnostic_authority.py": "c4d22146db142d1b450c5a57e1a81c5da01021d9a446f7695db2b667e01ad3ca"
+    },
+    "automatic_go": false,
+    "release_authority": false,
+    "artifact_admission": false,
+    "mutation_authority": false,
+    "runtime_authority": false,
+    "diagnostic_authority": false,
+    "deletion_authority": false
+  },
+  "github_managed_exact_fci_namespace_diagnostic_20261230": {
+    "archive_authority": false,
+    "artifact_admission": false,
+    "automatic_go": false,
+    "deletion_authority": false,
+    "expected_pause_sha256": "3a362807bf1d88f4b752e1aa0b9daa7116055af7273fb82cc9a6b445bb83c9cc",
+    "files_sha256": {
+      ".github/requirements-control-ci.txt": "269531104039e7c11e7e067077c393f018cecba0eafd9a7c44236914e7820a71",
+      ".github/workflows/rc6-fci-namespace-diagnostic.yml": "e4c055adf4e78cadad0fe3946dc478ae8f1a48d45821e55c6224ed8ab7cd23d1",
+      "scripts/porota_actions_host.py": "42692329106a30edc16adb3e267efd215b21ca6587c7ff38d5f3c5066c13a867",
+      "scripts/rc6_droplet_identity_guard.py": "b5be41ce88e21f9b11c2d130385a148159c90609ca8a58dd71b320926bfa0ccc",
+      "scripts/rc6_fci_namespace_admission.py": "efce0f2c596e54e1377e8eff4c9c90fb848cb7c600985e6c68087044a399f366",
+      "scripts/rc6_fci_namespace_authority.py": "37523ee9212aabde321ae8b23ce633a9c335f74d253de8fb0d5349058e32078f",
+      "scripts/rc6_fci_namespace_host.py": "d14966391e05ca430e9e8bcc4db07623dd1300c31a9e7084cb4ca699fe4d7ce3",
+      "scripts/rc6_fci_namespace_probe.py": "86aebe0a22c3465880d4ab2b5fea250bebf115439b1e436a0ec6af0400306d55",
+      "scripts/rc6_fci_namespace_transport.py": "2cc162a269efe3af0540128d71c1d6e9598f85d1632776fdf5054efd5dddfa27",
+      "scripts/rc6_fci_namespace_workflow.py": "1d04ba98bda394846361053da6c7ee6473d35ddcad4892ef6248c574023e3a23",
+      "scripts/rc6_main_ci_scope.py": "8f2bffbba38ad2b1b8232f238aa3b368e6db1fe792579ea9c3a1e7ba7cd2c789",
+      "scripts/rc6_managed_release.py": "2c5c42bd8d2b1e49393f7a3629dbc119e777738ad9b9344abdbea479e90a0ec0",
+      "scripts/rc6_r163_trusted_postrun_byte_audit.py": "dbb155348c00288c5d634ced26782d23fa60fc03fb55e35feac2ae0fe24c3ebe",
+      "tests/test_rc6_control_provenance_canary.py": "bd271c27c1c11dd02b9fb3c9580993ff6c1ebfdfa2b6b07396a0ad5209fa524a",
+      "tests/test_rc6_fci_namespace_diagnostic.py": "c5f834b2f1797afd9365e6683a32ee6f85d3bc8b317b1e23f0b16cb92fa8e0bb",
+      "tests/test_rc6_workflow_authority_guard.py": "f744639fd00a6c85874e3c908c05b2df3018cbdef4dcc152ed99aabd298f61dd"
+    },
+    "first_attempt_only": true,
+    "mutation_authority": false,
+    "one_shot": true,
+    "original": {
+      "host_procedure": "BLOQUEADO",
+      "initial_health": "VALIDADO_RUNTIME",
+      "phase": "COMPLETE",
+      "physical_installation": "DESPLEGADO",
+      "promotion_run_attempt": 1,
+      "promotion_run_id": 52764168258,
+      "runtime_artifact_digest": "sha256:6f14a8ca4016adc93f84c3c94102ac7380bd3d35a8fb66c6a8cbfe33df598ad7",
+      "runtime_artifact_id": 18245759840,
+      "runtime_receipt_sha256": "2ba58df16bd838a78425044a9231b09aa2e1737f45d035b906904a3781a03198",
+      "source_sha": "c2c334897bb9579256586529d4fa72b6b91bc2ee",
+      "source_tree": "1e2a554a777d4a5bc98ba4febdf0256ae4122754"
+    },
+    "previous_revision_sha256": "2ef355a6356f7e891aa195a6d735444e77e8170d369ce3f279046c6b4e221a85",
+    "previous_schedule_revision_sha256": "b1aa77e2ff47e30a73d64ca5daf89f2dd412867ddd9c0a5d348e709c86ad9545",
+    "prior_files_sha256": {
+      "tests/test_rc6_control_provenance_canary.py": "e81588cfbb25d4a5c8b71fdcbcada621802bb937ef6b5720248ec15f1524d9c1",
+      "tests/test_rc6_workflow_authority_guard.py": "3935e3c2b6e70e88893305bb0cc778eafefd2ccab9d5eb6c49970c7c10690d1c"
+    },
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "refresh_authority": false,
+    "release_authority": false,
+    "role": "EXACT_FCI_NAMESPACE_FAILURE_METADATA_ONLY",
+    "runtime_authority": false,
+    "schema": "rc6.github-managed-exact-fci-namespace-diagnostic.v1",
+    "server_enforced_read_only": false,
+    "source_stage": "CONFIGURED_MAIN",
+    "workflow": ".github/workflows/rc6-fci-namespace-diagnostic.yml"
   }
 }

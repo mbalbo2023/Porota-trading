@@ -353,7 +353,7 @@ def run(repo, sha, tree):
     with tempfile.TemporaryDirectory(prefix="rc6-source-proof-", dir=scratch) as temp:
         junit = Path(temp) / "product.junit.xml"
         result = quiet(repo, [sys.executable, "-B", "-m", "scripts.rc6_ci_parallel_runner",
-                              "--source-engineering", "--source-workers", str(workers),
+                              "--source-engineering", "--source-workers", str(workers), "--schedule-diagnostic",
                               "--source-sha", sha, "--source-tree-sha", tree,
                               "--repo", str(repo), "--shards", "16", "--output-junit", str(junit)],
                        timeout=3600)
@@ -374,7 +374,16 @@ def run(repo, sha, tree):
         lines = result.stdout.splitlines()
         require(len(lines) == 1 and lines[0].startswith("RC6_PARALLEL_PILOT="),
                 "SOURCE_PRODUCT_QUORUM_INVALID")
-        return verify_receipt(json.loads(lines[0].split("=", 1)[1]), sha, tree, junit, expected_workers=workers)
+        proof = verify_receipt(json.loads(lines[0].split("=", 1)[1]), sha, tree, junit, expected_workers=workers)
+        # Only after existing authenticated source-quorum checks. Never relay
+        # raw child stderr, multiple lines, unknown keys, or test observations.
+        try:
+            from scripts.rc6_ci_shard_schedule_diagnostic import parse_source_capture, emit_report
+            emit_report(parse_source_capture(getattr(result, "stderr", ""), expected_lanes=workers),
+                        expected_lanes=workers)
+        except Exception:
+            pass
+        return proof
 
 
 def main():

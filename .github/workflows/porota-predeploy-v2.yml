@@ -401,6 +401,12 @@ jobs:
           ' >/dev/null
           test "$functional_result" -eq 0
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$functional")" = '0|false'
+          # Timings are diagnostic only. Do not relay the private code log,
+          # alter the canonical receipt, or grant a successful test result.
+          python3 -B -m scripts.rc6_ci_shard_schedule_diagnostic \
+            --extract-image-log "$STAGE/code-tests.log" --receipt "$STAGE/release/code-tests.json" \
+            --source-sha "$CANDIDATE_SHA" --source-tree "$CANDIDATE_TREE_SHA" --image-id "$IMAGE_ID" 2>/dev/null \
+            || printf '%s\n' 'RC6_SHARD_SCHEDULE_DIAGNOSTIC_UNVERIFIED|scope=OFFHOST_DIAGNOSTIC_ONLY|automatic_go=NO'
 
       - name: Exercise the candidate dashboard in Chromium on synthetic data
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'

@@ -325,6 +325,7 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
     receipt_lock = threading.RLock()
     latest_progress = None
     latest_diagnostic = None
+    schedule_observations = []
 
     def on_progress(stage, index, completed):
         nonlocal latest_progress
@@ -352,7 +353,8 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
                     output_junit=Path(temp) / "governed-tests.xml",
                     progress=on_progress, sdk_profiles=True,
                     diagnostic_progress=on_diagnostic,
-                    **({"governed_concurrent": True} if workers == 2 else {}))
+                    **({"governed_concurrent": True, "schedule_diagnostic": schedule_observations.append}
+                       if workers == 2 else {}))
             except (shard_runner.ParallelRunnerRed, OSError, ValueError,
                     subprocess.TimeoutExpired):
                 receipt = _failclosed_start_receipt(
@@ -517,6 +519,15 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
         receipt["managed_ci"] = verify_managed_ci_receipt(
             managed_ci, expected_sha=identity["source_sha"], expected_tree=identity["source_tree"])
     output.write_text(json.dumps(receipt, sort_keys=True) + "\n")
+    # Local terminal timing is separate from code-tests.json; the current
+    # protected workflow still captures this stderr line in its private log.
+    if workers == 2:
+        try:
+            from scripts.rc6_ci_shard_schedule_diagnostic import emit_report
+            timing = schedule_observations[0] if len(schedule_observations) == 1 else None
+            emit_report(timing, expected_lanes=workers)
+        except Exception:
+            pass
     return receipt
 
 
