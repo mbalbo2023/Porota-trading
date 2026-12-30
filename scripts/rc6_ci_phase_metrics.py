@@ -21,6 +21,27 @@ PHASES = {
 }
 
 
+# Version 1 remains byte-compatible for historical consumers. V2 tracks the
+# current managed main jobs; parse each job separately (parallel wall time is
+# not the sum of durations across jobs).
+PHASES_V2 = {
+    "Execute exact source product quorum in isolated hosted runner": "SOURCE_PRODUCT",
+    "Run discovered control-plane tests": "CONTROL_REGRESSION",
+    "Verify exact protected-main CI quorum": "CI_ADMISSION",
+    "Build candidate exactly once": "DOCKER_BUILD_ONCE",
+    "Build isolated hash-verified archival SDK test overlay": "ARCHIVE_OVERLAY",
+    "Test code and actual PAPER HTTP behavior on the same image": "EXACT_IMAGE_TESTS",
+    "Exercise the candidate dashboard in Chromium on synthetic data": "SYNTHETIC_BROWSER",
+    "Export and validate the immutable release": "RELEASE_EXPORT",
+    "Upload one validated artifact": "ARTIFACT_UPLOAD",
+    "Verify exact immutable Predeploy artifact": "ARTIFACT_ADMISSION",
+    "Verify and download the exact tested release": "ARTIFACT_DOWNLOAD",
+    "Execute rootless procedure and verify physical receipt": "PHYSICAL_DEPLOY",
+    "Verify the actual authenticated dashboard with Playwright": "PHYSICAL_BROWSER",
+    "Record the integral audit verdict": "AUDIT_VERDICT",
+}
+
+
 class PhaseMetricsInvalid(ValueError):
     pass
 
@@ -46,8 +67,10 @@ def analyze(payload: object) -> dict:
     if not isinstance(payload, dict) or set(payload) != {
             "schema_version", "run_id", "source_sha", "steps"}:
         _invalid()
-    if type(payload["schema_version"]) is not int or payload["schema_version"] != 1:
+    if type(payload["schema_version"]) is not int or payload["schema_version"] not in {1, 2}:
         _invalid()
+    version = payload["schema_version"]
+    phases = PHASES if version == 1 else PHASES_V2
     run_id, sha = payload["run_id"], payload["source_sha"]
     if type(run_id) is not int or not 0 < run_id < 10**17:
         _invalid()
@@ -73,11 +96,12 @@ def analyze(payload: object) -> dict:
                  not isinstance(raw["conclusion"], str)) or
                 raw["conclusion"] not in {None, "success", "failure", "cancelled", "skipped"}):
             _invalid()
-        if name not in PHASES:
+        if name not in phases:
             unknown += 1
             continue  # No dynamic step label is copied to public evidence.
-        key = PHASES[name]
-        if raw["status"] != "completed" or raw["conclusion"] is None:
+        key = phases[name]
+        if (raw["status"] != "completed" or raw["conclusion"] is None
+                or (version == 2 and raw["conclusion"] == "skipped")):
             results[key] = {"state": "NO_VERIFICADO"}
             continue
         if raw["started_at"] is None or raw["completed_at"] is None:
@@ -96,12 +120,12 @@ def analyze(payload: object) -> dict:
             "elapsed_seconds": seconds,
         }
     measured = [x for x in results.values() if x["state"] == "MEASURED"]
-    return {"schema_version": 1, "run_id": run_id, "source_sha": sha,
+    return {"schema_version": version, "run_id": run_id, "source_sha": sha,
             "analysis_mode": "READ_ONLY", "automatic_go": False,
-            "phase_count_expected": len(PHASES),
+            "phase_count_expected": len(phases),
             "phase_count_measured": len(measured),
             "unknown_step_count": unknown,
             "observed_phase_seconds_sum": round(sum(x["elapsed_seconds"] for x in measured), 3),
-            "timing_status": "COMPLETE_PHASE_SAMPLE" if len(measured) == len(PHASES)
+            "timing_status": "COMPLETE_PHASE_SAMPLE" if len(measured) == len(phases)
                              else "PARTIAL_PHASE_SAMPLE",
-            "phases": {k: results.get(k, {"state": "NO_VERIFICADO"}) for k in PHASES.values()}}
+            "phases": {k: results.get(k, {"state": "NO_VERIFICADO"}) for k in phases.values()}}

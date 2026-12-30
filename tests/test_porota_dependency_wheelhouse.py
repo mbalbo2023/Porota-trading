@@ -1,5 +1,8 @@
 """The approved Python migration manifest cannot admit alternate closures or source URLs."""
 import copy
+import hashlib
+import os
+from unittest.mock import patch
 import io
 import json
 import tarfile
@@ -114,6 +117,82 @@ class TestFrozenDependencyWheelhouse(unittest.TestCase):
         self.assertTrue(is_runtime_relevant("tests/fixtures/rc6_py312_parity.json"))
         self.assertFalse(is_runtime_relevant("tests/fixtures/archive/requirements.archive.lock.txt"))
         self.assertFalse(is_runtime_relevant("tests/fixtures/archive/requirements.archive.cp312-linux-amd64.json"))
+
+
+class TestVerifiedInputCache(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.cache = self.root / "cache"
+        self.downloads = self.root / "downloads"
+        self.cache.mkdir()
+        self.downloads.mkdir()
+        self.content = b"verified input bytes"
+        self.record = {"file": "exact.whl", "size": len(self.content),
+                       "sha256": hashlib.sha256(self.content).hexdigest()}
+        self.source = self.cache / self.record["file"]
+        self.target = self.downloads / self.record["file"]
+
+    def test_valid_cache_reuses_only_verified_bytes_without_network(self):
+        self.source.write_bytes(self.content)
+        with patch.object(wheelhouse, "acquire", side_effect=AssertionError("network")):
+            self.assertEqual(wheelhouse.acquire_input(self.record, self.downloads, self.cache), "HIT")
+        self.assertEqual(self.target.read_bytes(), self.content)
+        self.assertNotEqual(self.source.stat().st_ino, self.target.stat().st_ino)
+
+    def test_miss_corruption_and_aliases_fall_back_to_original_acquisition(self):
+        def fetch(record, destination):
+            (destination / record["file"]).write_bytes(self.content)
+        external = self.root / "outside"
+        external.write_bytes(self.content)
+        for kind in ("missing", "wrong_hash", "wrong_size", "symlink", "hardlink", "fifo", "directory"):
+            with self.subTest(kind=kind):
+                if kind == "wrong_hash":
+                    self.source.write_bytes(b"x" * len(self.content))
+                elif kind == "wrong_size":
+                    self.source.write_bytes(self.content + b"x")
+                elif kind == "symlink":
+                    self.source.symlink_to(external)
+                elif kind == "hardlink":
+                    os.link(external, self.source)
+                elif kind == "fifo":
+                    os.mkfifo(self.source)
+                elif kind == "directory":
+                    self.source.mkdir()
+                with patch.object(wheelhouse, "acquire", side_effect=fetch) as network:
+                    self.assertEqual(wheelhouse.acquire_input(self.record, self.downloads, self.cache), "MISS")
+                    network.assert_called_once()
+                self.assertEqual(self.target.read_bytes(), self.content)
+                self.target.unlink()
+                if kind == "directory":
+                    self.source.rmdir()
+                elif kind != "missing":
+                    self.source.unlink()
+        self.assertEqual(external.read_bytes(), self.content)
+
+    def test_conflicting_destination_never_overwritten_or_removed(self):
+        self.source.write_bytes(self.content)
+        self.target.write_bytes(b"existing")
+        with patch.object(wheelhouse, "acquire") as network:
+            with self.assertRaises(FileExistsError):
+                wheelhouse.acquire_input(self.record, self.downloads, self.cache)
+            network.assert_not_called()
+        self.assertEqual(self.target.read_bytes(), b"existing")
+
+    def test_symlink_cache_directory_is_not_followed(self):
+        self.source.write_bytes(self.content)
+        alias = self.root / "alias"
+        alias.symlink_to(self.cache, target_is_directory=True)
+        with patch.object(wheelhouse, "acquire") as network:
+            self.assertEqual(wheelhouse.acquire_input(self.record, self.downloads, alias), "MISS")
+            network.assert_called_once()
+
+    def test_cache_record_path_must_be_manifest_filename(self):
+        with patch.object(wheelhouse, "acquire") as network:
+            with self.assertRaises(ValueError):
+                wheelhouse.acquire_input(self.record | {"file": "../escape.whl"}, self.downloads, self.cache)
+            network.assert_not_called()
 
 
 if __name__ == "__main__":

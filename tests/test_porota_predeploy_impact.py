@@ -111,6 +111,56 @@ class PredeployImpactTests(unittest.TestCase):
             self.classify()
 
 
+    def test_impact_advice_for_small_test_only_change_never_authorizes_skips(self):
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_fci.py").write_text("def test_fci(): pass\n")
+        self.commit()
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        report = module.regression_advice(self.root, self.base, self.git("rev-parse", "HEAD"))
+        self.assertEqual(report["mode"], "FOCAL_FIRST")
+        self.assertEqual(report["focal_test_paths"], ["tests/test_fci.py"])
+        self.assertTrue(report["full_release_quorum_required"])
+        self.assertFalse(report["automatic_go"])
+
+    def test_impact_advice_unmapped_or_security_change_is_full(self):
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        for path in ("app.py", "Dockerfile", "requirements.lock.txt", "tests/conftest.py"):
+            with self.subTest(path=path):
+                dest = self.root / path
+                dest.parent.mkdir(exist_ok=True)
+                dest.write_text("changed\n")
+                head = self.commit()
+                report = module.regression_advice(self.root, self.base, head)
+                self.assertEqual(report["mode"], "FULL_FIRST")
+                self.assertTrue(report["full_release_quorum_required"])
+                self.assertFalse(report["automatic_go"])
+
+    def test_impact_advice_removed_test_does_not_qualify_focal(self):
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_fci.py").write_text("def test_fci(): pass\n")
+        before = self.commit()
+        (self.root / "tests/test_fci.py").unlink()
+        head = self.commit()
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        self.assertEqual(module.regression_advice(self.root, before, head)["mode"], "FULL_FIRST")
+
+    def test_impact_advice_domain_change_prioritizes_consumers_but_not_other_gates(self):
+        (self.root / "tests").mkdir()
+        for name in ("test_rc6_fund.py", "test_rc6_risk.py", "test_other.py"):
+            (self.root / "tests" / name).write_text("def test_case(): pass\n")
+        (self.root / "rc6_fund_paper_runtime.py").write_text("x=1\n")
+        before = self.commit()
+        (self.root / "rc6_fund_paper_runtime.py").write_text("x=2\n")
+        head = self.commit()
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        report = module.regression_advice(self.root, before, head)
+        self.assertEqual(report["mode"], "FOCAL_FIRST")
+        self.assertIn("FCI", report["domains"])
+        self.assertIn("tests/test_rc6_fund.py", report["focal_test_paths"])
+        self.assertIn("tests/test_rc6_risk.py", report["focal_test_paths"])
+        self.assertTrue(report["full_release_quorum_required"])
+
+
 class RequiredEvidenceBranchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

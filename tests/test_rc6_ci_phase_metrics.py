@@ -71,5 +71,23 @@ class TestPhaseMetrics(unittest.TestCase):
             timings.analyze(report)
 
 
+    def test_current_pipeline_v2_measures_real_step_labels_without_legacy_rewrite(self):
+        report = timings.analyze(payload(
+            step("Execute exact source product quorum in isolated hosted runner"),
+            step("Test code and actual PAPER HTTP behavior on the same image", conclusion="failure"),
+            step("Execute rootless procedure and verify physical receipt"),
+            step("Verify the actual authenticated dashboard with Playwright"),
+        ) | {"schema_version": 2})
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual(report["phase_count_measured"], 4)
+        self.assertEqual(report["phases"]["EXACT_IMAGE_TESTS"]["conclusion"], "failure")
+        self.assertFalse(report["automatic_go"])
+
+    def test_current_pipeline_skipped_phase_is_not_measured(self):
+        report = timings.analyze(payload(step("Exercise the candidate dashboard in Chromium on synthetic data",
+                                              conclusion="skipped")) | {"schema_version": 2})
+        self.assertEqual(report["phases"]["SYNTHETIC_BROWSER"]["state"], "NO_VERIFICADO")
+
+
 if __name__ == "__main__":
     unittest.main()
