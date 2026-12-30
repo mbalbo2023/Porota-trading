@@ -1012,39 +1012,12 @@
       "id": "ARCH-SCC-010",
       "reason": "Pre-existing possible-import SCC in pinned candidate. Explicit debt, not permission for any new cyclic edge.",
       "members": [
-        "rc6_trader_dashboard/annual.py",
-        "rc6_trader_dashboard/catalog_controls.py",
-        "rc6_trader_dashboard/components.py",
-        "rc6_trader_dashboard/daily.py",
-        "rc6_trader_dashboard/datasets.py",
         "rc6_trader_dashboard/history.py",
-        "rc6_trader_dashboard/paper_evidence.py",
-        "rc6_trader_dashboard/projection.py",
-        "rc6_trader_dashboard/view_common.py"
+        "rc6_trader_dashboard/projection.py"
       ],
       "edges": [
-        ["rc6_trader_dashboard/annual.py", "rc6_trader_dashboard/components.py"],
-        ["rc6_trader_dashboard/annual.py", "rc6_trader_dashboard/history.py"],
-        ["rc6_trader_dashboard/annual.py", "rc6_trader_dashboard/projection.py"],
-        ["rc6_trader_dashboard/annual.py", "rc6_trader_dashboard/view_common.py"],
-        ["rc6_trader_dashboard/catalog_controls.py", "rc6_trader_dashboard/components.py"],
-        ["rc6_trader_dashboard/catalog_controls.py", "rc6_trader_dashboard/projection.py"],
-        ["rc6_trader_dashboard/components.py", "rc6_trader_dashboard/annual.py"],
-        ["rc6_trader_dashboard/components.py", "rc6_trader_dashboard/projection.py"],
-        ["rc6_trader_dashboard/daily.py", "rc6_trader_dashboard/projection.py"],
-        ["rc6_trader_dashboard/datasets.py", "rc6_trader_dashboard/catalog_controls.py"],
-        ["rc6_trader_dashboard/datasets.py", "rc6_trader_dashboard/components.py"],
-        ["rc6_trader_dashboard/datasets.py", "rc6_trader_dashboard/paper_evidence.py"],
-        ["rc6_trader_dashboard/datasets.py", "rc6_trader_dashboard/projection.py"],
         ["rc6_trader_dashboard/history.py", "rc6_trader_dashboard/projection.py"],
-        ["rc6_trader_dashboard/paper_evidence.py", "rc6_trader_dashboard/components.py"],
-        ["rc6_trader_dashboard/paper_evidence.py", "rc6_trader_dashboard/projection.py"],
-        ["rc6_trader_dashboard/projection.py", "rc6_trader_dashboard/catalog_controls.py"],
-        ["rc6_trader_dashboard/projection.py", "rc6_trader_dashboard/daily.py"],
-        ["rc6_trader_dashboard/projection.py", "rc6_trader_dashboard/history.py"],
-        ["rc6_trader_dashboard/projection.py", "rc6_trader_dashboard/paper_evidence.py"],
-        ["rc6_trader_dashboard/view_common.py", "rc6_trader_dashboard/components.py"],
-        ["rc6_trader_dashboard/view_common.py", "rc6_trader_dashboard/datasets.py"]
+        ["rc6_trader_dashboard/projection.py", "rc6_trader_dashboard/history.py"]
       ]
     },
     {

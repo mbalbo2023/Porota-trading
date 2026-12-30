@@ -49,13 +49,31 @@ class Disk(unittest.TestCase):
         finally:os.close(fd)
 
     def test_full_receipt_exact_sizes_and_two_free_definitions(self):
-        r=self.observe()
+        # A busy shared CI filesystem can change between independent statvfs
+        # calls, even when this private fixture never writes. Capture the real
+        # kernel observation used by the receipt, not a later global cut.
+        identity=self.data.stat()
+        expected=[]
+        real_fstat,real_fstatvfs=os.fstat,os.fstatvfs
+        def measured(fd):
+            meta=real_fstat(fd)
+            v=real_fstatvfs(fd)
+            if (meta.st_dev,meta.st_ino)==(identity.st_dev,identity.st_ino):
+                expected.append(v)
+            return v
+        with patch.object(p.os,"fstatvfs",side_effect=measured):
+            r=self.observe()
         self.assertEqual(r["state"],"OBSERVED",r)
         self.assertEqual(p.validate_disk_receipt(r),r)
-        v=os.statvfs(self.data)
+        self.assertEqual(len(expected),1)
+        v=expected[0]
         fs=r["filesystems"]["data"]
+        self.assertEqual(fs["total_bytes"],v.f_blocks*v.f_frsize)
         self.assertEqual(fs["free_bytes"],v.f_bfree*v.f_frsize)
         self.assertEqual(fs["available_bytes"],v.f_bavail*v.f_frsize)
+        self.assertEqual(fs["total_inodes"],v.f_files)
+        self.assertEqual(fs["free_inodes"],v.f_ffree)
+        self.assertEqual(fs["available_inodes"],v.f_favail)
         self.assertEqual(r["databases"]["observer"]["main"]["logical_bytes"],self.obs.stat().st_size)
         self.assertEqual(r["databases"]["observer"]["main"]["allocated_bytes"],self.obs.stat().st_blocks*512)
         self.assertEqual(r["databases"]["observer"]["wal"],{"state":"OBSERVED","present":False,"logical_bytes":0,"allocated_bytes":0})
@@ -63,6 +81,25 @@ class Disk(unittest.TestCase):
         self.assertEqual(r["release_sources"]["files"],1)
         self.assertFalse(r["deletion_authority"])
         self.assertEqual(r["binding"],"NO_VERIFICADO")
+
+    def test_filesystem_free_and_available_are_distinct_kernel_fields(self):
+        # Filesystems need not reserve a percentage for root, so actual CI
+        # free/available can coincide. A controlled statvfs observation proves
+        # the independent byte and inode formulas even on those filesystems.
+        import types
+        v=types.SimpleNamespace(f_frsize=8192,f_blocks=10000,f_bfree=8000,f_bavail=7000,
+                                f_files=5000,f_ffree=4000,f_favail=3000)
+        fd=os.open(self.data,p.FLAGS)
+        try:
+            with patch.object(p.os,"fstatvfs",return_value=v) as read:
+                fs=p.filesystem(fd)
+            read.assert_called_once_with(fd)
+            self.assertEqual(fs["total_bytes"],81920000)
+            self.assertEqual(fs["free_bytes"],65536000)
+            self.assertEqual(fs["available_bytes"],57344000)
+            self.assertEqual((fs["total_inodes"],fs["free_inodes"],fs["available_inodes"]),
+                             (5000,4000,3000))
+        finally:os.close(fd)
 
     def test_private_ancestor_hold_does_not_block_root_or_open_descendant(self):
         (self.local/"state").chmod(0o775)

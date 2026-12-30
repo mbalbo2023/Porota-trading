@@ -4331,7 +4331,7 @@
       "scripts/rc6_ancestor_metadata_workflow.py": "bcf15bcd604923fac15107b6772aa0734a2080f8de93c83e7f60b8908b2f106f",
       "scripts/rc6_ancestor_mode_metadata.py": "d56d84ff507ce4f750fc64e9662b4ce7d2fab0de61edb0cfa2bdb39de4481e8f",
       "tests/fixtures/rc6_ancestor_metadata_predecessor.json": "dd52ef7d4e8a783d241e91c8f3f30c031f3d86f07b0806bf04432b067b736ed1",
-      "tests/test_rc6_ancestor_disk_metadata.py": "69d0753258c22a10740e83a089ba1a2076e3e3bc7f4cb54b5ca877bcb9c55455",
+      "tests/test_rc6_ancestor_disk_metadata.py": "47e45a92fb3b655b2909ae52e6b5d5704a83c8908f8a02f61ab60f47b69c0f7b",
       "tests/test_rc6_ancestor_metadata_authority.py": "e4f54947c4871da4f7bef7cd0f7285f9a97dc9700ab1454d941f2d3c121e6d8c",
       "tests/test_rc6_ancestor_mode_metadata.py": "3b3e3dd17470a781b757192c70573b343c32cf9288040a4d0950fa293510092f"
     },
@@ -4485,7 +4485,7 @@
       "tests/test_rc6_ancestor_catalog_custody.py": "b44b690fc3f1558b4e431e786de27e988bb307162fbdf209a02c2df178f64cb4"
     },
     "previous_a386_revision_sha256": "0e142d4b65900de20aabc12dacba2ff5abcfb1696f67c6947e0448ebefcb59c9",
-    "ancestor_revision_sha256": "7d8adfeeb4c3c0e62b4d8c94bf7f65d44d1de0bca014110b18fbeca65192b01e",
+    "ancestor_revision_sha256": "11301e4d8374d406e5bf7f153f843e9ad19d4c1e131c8171f15236ed70d3b24e",
     "previous_promote6_revision_sha256": "edd1155149226b11d5fd142c6125a25087b95f72d4af6e51ded704be7d71773b",
     "archive_authority": false,
     "artifact_admission": false,
