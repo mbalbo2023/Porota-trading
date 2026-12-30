@@ -10,7 +10,7 @@ from scripts import rc6_fci_namespace_failure_v2 as failure
 from scripts import rc6_fci_namespace_workflow as prior
 from scripts import rc6_workflow_authority_guard as guard
 
-SUCCESS="rc6.current-metadata-host-wire.v1"
+SUCCESS="rc6.current-metadata-host-wire.v2"
 HOST_HOLD="rc6.current-metadata-host-hold-wire.v1"
 TRANSPORT_HOLD="rc6.current-metadata-transport-hold.v1"
 

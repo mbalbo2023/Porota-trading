@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+from itertools import groupby
 import json
 import re
 from statistics import median, stdev
@@ -359,15 +360,22 @@ def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper
                 cumulative = 0.0
                 points = []
                 ordered = sorted(comparable_rows, key=lambda row: (-row["components"][metric]["value"], row["identity"]))
-                for index, row in enumerate(ordered, 1):
-                    value = row["components"][metric]["value"]
-                    cumulative += value
-                    points.append({"rank": index, "identity": row["identity"], "value": value,
-                                   "cumulative_share": cumulative / total if total > 0 else None})
-                    # Empirical percentile inside family/market/currency/unit.
-                    peers = [other["components"][metric]["value"] for other in comparable_rows]
-                    rank_value = sum(other < value for other in peers) + sum(other == value for other in peers) / 2
-                    row["components"][metric]["group_percentile"] = rank_value / len(peers)
+                # Ordered descending already. Each equal-value group shares the
+                # empirical midrank: (number strictly below + half of ties) / n.
+                # Traverse ties once; do not scan all peers for each instrument.
+                index = 0
+                size_of_group = len(ordered)
+                for _, tied in groupby(ordered, key=lambda row: row["components"][metric]["value"]):
+                    tied_rows = list(tied)
+                    rank_value = size_of_group - index - len(tied_rows) + len(tied_rows) / 2
+                    group_percentile = rank_value / size_of_group
+                    for row in tied_rows:
+                        index += 1
+                        value = row["components"][metric]["value"]
+                        cumulative += value
+                        points.append({"rank": index, "identity": row["identity"], "value": value,
+                                       "cumulative_share": cumulative / total if total > 0 else None})
+                        row["components"][metric]["group_percentile"] = group_percentile
                 curves.append({"group": list(group), "metric": metric, "unit": unit,
                                "members_with_evidence": len(ordered), "total": total, "points": points})
         for row in members:

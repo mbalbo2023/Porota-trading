@@ -15,6 +15,8 @@ from scripts import rc6_current_metadata_broad_transport as t
 from scripts import rc6_failed_physical_current_metadata as meta
 from scripts import rc6_failed_physical_current_metadata_producer as p
 from scripts import rc6_retired_v3_metadata_census_max as c
+from scripts import rc6_fci_namespace_probe as fci_probe
+import rc6_iol_observation_paths as fci_paths
 
 ROOT=Path(__file__).resolve().parents[1]
 def expected():
@@ -42,11 +44,21 @@ def effective():
 def bound():
     return ("private daemon",{"observer":(100,"2026-12-30T12:00:00Z",0),
                               "dashboard":(101,"2026-12-30T12:00:00Z",0)})
+def fci_wire():
+    return {"schema":fci_probe.SCHEMA,"state":"OBSERVED_METADATA_ONLY",
+            "files":{n:{"present":False,"kind":"MISSING","single_link":None,"owner_matches":None}
+                     for n in (*fci_probe.FILES,*fci_probe.LEGACY_FILES)},
+            "legacy_env_present":{n:False for n in fci_probe.LEGACY_ENV},
+            "observer_root_config":"DEFAULT","collector_root_effective":"FORCED_CANONICAL", "observer_cache_config":"DEFAULT",
+            "possible_writer_root_blockers":[],"effective_fci_failure_cause":"NO_VERIFICADO",
+            "content_reads":0,"content_hashes":0,"writes":0,"provider_calls":0,
+            "refresh_authority":False,"archive_authority":False,"deletion_authority":False,"runtime_authority":False,
+            "server_enforced_read_only":False,"automatic_go":False}
 def wire(census):
     b=bound()
     out=p.assemble(expected(),"2026-12-30T12:01:00Z","2026-12-30T12:01:01Z",b,b,
                    (None,b"",None,None),configured(),effective(),census)
-    return {"schema":h.SUCCESS_SCHEMA,"role":h.ROLE,"receipt":out,**h.ORIGINAL,
+    return {"schema":h.SUCCESS_SCHEMA,"role":h.ROLE,"receipt":out,"fci_namespace":fci_wire(),**h.ORIGINAL,
             "current_binding":"OBSERVED_EXACT_PHYSICAL_PAPER_ZERO_PAUSE","real_orders_sent":0,
             "historical_integral_audit":"BLOQUEADO"}
 
@@ -68,9 +80,40 @@ def test_broad_receiver_exact_success_and_hold_exit_pairing_no_leak():
         lambda q:q["receipt"]["retired_declaration_comparison"].update(counts_equal=True),
         lambda q:q["receipt"]["historical_retired_declaration"]["inventory"].update(bytes=0),
         lambda q:q["receipt"]["container_configured_metadata"]["observer"]["configured_limits"].update(cpu_shares=True),
+        lambda q:q.pop("fci_namespace"),
+        lambda q:q.update(schema="rc6.current-metadata-host-wire.v1"),
+        lambda q:q["fci_namespace"].update(effective_fci_failure_cause="CONFIRMED"),
+        lambda q:q["fci_namespace"].update(content_reads=1),
+        lambda q:q["fci_namespace"].update(provider_calls=1),
+        lambda q:q["fci_namespace"].update(archive_authority=True),
+        lambda q:q["fci_namespace"].update(possible_writer_root_blockers=["IOL_OBSERVATION_CUSTODY_REQUIRED"]),
+        lambda q:q["fci_namespace"]["files"].update(arbitrary_path="SECRET"),
     ):
         y=deepcopy(x);change(y)
         with pytest.raises(r.BroadHold):r.decode_wire(r.canonical(y),0)
+
+def test_bound_namespace_actual_probe_and_receiver_no_content_or_new_authority(tmp_path,monkeypatch):
+    # Actual pinned metadata helper against a synthetic filesystem and fixed
+    # observer config; no Docker, provider, SQLite or source bytes read.
+    monkeypatch.setattr(fci_probe,"ROOT",tmp_path)
+    monkeypatch.setattr(fci_paths,"HOST_ROOT",tmp_path)
+    (tmp_path/fci_probe.LEGACY_FILES[0]).write_bytes(b"NOT_EXPORTED")
+    (tmp_path/fci_probe.FILES[0]).symlink_to("never-followed")
+    observer={"Config":{"Env":[fci_probe.LEGACY_ENV[0]+"=SECRET_VALUE",fci_probe.CACHE_ENV+"=/legacy/cache"]}}
+    import builtins
+    def disallow(*args,**kwargs):raise AssertionError("read/write not permitted")
+    # capture needs only lstat; any application content open would fail.
+    with patch.object(builtins,"open",disallow),patch.object(os,"open",disallow):
+        a=h.capture_fci_namespace(fci_probe,fci_paths,1000,observer)
+        b=h.capture_fci_namespace(fci_probe,fci_paths,1000,observer)
+    assert a==b and a["possible_writer_root_blockers"]==[
+        "IOL_OBSERVATION_RETIRED_CONFIGURATION","IOL_OBSERVATION_WRITER_CACHE_CONFLICT_OR_RETIRED_PATH",
+        "IOL_OBSERVATION_CUSTODY_REQUIRED","IOL_OBSERVATION_CANONICAL_PATH_UNSAFE"]
+    x=wire({**c.fixed_receipt(),"state":"BLOQUEADO","reason":"ACCESS_DENIED"});x["fci_namespace"]=a
+    raw=r.canonical(x);assert len(raw)<r.MAX_WIRE and b"NOT_EXPORTED" not in raw and b"SECRET_VALUE" not in raw
+    assert r.decode_wire(raw,0)==x
+    monkeypatch.setattr(fci_paths,"HOST_ROOT",tmp_path/"other")
+    with pytest.raises(h.Hold):h.capture_fci_namespace(fci_probe,fci_paths,1000,observer)
 
 def test_census_same_traversal_max_count_disagrees_no_custody(tmp_path):
     db=tmp_path/c.DB_RELATIVE;db.parent.mkdir(parents=True);db.write_bytes(b"native")
@@ -119,7 +162,18 @@ def test_payload_fixed_exact_source_bytes_and_malformed_actor_hold():
     names={t.ACTOR,*[n.replace(".","/")+".py" for n in h.CONTROL_PINS]}
     new={n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in names}
     payload=t.build_payload(ROOT,old,v2,new,expected(),("123456","nyc3"))
-    assert 64*1024<len(payload)<=t.MAX_STDIN
+    # Actual exact-source payload; only this role receives the minimal fixed
+    # larger envelope and the probe must come from immutable V1 pins.
+    assert 80*1024<len(payload)<=t.MAX_STDIN==88*1024
+    assert h.PROBE_PIN==old[t.prior.PROBE]
+    for invalid_old in ({**old,t.prior.PROBE:"0"*64}, {k:v for k,v in old.items() if k!=t.prior.PROBE}):
+        with pytest.raises(ValueError):t.build_payload(ROOT,invalid_old,v2,new,expected(),("123456","nyc3"))
+    with pytest.raises(ValueError):t.build_payload(ROOT,old,v2,dict(new,**{t.prior.PROBE:h.PROBE_PIN}),expected(),("123456","nyc3"))
+    fake_popen=lambda *a,**k:pytest.fail("oversized input cannot execute")
+    flags=t.prior.SSH_FLAGS
+    import shlex
+    argv=("/usr/bin/ssh",*flags,"-i","/tmp/rc6-audit-ssh-test/key","-o","UserKnownHostsFile=/tmp/rc6-audit-ssh-test/known","--","porotaadmin@example.invalid",shlex.join(t.prior.REMOTE_COMMAND))
+    with pytest.raises(t.TransportHold):t._bounded_exchange(argv,b"x"*(t.MAX_STDIN+1),_popen=fake_popen)
     # Nothing executes on real host: malformed request stops before fixed host identity.
     raw=b"RC6_FIXED_REQUEST={}\n"+(ROOT/t.ACTOR).read_bytes()
     proc=subprocess.run([sys.executable,"-I","-B","-S","-"],input=raw,capture_output=True,timeout=5)

@@ -137,6 +137,36 @@ class TradeabilityTests(unittest.TestCase):
         self.assertEqual(len(report["concentration_curves"]), 6)
         self.assertEqual([row["rank"] for row in report["rows"][:3]], [1, 2, 3])
 
+    def test_empirical_midrank_ties_zero_and_isolated_currency_groups(self):
+        assets = [instrument("C"), instrument("A"), instrument("B"),
+                  instrument("D"), instrument("E"), instrument("U", currency="USD"),
+                  instrument("MISSING")]
+        values = (0, 10, 10, 10, 20, 10)
+        history = [row for asset, value in zip(assets, values) for row in daily(asset, value)]
+        report = ranking(assets, history=history)
+        indexed = {row["ticker"]: row for row in report["rows"]}
+        for metric in ("median_volume", "median_turnover"):
+            # Independent oracle, same empirical definition; each group is separate.
+            for currency in ("ARS", "USD"):
+                peers = [r for r in indexed.values() if r["currency"] == currency
+                         and r["components"][metric]["value"] is not None]
+                for row in peers:
+                    value = row["components"][metric]["value"]
+                    expected = (sum(other["components"][metric]["value"] < value for other in peers)
+                                + sum(other["components"][metric]["value"] == value for other in peers) / 2) / len(peers)
+                    self.assertEqual(row["components"][metric]["group_percentile"], expected)
+            self.assertNotIn("group_percentile", indexed["MISSING"]["components"][metric])
+            self.assertEqual(indexed["U"]["components"][metric]["group_percentile"], 0.5)
+            self.assertEqual(indexed["A"]["components"][metric]["group_percentile"], 0.5)
+            self.assertEqual(indexed["C"]["components"][metric]["group_percentile"], 0.1)
+            self.assertEqual(indexed["E"]["components"][metric]["group_percentile"], 0.9)
+        curve = next(c for c in report["concentration_curves"]
+                     if c["group"] == ["ACCIONES", "BYMA", "ARS"] and c["metric"] == "median_volume")
+        self.assertEqual([point["identity"][0] for point in curve["points"]], ["E", "A", "B", "D", "C"])
+        self.assertEqual([point["rank"] for point in curve["points"]], [1, 2, 3, 4, 5])
+        self.assertEqual(report["real_orders_sent"], 0)
+        self.assertFalse(any(row["directional_authority"] for row in report["rows"]))
+
     def test_nominal_or_wrong_currency_metrics_are_not_fabricated(self):
         history = daily(instrument())
         for row in history:
