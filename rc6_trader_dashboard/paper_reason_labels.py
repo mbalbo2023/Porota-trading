@@ -47,3 +47,14 @@ def display_reason_code(code):
         if current in REASONS:
             return current
     return code
+
+
+SCALPING_REASONS = {
+    "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
+    "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta acreditar volumen en las ventanas observadas.",
+    "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE": "El catálogo no confirmó la identidad apta de las variantes despachadas en este ciclo.",
+    "IOL_SCALPING_MULTIPLE_PRE_SIGNAL_VETOES": "Hubo distintos bloqueos previos a la evaluación. Consultá el resultado de cada variante.",
+    "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE": "Las variantes priorizadas carecen de negocios recientes acreditados en este ciclo.",
+    "IOL_SCALPING_REST_CONFIRMATION_PENDING": "Hay ventanas WebSocket completas que esperan confirmación REST de Current y libro.",
+    "IOL_SCALPING_EVALUATING": "El worker verificó ventanas intradía.",
+}

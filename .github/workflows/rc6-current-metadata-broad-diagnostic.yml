@@ -79,7 +79,7 @@ jobs:
         if-no-files-found: error
         retention-days: 7
   observe:
-    name: Fixed current BYMA T10 resources and retired metadata only
+    name: Fixed current FCI BYMA T10 resources and retired metadata only
     needs: admit
     if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id
       == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected ==

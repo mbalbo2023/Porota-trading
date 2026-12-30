@@ -40,9 +40,13 @@ CONTROL_NAMES=tuple(CONTROL_PINS)
 RESOURCE_PIN="73474d713b589eb172ffe8099331cc69f5bc1b6eeb6c607f8f2839f21c052cb2"
 IDENTITY_PIN='b5be41ce88e21f9b11c2d130385a148159c90609ca8a58dd71b320926bfa0ccc'
 DEVNULL_PIN='82bcaed049b2c9952c492f4661722045d9c68b90c301fc0b50e66fb90fd9a6aa'
+# Immutable FCI V1 probe source; reuse only its bounded metadata helper, not
+# either consumed one-shot lease, action entrypoint or transport authority.
+PROBE_NAME='scripts.rc6_fci_namespace_probe'
+PROBE_PIN='86aebe0a22c3465880d4ab2b5fea250bebf115439b1e436a0ec6af0400306d55'
 ROLE='EXACT_FAILED_PHYSICAL_BROAD_CURRENT_METADATA_ONLY_V1'
 HOST_HOLD_SCHEMA='rc6.current-metadata-host-hold-wire.v1'
-SUCCESS_SCHEMA='rc6.current-metadata-host-wire.v1'
+SUCCESS_SCHEMA='rc6.current-metadata-host-wire.v2'
 ORIGINAL={
     'original_promotion_run_id':52764168258,
     'runtime_receipt_sha256':'2ba58df16bd838a78425044a9231b09aa2e1737f45d035b906904a3781a03198',
@@ -55,9 +59,9 @@ ORIGINAL={
 HOST_STAGES=frozenset({
     'REQUEST','HOST_IDENTITY','FIXED_NULL','INSTALLED_SOURCE','MEMORY_IMPORT','LOCKS',
     'SIDECARS_BEFORE','CURRENT_RELEASE_BEFORE','DOCKER_BOUNDARY_BEFORE','ROLE_INSPECTION_BEFORE',
-    'DATABASE_BEFORE','OPERATOR_PAUSE_BEFORE','METADATA_BEFORE','RESOURCE_BEFORE','RETIRED_DECLARATION','RETIRED_CENSUS',
+    'DATABASE_BEFORE','OPERATOR_PAUSE_BEFORE','METADATA_BEFORE','RESOURCE_BEFORE','FCI_NAMESPACE_BEFORE','RETIRED_DECLARATION','RETIRED_CENSUS',
     'SIDECARS_AFTER','CURRENT_RELEASE_AFTER','DOCKER_BOUNDARY_AFTER','ROLE_INSPECTION_AFTER',
-    'DATABASE_AFTER','OPERATOR_PAUSE_AFTER','METADATA_AFTER','RESOURCE_AFTER','COMPARE_BINDING','SOURCE_REVERIFY','LOCK_RECHECK','WIRE_OUTPUT',
+    'DATABASE_AFTER','OPERATOR_PAUSE_AFTER','METADATA_AFTER','RESOURCE_AFTER','FCI_NAMESPACE_AFTER','COMPARE_BINDING','SOURCE_REVERIFY','LOCK_RECHECK','WIRE_OUTPUT',
 })
 _STAGE='REQUEST'
 _NULL_PAIR=None
@@ -214,7 +218,7 @@ class MemoryLoader(importlib.abc.MetaPathFinder,importlib.abc.Loader):
 
 
 def install_loader(modules):
-    need(type(modules) is dict and set(modules)==set(INSTALLED_PINS)|set(CONTROL_NAMES))
+    need(type(modules) is dict and set(modules)==set(INSTALLED_PINS)|set(CONTROL_NAMES)|{PROBE_NAME})
     need(not set(modules)&set(sys.modules) and 'scripts' not in sys.modules)
     package=types.ModuleType('scripts'); package.__path__=[]; sys.modules['scripts']=package
     # Python is -I -B -S; only stdlib paths may be ambient.
@@ -342,11 +346,18 @@ def binding(host,identity,expected,sides,phase):
     need(sidecars()==sides)
     return manager,current,inspected,(daemon,rows)
 
+def capture_fci_namespace(probe,paths,uid,observer):
+    """Exact existing FCI probe, under the caller's common physical fences."""
+    need(tuple(paths.FILES)==probe.FILES and tuple(paths.LEGACY_FILES)==probe.LEGACY_FILES
+         and set(paths.LEGACY_ENV)==set(probe.LEGACY_ENV) and paths.HOST_ROOT==probe.ROOT
+         and str(paths.CONTAINER_ROOT)==probe.CONTAINER_ROOT and paths.ROOT_ENV==probe.ROOT_ENV and paths.CACHE_ENV==probe.CACHE_ENV)
+    return probe.capture(probe.ROOT,uid,observer)
+
 
 def _observe(request):
     global _SOCKET,_EXPECTED_ROLES,_PAUSE_PROBE,_RESOURCE_PROBE,_EXPECTED_ENV,_NULL_PAIR
     stage('REQUEST')
-    need(type(request) is dict and set(request)=={'expected','metadata_id','metadata_region','metadata_sources','identity_guard','devnull_source','diagnostic_role'})
+    need(type(request) is dict and set(request)=={'expected','metadata_id','metadata_region','metadata_sources','identity_guard','devnull_source','probe_source','diagnostic_role'})
     expected=request['expected']
     need(request['diagnostic_role']==ROLE and type(expected) is dict
          and set(expected)=={'attempt', 'image_id', 'mutation_authority', 'original_promotion_run_id', 'release_manifest_sha256', 'state', 'runtime_receipt_sha256', 'current_runtime_state', 'physical_installation', 'schema', 'source_sha', 'database', 'source_tree', 'admission_authority', 'release_authority', 'automatic_go', 'roles', 'integral_audit', 'role', 'initial_health', 'operator_pause', 'host_procedure'}
@@ -356,8 +367,9 @@ def _observe(request):
          and expected.get('integral_audit')=='BLOQUEADO' and expected.get('current_runtime_state')=='NO_VERIFICADO'
          and all(type(expected.get(k)) is type(ORIGINAL[k]) and expected[k]==ORIGINAL[k] for k in ('source_sha','source_tree','original_promotion_run_id','runtime_receipt_sha256'))
          and all(expected.get(k) is False for k in ('release_authority','admission_authority','mutation_authority','automatic_go')))
-    need(all(type(request[k]) is bytes and 0<len(request[k])<=MAX_MODULE for k in ('identity_guard','devnull_source')))
-    need(sha(request['identity_guard'])==IDENTITY_PIN and sha(request['devnull_source'])==DEVNULL_PIN)
+    need(all(type(request[k]) is bytes and 0<len(request[k])<=MAX_MODULE for k in ('identity_guard','devnull_source','probe_source')))
+    need(sha(request['identity_guard'])==IDENTITY_PIN and sha(request['devnull_source'])==DEVNULL_PIN
+         and sha(request['probe_source'])==PROBE_PIN)
     controls=request['metadata_sources']
     need(type(controls) is dict and set(controls)==set(CONTROL_PINS)
          and all(type(raw) is bytes and 0<len(raw)<=MAX_MODULE and sha(raw)==CONTROL_PINS[name]
@@ -382,11 +394,13 @@ def _observe(request):
             stage('INSTALLED_SOURCE')
             sources,manifest_before=installed_sources(home,expected,expected['release_manifest_sha256'],1000)
             stage('MEMORY_IMPORT')
-            install_loader({**sources,**controls})
+            install_loader({**sources,**controls,PROBE_NAME:request['probe_source']})
             from scripts import porota_rootless_host as host
             from scripts import rc6_failed_physical_current_metadata as meta
             from scripts import rc6_failed_physical_current_metadata_producer as producer
             from scripts import rc6_retired_v3_metadata_census_max as census
+            from scripts import rc6_fci_namespace_probe as probe
+            import rc6_iol_observation_paths as paths
             meta.validate_expected(expected)
             identity=host.Identity.current();need(identity.uid==1000 and identity.name=='porotaadmin')
             need(type(host.RESOURCE_PROBE) is str and sha(host.RESOURCE_PROBE.encode())==RESOURCE_PIN)
@@ -421,6 +435,8 @@ def _observe(request):
                 configured=producer._stable_inspects(manager,current,observer)
                 stage('RESOURCE_BEFORE')
                 effective=producer.sample_resources(manager,current,host)
+                stage('FCI_NAMESPACE_BEFORE')
+                fci=capture_fci_namespace(probe,paths,identity.uid,observer)
                 stage('RETIRED_CENSUS')
                 census_result=census.observe(ROOT,expected['database'],identity.uid)
                 census_result=census.decode_receipt(normalized(census_result))
@@ -430,9 +446,12 @@ def _observe(request):
                 configured2=producer._stable_inspects(manager2,current2,observer2)
                 stage('RESOURCE_AFTER')
                 effective2=producer.sample_resources(manager2,current2,host)
+                stage('FCI_NAMESPACE_AFTER')
+                fci2=capture_fci_namespace(probe,paths,identity.uid,observer2)
                 stage('COMPARE_BINDING')
                 need(before==after and first==second and configured==configured2 and effective==effective2
-                     and historical==producer.historical_declaration(current2))
+                     and historical==producer.historical_declaration(current2) and fci==fci2
+                     and probe._config(observer2)==probe._config(observer))
                 stage('SOURCE_REVERIFY')
                 _,manifest_after=installed_sources(home,expected,expected['release_manifest_sha256'],1000)
                 need(manifest_before==manifest_after)
@@ -441,7 +460,7 @@ def _observe(request):
                 end=datetime.now(timezone.utc)
                 result=producer.assemble(expected,start.isoformat(),end.isoformat(),before,after,first,
                                          configured,effective,census_result)
-                wire={'schema':SUCCESS_SCHEMA,'role':ROLE,'receipt':result,**ORIGINAL,
+                wire={'schema':SUCCESS_SCHEMA,'role':ROLE,'receipt':result,'fci_namespace':fci,**ORIGINAL,
                       'current_binding':'OBSERVED_EXACT_PHYSICAL_PAPER_ZERO_PAUSE','real_orders_sent':0,
                       'historical_integral_audit':'BLOQUEADO'}
                 need(len(normalized(wire))<16384)

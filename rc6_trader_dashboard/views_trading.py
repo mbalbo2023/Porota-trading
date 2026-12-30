@@ -1,6 +1,7 @@
 """Family-specific fields never fall back to an equity signal."""
 from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, lookup, metric, notice, unverified, unknown_value
 from .projection import UNKNOWN, freshness, json_object
+from .paper_reason_labels import SCALPING_REASONS
 from .datasets import PAPER_FAMILY_REASONS, family_summary, paper_family_activity, family_catalog_counts
 from .navigation import view_path
 from .catalog_controls import CATALOG_CLOCK_NOTE, PRIVATE_CIRCUITS, reference_family
@@ -46,15 +47,7 @@ PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes eleg
 PAPER_FAMILY_DETAIL = (*fields("selected|Seleccionadas en el ciclo|count;catalog_variants|Variantes en catálogo|count;ready|Aptas en el registro de catálogo|count;as_of|Corte del escáner|time"),
                        *FAMILY_CATALOG_DETAIL)
 
-SCALPING_REASONS = {
-    "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
-    "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta acreditar volumen en las ventanas observadas.",
-    "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE": "El catálogo no confirmó la identidad apta de las variantes despachadas en este ciclo.",
-    "IOL_SCALPING_MULTIPLE_PRE_SIGNAL_VETOES": "Hubo distintos bloqueos previos a la evaluación. Consultá el resultado de cada variante.",
-    "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE": "Las variantes priorizadas carecen de negocios recientes acreditados en este ciclo.",
-    "IOL_SCALPING_REST_CONFIRMATION_PENDING": "Hay ventanas WebSocket completas que esperan confirmación REST de Current y libro.",
-    "IOL_SCALPING_EVALUATING": "El worker verificó ventanas intradía.",
-}
+
 
 
 

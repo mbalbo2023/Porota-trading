@@ -18,7 +18,7 @@ FILENAME="rc6-current-metadata-broad-diagnostic.yml"
 WORKFLOW=".github/workflows/"+FILENAME
 WORKFLOW_REF=managed.REPO+"/"+WORKFLOW+"@refs/heads/main"
 ENV={**v2.ENV,"GITHUB_WORKFLOW_REF":WORKFLOW_REF}
-SCOPE=["EXACT_PHYSICAL_BINDING","BYMA_HOURS_CALENDAR_PERSISTED_METADATA","SCHEDULED_T10_PERSISTED_METADATA",
+SCOPE=["EXACT_PHYSICAL_BINDING","FCI_NAMESPACE_METADATA_ONLY","BYMA_HOURS_CALENDAR_PERSISTED_METADATA","SCHEDULED_T10_PERSISTED_METADATA",
        "BYMA_REFERENCE_STAGING_METADATA","CONFIGURED_AND_EFFECTIVE_ROLE_CGROUP_METADATA","RETIRED_NON_COLD2_V3_METADATA_CENSUS_MAXIMA"]
 FALSE_FIELDS=v2.FALSE_FIELDS|{"historical_hash_custody","retired_reclaim_authority","timer_mutation_authority",
                              "host_utilization_authority","worker_liveness_authority"}
@@ -54,7 +54,7 @@ def expected_workflow():
     ad["name"]="Authenticate exact failed physical and preserved history receipt"
     ad["steps"][-1]["with"].update({"name":"rc6-current-broad-admit-hold-${{ github.run_id }}-${{ github.run_attempt }}",
                                     "path":"${{ runner.temp }}/rc6-current-broad-admit-hold.json"})
-    ob["name"]="Fixed current BYMA T10 resources and retired metadata only"
+    ob["name"]="Fixed current FCI BYMA T10 resources and retired metadata only"
     ob["steps"][-2]["name"]="Observe exact bound current metadata without mutation"
     ob["steps"][-1]["with"].update({"name":"rc6-current-broad-${{ github.run_id }}-${{ github.run_attempt }}",
                                     "path":"${{ runner.temp }}/rc6-current-broad.json"})
@@ -127,7 +127,11 @@ def _identity(row,*,source,workflow_id,run_id):
          and managed._owner(row.get("actor")) and managed._owner(row.get("triggering_actor"))
          and row.get("status")=="in_progress" and row.get("conclusion") is None,"LEASE")
     c,s=managed._timestamp(row["created_at"]),managed._timestamp(row["run_started_at"])
-    need(c<=s,"LEASE_WINDOW");return {"created_at":c.isoformat(),"run_started_at":s.isoformat()}
+    need(c<=s,"LEASE_WINDOW")
+    # Both timestamps came from the strict GitHub UTC parser. Keep that same
+    # Z-only wire contract for the downstream host verifier, not +00:00.
+    return {"created_at":c.isoformat().replace("+00:00","Z"),
+            "run_started_at":s.isoformat().replace("+00:00","Z")}
 
 def observe_lease(client,repository,source,tree,run_id):
     cap=managed._Capture(client);managed._main(cap,repository,source,tree)

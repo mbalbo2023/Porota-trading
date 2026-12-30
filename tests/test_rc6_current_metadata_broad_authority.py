@@ -17,6 +17,7 @@ def validate(m,pin=None):
 def test_exact_broad_scope_both_unmerged_successors_preserve_prior_rows_and_18_catalog():
     m=manifest();r=validate(m,guard.CURRENT_METADATA_BROAD_REVISION_SHA256)
     assert r["historical_retired_declaration"]==a.HISTORY
+    assert a.SCOPE.count("FCI_NAMESPACE_METADATA_ONLY")==1
     assert a.v2.digest_row(m[a.v2.REVISION])==guard.FCI_NAMESPACE_V2_REVISION_SHA256
     old,schedule=a.v2.predecessor_rows(m)
     assert a.digest_row(old)==a.v2.FCI_PIN and a.digest_row(schedule)==a.v2.SCHEDULE_PIN
@@ -27,6 +28,7 @@ def test_exact_broad_scope_both_unmerged_successors_preserve_prior_rows_and_18_c
 def test_re_pinned_broad_row_cannot_widen_or_rewrite_predecessors():
     for mutate in (
         lambda m:m[a.REVISION].update(scope=a.SCOPE+["DELETE_RETIRED"]),
+        lambda m:m[a.REVISION].update(scope=[x for x in a.SCOPE if x!="FCI_NAMESPACE_METADATA_ONLY"]),
         lambda m:m[a.REVISION].update(role="AUDIT_GO"),
         lambda m:m[a.REVISION].update(workflow=a.v2.WORKFLOW),
         lambda m:m[a.REVISION].update(one_shot=False),
@@ -77,3 +79,64 @@ def test_distinct_new_workflow_identity_does_not_accept_fci_or_replay():
     assert a._identity(row,source="a"*40,workflow_id=456,run_id=123)
     for key,val in (("name",a.v2.NAME),("path",a.first.WORKFLOW),("run_attempt",2),("run_number",2),("run_number",True),("status","completed")):
         with pytest.raises(a.Hold):a._identity(dict(row,**{key:val}),source="a"*40,workflow_id=456,run_id=123)
+
+
+@pytest.mark.parametrize("created,started,canonical_created,canonical_started",[
+    ("2026-12-30T15:00:00Z","2026-12-30T15:01:00Z",
+     "2026-12-30T15:00:00Z","2026-12-30T15:01:00Z"),
+    ("2026-12-30T15:00:00.1Z","2026-12-30T15:00:00.123456Z",
+     "2026-12-30T15:00:00.100000Z","2026-12-30T15:00:00.123456Z"),
+])
+def test_broad_rest_lease_proof_roundtrip_to_real_host_context(monkeypatch,created,started,canonical_created,canonical_started):
+    source,tree,run,wid="a"*40,"b"*40,123,456
+    row={"id":run,"workflow_id":wid,"run_number":1,"run_attempt":1,"head_sha":source,
+         "head_branch":"main","event":"workflow_dispatch","name":a.NAME,"path":a.WORKFLOW,
+         "repository":{"full_name":a.managed.REPO,"id":a.managed.REPO_ID},
+         "head_repository":{"full_name":a.managed.REPO,"id":a.managed.REPO_ID},
+         "actor":{"login":a.managed.OWNER,"id":a.managed.OWNER_ID},
+         "triggering_actor":{"login":a.managed.OWNER,"id":a.managed.OWNER_ID},
+         "status":"in_progress","conclusion":None,"created_at":created,"run_started_at":started}
+    prefix=a.managed.PREFIX
+    rows={prefix+f"/actions/runs/{run}":row, prefix+f"/actions/runs/{run}/attempts/1":row,
+          prefix+f"/actions/workflows/{wid}/runs?per_page=100":{"total_count":1,"workflow_runs":[row]}}
+    client=Mock();client.get_json.side_effect=lambda path:deepcopy(rows[path])
+    # Synthetic REST and historical binding only. Lease producer, proof builder,
+    # source verification, strict timestamp parser and host-context consumer are real.
+    monkeypatch.setattr(a,"context",lambda repo,phase:(ROOT,source,tree,run))
+    monkeypatch.setattr(a.managed,"_main",lambda *args:None)
+    monkeypatch.setattr(a.managed,"_workflow",lambda *args:wid)
+    monkeypatch.setattr(a.v2,"authenticate_previous_failure",lambda *args:deepcopy(a.v2.PREVIOUS_FAILURE))
+    expected={"synthetic_binding":True}
+    monkeypatch.setattr(a,"authenticate_original_and_retired",lambda *args:(expected,deepcopy(a.HISTORY)))
+    for name,pair in a.first.HOST_ALIASES.items():
+        monkeypatch.delenv(name,raising=False);monkeypatch.delenv(pair,raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN",raising=False)
+    m=manifest();authority_row=validate(m,guard.CURRENT_METADATA_BROAD_REVISION_SHA256)
+    kwargs=dict(client=client,control_repository=ROOT,historical_repository=ROOT,manifest=m,
+                expected_revision_sha256=guard.CURRENT_METADATA_BROAD_REVISION_SHA256,
+                expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,yaml_load=guard._yaml)
+    admitted,got=a.authenticate(phase="admit",**kwargs)
+    refreshed,refreshed_expected=a.authenticate(phase="observe",**kwargs)
+    assert got==refreshed_expected==expected
+    assert a.digest_row(admitted)==a.digest_row(refreshed)
+    proof=json.loads(json.dumps(refreshed,sort_keys=True,separators=(",",":")))
+    # The pre-fix producer fails here before actual SSH/credentials are acquired.
+    a.verify_host_context(ROOT,authority_row,expected,proof)
+    assert proof["lease"]["created_at"]==canonical_created
+    assert proof["lease"]["run_started_at"]==canonical_started
+    for mutate in (
+        lambda p:p["lease"].update(created_at="2026-12-30T15:00:00+00:00"),
+        lambda p:p["lease"].update(run_started_at="2026-12-30T15:00:00-03:00"),
+        lambda p:p["lease"].update(created_at="2026-12-31T15:00:00Z"),
+        lambda p:p["lease"].update(run_attempt=2),
+        lambda p:p["lease"].update(run_number=True),
+        lambda p:p.update(expected_sha256="0"*64),
+        lambda p:p.update(authority_revision_sha256="0"*64),
+        lambda p:p.update(mutation_authority=True),
+    ):
+        bad=deepcopy(proof);mutate(bad)
+        with pytest.raises(ValueError):a.verify_host_context(ROOT,authority_row,expected,bad)
+    # Producer still rejects malformed and reversed source timestamps.
+    for key,val in (("created_at","2026-12-30T15:00:00+00:00"),
+                    ("run_started_at","2026-12-29T15:00:00Z")):
+        with pytest.raises(ValueError):a._identity(dict(row,**{key:val}),source=source,workflow_id=wid,run_id=run)

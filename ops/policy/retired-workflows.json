@@ -3973,17 +3973,17 @@
     "integral_audit_authority": false,
     "mutation_authority": false,
     "new_files_sha256": {
-      ".github/workflows/rc6-current-metadata-broad-diagnostic.yml": "8da4008b93a089828a3e3054fc144efd7f814910c15f07a6a730711994335602",
-      "scripts/rc6_current_metadata_broad_authority.py": "a1f5017d5f5361a80189a18bf584fd037b1eb511f0c3fb39d8ca3dc602c266f0",
-      "scripts/rc6_current_metadata_broad_host.py": "a3b46c94cba52787fb2d12e5cd9c50c33ab30ef651732f4bfc4f21c863d8085a",
-      "scripts/rc6_current_metadata_broad_receiver.py": "e0f076bdea40b1d42bd3e3923c57d672e0ef12c77411f12a5a8494d7c2d9b808",
-      "scripts/rc6_current_metadata_broad_transport.py": "d252afdfd7c16a2117c8fbe029b7033982234c1bf32c6f353b5af592024143fc",
-      "scripts/rc6_current_metadata_broad_workflow.py": "77b44a68bd746fb6e60dc8846863e272de7862b6da965b8c4eb376df72a01f6c",
+      ".github/workflows/rc6-current-metadata-broad-diagnostic.yml": "cd1aca123a24ceca9ad462afba395b5512c0593a88e79cad7e40410c8b6af6ce",
+      "scripts/rc6_current_metadata_broad_authority.py": "dea21ea638bcf99ddf87c084c2b34c2deea2fcb7c908e50537ebe8a44a753808",
+      "scripts/rc6_current_metadata_broad_host.py": "cc64a325d5d1965ee33f3b4ba4ab55e5cab6f7bb410fc1def133566aca2d07d6",
+      "scripts/rc6_current_metadata_broad_receiver.py": "9fa6954b976aeaffd01809ed23a4ed459f8a5b0e30bd009745cbcbf5c23677db",
+      "scripts/rc6_current_metadata_broad_transport.py": "e291c0e23e8c452b4dde20136b44d078a869aaa781dc2a51549a5563d5fa8fb1",
+      "scripts/rc6_current_metadata_broad_workflow.py": "5a83738de4918017bee4d7f4603b749e6676a41156edd74a6fbbe37b797d2ba1",
       "scripts/rc6_failed_physical_current_metadata.py": "515efbed6da0d290018d2ec953122bd01ff426d1180d237d0a099ba29c720c14",
       "scripts/rc6_failed_physical_current_metadata_producer.py": "687db02b11c7458e2c938bd602a74394e484e6b58d5cb5c8d3b5c8a911179de9",
       "scripts/rc6_retired_v3_metadata_census_max.py": "255cd8b52443f8b5d6179c7ba266805d9c08ab8b78d1af3f91f31f7c95703642",
-      "tests/test_rc6_current_metadata_broad.py": "a8449d96e697f13e9e8c40bd764d11a8e10602006253fcb45747cc5b39a6be0d",
-      "tests/test_rc6_current_metadata_broad_authority.py": "c1302083ef9810099d63c7b1f8f1067898bd2df07da5e2d96f0eb68f6639c6ea"
+      "tests/test_rc6_current_metadata_broad.py": "fbf039fdb2192d76749e167a6bc6d5ef39587e73b6cea522e08b734f8025e44a",
+      "tests/test_rc6_current_metadata_broad_authority.py": "f3502f27bdea4f0e0e4ff0a41d90f302a5ce23de53c08db9d9b3e368af641a88"
     },
     "one_shot": true,
     "original": {
@@ -4038,6 +4038,7 @@
     "schema": "rc6.github-managed-exact-broad-current-metadata-diagnostic.v1",
     "scope": [
       "EXACT_PHYSICAL_BINDING",
+      "FCI_NAMESPACE_METADATA_ONLY",
       "BYMA_HOURS_CALENDAR_PERSISTED_METADATA",
       "SCHEDULED_T10_PERSISTED_METADATA",
       "BYMA_REFERENCE_STAGING_METADATA",

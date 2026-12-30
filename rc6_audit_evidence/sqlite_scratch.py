@@ -77,7 +77,7 @@ def _configuration(scratch_root, max_scratch_bytes, reserve_bytes, min_free_inod
         if any(not env.get(ENV_PREFIX + name, "") for name in names):
             raise SnapshotError("SCRATCH_RUNTIME_CONFIGURATION_REQUIRED")
         try:
-            from cg_paper_workspace import artifact_root, database_path
+            from rc6_workspace_path_policy import artifact_root, database_path
             expected = artifact_root(database_path()) / "sqlite-read-scratch"
         except (TypeError, ValueError, OSError):
             raise SnapshotError("SCRATCH_CANONICAL_ROOT_REQUIRED") from None

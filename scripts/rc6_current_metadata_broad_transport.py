@@ -17,9 +17,10 @@ from scripts import rc6_current_metadata_broad_receiver as receiver
 
 ACTOR="scripts/rc6_current_metadata_broad_host.py"
 DEVNULL="scripts/rc6_current_metadata_devnull.py"
-# The exact 3 pinned metadata modules exceed the old FCI-specific 64KiB
-# ceiling. New fixed role-only bound, no arbitrary request/command input.
-MAX_STDIN=80*1024
+# Fixed union of three pinned broad modules and the immutable 4.4 KiB FCI
+# probe. This role-only ceiling accommodates exact reviewed source+admission;
+# it is not a general transport limit or arbitrary request/command input.
+MAX_STDIN=88*1024
 TRANSPORT_HOLD_SCHEMA="rc6.current-metadata-transport-hold.v1"
 TRANSPORT_STAGES=frozenset({"CREDENTIALS","PAYLOAD","SSH_SETUP","SSH_COMMAND","SSH_IO","SSH_TIMEOUT",
                             "SSH_STDOUT_BOUND","REMOTE_EXIT","REMOTE_OUTPUT","WIRE_VALIDATION"})
@@ -46,20 +47,23 @@ def build_payload(root,old_pins,successor_pins,new_pins,expected,metadata):
     need(all(type(x) is dict for x in (old_pins,successor_pins,new_pins)),"PAYLOAD")
     required={ACTOR,*[name.replace(".","/")+".py" for name in host.CONTROL_PINS]}
     need(required<=set(new_pins) and not required&(set(old_pins)|set(successor_pins)),"PAYLOAD")
-    need(prior.IDENTITY in old_pins and DEVNULL in successor_pins
-         and prior.IDENTITY not in successor_pins and DEVNULL not in old_pins,"PAYLOAD")
+    need({prior.IDENTITY,prior.PROBE}<=set(old_pins) and DEVNULL in successor_pins
+         and not {prior.IDENTITY,prior.PROBE}&(set(successor_pins)|set(new_pins))
+         and DEVNULL not in old_pins and DEVNULL not in new_pins,"PAYLOAD")
     meta_id,meta_region=identity.validate_expected_identity(*metadata)
     actor=prior.exact_bytes(root,ACTOR,new_pins)
     ident=prior.exact_bytes(root,prior.IDENTITY,old_pins)
+    probe=prior.exact_bytes(root,prior.PROBE,old_pins)
     devnull=prior.exact_bytes(root,DEVNULL,successor_pins)
-    need(prior.digest(ident)==host.IDENTITY_PIN and prior.digest(devnull)==host.DEVNULL_PIN,"PAYLOAD")
+    need(prior.digest(ident)==host.IDENTITY_PIN and prior.digest(devnull)==host.DEVNULL_PIN
+         and prior.digest(probe)==host.PROBE_PIN,"PAYLOAD")
     controls={}
     for name,pin in host.CONTROL_PINS.items():
         source=prior.exact_bytes(root,name.replace(".","/")+".py",new_pins)
         need(prior.digest(source)==pin,"PAYLOAD")
         controls[name]=source
     request={"expected":expected,"metadata_id":meta_id,"metadata_region":meta_region,"metadata_sources":controls,
-             "identity_guard":ident,"devnull_source":devnull,"diagnostic_role":host.ROLE}
+             "identity_guard":ident,"devnull_source":devnull,"probe_source":probe,"diagnostic_role":host.ROLE}
     payload=("RC6_FIXED_REQUEST = "+repr(request)+"\n").encode()+actor
     need(0<len(payload)<=MAX_STDIN,"PAYLOAD")
     return payload

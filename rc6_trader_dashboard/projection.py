@@ -1392,7 +1392,7 @@ class Projection:
         receipt = json_object(row.get("detail"))
         reason = receipt.get("reason")
         if reason:
-            from .views_trading import SCALPING_REASONS
+            from .paper_reason_labels import SCALPING_REASONS
             row["code"] = SCALPING_REASONS.get(reason, reason)
         row.update(last_attempt_at=receipt.get("attempted_at"), reason_code=reason,
                    priority=receipt.get("priority_reason"))

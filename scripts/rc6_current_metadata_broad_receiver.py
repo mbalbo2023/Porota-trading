@@ -168,7 +168,16 @@ def decode_wire(raw,returncode):
         expected={"schema":host.SUCCESS_SCHEMA,"role":host.ROLE,**host.ORIGINAL,
                   "current_binding":"OBSERVED_EXACT_PHYSICAL_PAPER_ZERO_PAUSE","real_orders_sent":0,
                   "historical_integral_audit":"BLOQUEADO"}
-        keys(x,{*expected,"receipt"});fixed(x,expected);projection(x["receipt"])
+        keys(x,{*expected,"receipt","fci_namespace"});fixed(x,expected);projection(x["receipt"])
+        # Validate the nested metadata using the immutable V1 *decoder only*,
+        # after all shared outer binding/authority fields have been checked.
+        # This local projection never grants or reuses a previous lease, and
+        # no historical wire is emitted or persisted.
+        from scripts import rc6_fci_namespace_transport as fci
+        old={k:x[k] for k in host.ORIGINAL}
+        old.update(schema="rc6.fci-diagnostic-host-wire.v1",receipt=x["fci_namespace"],
+                   current_binding=x["current_binding"],real_orders_sent=x["real_orders_sent"])
+        demand(fci.decode_wire(canonical(old))==old)
         return x
     except (ValueError,TypeError,KeyError,AttributeError,UnicodeError,RecursionError,OverflowError):
         raise BroadHold("CURRENT_METADATA_WIRE_INVALID") from None

@@ -361,6 +361,9 @@ def test_shared_policy_ports_do_not_reenter_producers():
     owners, edges, init, _ = possible_graph(ROOT, policy)
     graph = edges | init
     boundaries = {
+        "rc6_audit_evidence/sqlite_scratch.py": (
+            "cg_paper_workspace.py", "be_paper_engine.py", "bf_production_paper_observer.py",
+        ),
         "rc6_learning_storage.py": (
             "cg_paper_workspace.py", "rc6_audit_evidence/sqlite_scratch.py",
             "be_paper_engine.py", "bi_operational_services.py", "rc6_monthly_learning.py",
@@ -383,6 +386,8 @@ def test_shared_policy_ports_do_not_reenter_producers():
                  "rc6_receipt_primitives.py"):
         assert owners[path] == "DOMAIN_CONTRACT"
     assert {b for a,b in edges if a == "rc6_sqlite_snapshot_contract.py"} == set()
+    assert {b for a,b in edges if a == "rc6_audit_evidence/sqlite_scratch.py"} == {
+        "rc6_sqlite_snapshot_contract.py", "rc6_workspace_path_policy.py"}
 
 
 def test_provider_owner_row_contains_only_current_explicit_factual_paths():
