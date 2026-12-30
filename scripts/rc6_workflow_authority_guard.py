@@ -423,6 +423,18 @@ MANAGED_REVISION = "github_managed_release_revision_20261228"
 # The initial source-only implementation cannot activate an unpinned revision.
 MANAGED_REVISION_SHA256 = "40dc47776b5aebe838a577a9d6f8d49ddf30c19e1a5a44586623060b5322cac3"
 MANAGED_PREDEPLOY = "porota-predeploy-v2.yml"
+MANAGED_SCHEDULE_DIAGNOSTIC_REVISION = "github_managed_predeploy_schedule_diagnostic_successor_20261230"
+MANAGED_SCHEDULE_DIAGNOSTIC_REVISION_SHA256 = "b1aa77e2ff47e30a73d64ca5daf89f2dd412867ddd9c0a5d348e709c86ad9545"
+MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE = {'scripts/rc6_ci_parallel_runner.py': 'ff85ccf7154f344055c4ea4110be45de7dc8882da18c5c5a1b55e5ca02625ee3', 'tests/test_rc6_ci_parallel_runner.py': '4a5aec73fd49e61d020bc587b205e540f0f03fce1d433ae234b22cd3de1dff2a', 'scripts/rc6_ci_source_product.py': '64388074d0045226d698b3af0a0ebd961ebc791244a231d15a30c143ae7f2460', 'scripts/porota_ci.py': '1e2d5fc322b279c1317605fffa0bae295e63eebaaede5dd900b691cf39ae6902'}
+MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE = ('scripts/rc6_ci_shard_schedule_diagnostic.py', 'tests/test_rc6_ci_shard_schedule_diagnostic.py', 'tests/test_rc6_ci_shard_schedule_adapters.py', 'tests/test_rc6_ci_schedule_diagnostic_authority.py')
+FCI_NAMESPACE_REVISION = "github_managed_exact_fci_namespace_diagnostic_20261230"
+FCI_NAMESPACE_REVISION_SHA256 = "ebb3341fb6435bb08ecbf7a6f682606ab2bd66f00268d572b72a16781a542d72"
+FCI_NAMESPACE_WORKFLOW = "rc6-fci-namespace-diagnostic.yml"
+from scripts import rc6_fci_namespace_authority as fci_namespace_authority
+SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
+    | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
+    | set(fci_namespace_authority.SOURCE_FILES)))
+
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
 MANAGED_MAIN_GATE = (
     "github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && "
@@ -1478,6 +1490,57 @@ def _managed_revision(manifest, previous):
     return revision["current_sha256"]
 
 
+
+def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, managed):
+    """Admit one exact, source-only diagnostic successor to the existing pin.
+
+    No historical row, role/catalog, release gate, runtime, or artifact
+    authority is changed. Current managed source must carry the successor;
+    the exact predecessor HOLD fixture must not.
+    """
+    if not managed:
+        require(MANAGED_SCHEDULE_DIAGNOSTIC_REVISION not in manifest,
+                "MANAGED_SCHEDULE_DIAGNOSTIC_STAGE_DENIED")
+        return previous
+    row = manifest.get(MANAGED_SCHEDULE_DIAGNOSTIC_REVISION)
+    denied = ("automatic_go", "release_authority", "artifact_admission",
+              "mutation_authority", "runtime_authority", "diagnostic_authority",
+              "deletion_authority")
+    fields = {"schema", "source_stage", "provenance_mode", "role",
+              "previous_managed_revision_sha256", "prior_sha256", "current_sha256",
+              "prior_source_sha256", "current_source_sha256", *denied}
+    require(type(row) is dict and set(row) == fields
+            and _digest_rows(row) == MANAGED_SCHEDULE_DIAGNOSTIC_REVISION_SHA256
+            and row["schema"] == "rc6.github-managed-predeploy-schedule-diagnostic-successor.v1"
+            and row["source_stage"] == "CONFIGURED_MAIN" and row["provenance_mode"] == MANAGED_MODE
+            and row["role"] == "OFFHOST_DIAGNOSTIC_ONLY"
+            and row["previous_managed_revision_sha256"] == MANAGED_REVISION_SHA256
+            and all(row[key] is False for key in denied)
+            and type(previous) is dict and set(previous) == {MANAGED_PREDEPLOY, MANAGED_PROMOTE}
+            and row["prior_sha256"] == {MANAGED_PREDEPLOY: previous[MANAGED_PREDEPLOY]}
+            and type(row["current_sha256"]) is dict and set(row["current_sha256"]) == {MANAGED_PREDEPLOY}
+            and type(row["current_sha256"][MANAGED_PREDEPLOY]) is str
+            and re.fullmatch(r"[0-9a-f]{64}", row["current_sha256"][MANAGED_PREDEPLOY])
+            and row["current_sha256"][MANAGED_PREDEPLOY] != previous[MANAGED_PREDEPLOY]
+            and row["prior_source_sha256"] == MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE
+            and type(row["current_source_sha256"]) is dict
+            and set(row["current_source_sha256"]) == (set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE)
+                                                     | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE))
+            and all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
+                    for value in row["current_source_sha256"].values()),
+            "MANAGED_SCHEDULE_DIAGNOSTIC_REVISION_INVALID")
+    try:
+        for path, expected in row["current_source_sha256"].items():
+            parts = Path(path).parts
+            require(all(not (root / Path(*parts[:i])).is_symlink() for i in range(1, len(parts)+1))
+                    and (root / path).is_file()
+                    and hashlib.sha256((root / path).read_bytes()).hexdigest() == expected,
+                    "MANAGED_SCHEDULE_DIAGNOSTIC_SOURCE_BYTES_DRIFT")
+    except OSError:
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_MANAGED_SCHEDULE_DIAGNOSTIC_SOURCE_BYTES_DRIFT") from None
+    return dict(previous, **row["current_sha256"])
+
+
 def _preclaim_expected_workflow():
     # No arbitrary inputs or additional job, secret, action, command/tool or
     # artifact path. A source pass is not an assertion of server-side RBAC.
@@ -1752,6 +1815,11 @@ def _preclaim_catalog_contract(root, manifest, *, managed):
     _preclaim_archive_members(root, manifest[PRECLAIM_REVISION], prior["files_sha256"][PRECLAIM_ARCHIVE])
     _access_archive_members(root, prior, retirement["current_files_sha256"][ACCESS_ARCHIVE])
     effective = _retired_budget_effective_pins(manifest, retirement)
+    try:
+        effective = fci_namespace_authority.effective_fixture_pins(manifest,effective,
+            expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed)
+    except fci_namespace_authority.Hold:
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in effective.items()), "ACCESS_SOURCE_BYTES_DRIFT")
@@ -1762,6 +1830,8 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
     require((stage == "SOURCE_BRIDGE_HOLD" and ref is None and not managed)
             or (managed and stage == "CONFIGURED_MAIN" and ref == "main"), "COMPACT_ACTIVATION_NOT_ADMITTED")
     require(managed or MANAGED_REVISION not in manifest, "MANAGED_REVISION_STAGE_DENIED")
+    require(managed or MANAGED_SCHEDULE_DIAGNOSTIC_REVISION not in manifest,
+            "MANAGED_SCHEDULE_DIAGNOSTIC_STAGE_DENIED")
     if managed:
         _managed_revision_row(manifest)
     version_updates = _yaml(root / ".github/dependabot.yml")
@@ -2029,7 +2099,12 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
     require(not set(ATTESTED_KEY_CATALOG) & (set(current) | set(catalog) | set(manifest["operating_workflows"])),
             "ATTESTED_KEY_SUCCESSOR_INVALID")
     preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed)
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names,
+    try:
+        fci_names = fci_namespace_authority.catalog_extension(root,manifest,
+            expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
+    except (fci_namespace_authority.Hold,OSError,ValueError,TypeError,KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names,
             "CATALOG_EXACT_MISMATCH")
     _attested_key_workflow_contract(root)
     attested_pins = dict(attested["files_sha256"])
@@ -2097,6 +2172,11 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             # The old canary test pin is preserved in the reviewed revision;
             # only this new exact fixture/catalog successor changes its bytes.
             hosted_pins[ATTESTED_KEY_HOSTED_TEST] = manifest[ACCESS_RETIREMENT]["current_files_sha256"][ATTESTED_KEY_HOSTED_TEST]
+            try:
+                hosted_pins = fci_namespace_authority.effective_fixture_pins(manifest,hosted_pins,
+                    expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed)
+            except fci_namespace_authority.Hold:
+                raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
@@ -2223,6 +2303,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             "PROMOTE_IDENTITY_REVISION_INVALID")
     managed_pins = (_managed_revision(manifest, {MANAGED_PREDEPLOY: replacements[MANAGED_PREDEPLOY],
                       MANAGED_PROMOTE: identity["current_sha256"]}) if managed else {})
+    managed_pins = _managed_schedule_diagnostic_effective_pins(root, manifest, managed_pins, managed=managed)
     for name, role in catalog.items():
         expected = replacements.get(name, pins[name])
         if name in migrated:

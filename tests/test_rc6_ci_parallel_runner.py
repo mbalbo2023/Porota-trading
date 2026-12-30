@@ -490,6 +490,205 @@ class TestParallelProofRunner(unittest.TestCase):
         self.assertFalse(result["automatic_go"])
         self.assertEqual(len(copies), 2)
 
+    def test_governed_queue_idle_worker_claims_exact_next_shard(self):
+        nodes = [f"tests/test_ci_stub.py::test_case_{i:02d}" for i in range(32)]
+        groups = shards.partition(shards.manifest(SHA, TREE, nodes), 16)
+        fake = FakePytest(require_parallel=False, nodes=nodes)
+        release_first = threading.Event()
+        first_started = threading.Event()
+        lock = threading.Lock()
+        invoked = {}
+        active = set()
+        copies = []
+
+        def copy_worker(repo, target, sha, tree):
+            target.mkdir()
+            copies.append(target)
+            return target
+
+        def invoke(argv, *, cwd, env, timeout=3600):
+            if not any(arg.startswith("--junitxml=") for arg in argv):
+                return fake(argv, cwd=cwd, env=env, timeout=timeout)
+            index = groups.index(argv[argv.index("--") + 1:])
+            with lock:
+                self.assertNotIn(index, invoked)
+                self.assertNotIn(cwd, active)
+                active.add(cwd)
+                invoked[index] = (cwd, env["HOME"], env["TMPDIR"])
+            try:
+                if index == 0:
+                    first_started.set()
+                    self.assertTrue(release_first.wait(timeout=5), "idle lane never claimed shard 2")
+                elif index == 1:
+                    self.assertTrue(first_started.wait(timeout=5))
+                elif index == 2:
+                    self.assertTrue(first_started.is_set())
+                    self.assertNotEqual(invoked[0][0], cwd)
+                    release_first.set()
+                return fake(argv, cwd=cwd, env=env, timeout=timeout)
+            finally:
+                with lock:
+                    active.remove(cwd)
+
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", invoke), \
+                    patch.object(runner, "_private_worker_checkout", side_effect=copy_worker), \
+                    patch.object(runner, "_verify_checkout", wraps=runner._verify_checkout) as custody:
+                result = runner.run(SHA, TREE, repo=REPO, shard_count=16, max_workers=2,
+                                    output_junit=output, governed_concurrent=True)
+            self.assertTrue(output.exists())
+        self.assertEqual(set(invoked), set(range(16)))
+        self.assertEqual(result["executed"], len(nodes))
+        self.assertEqual(result["execution_workers"], 2)
+        self.assertEqual(result["worker_isolation"], "PRIVATE_CHECKOUT_PER_WORKER")
+        self.assertEqual(len(copies), 2)
+        self.assertEqual(len({home for _, home, _ in invoked.values()}), 2)
+        for worker, home, tmp in invoked.values():
+            self.assertEqual(Path(home).parent, worker.parent)
+            self.assertTrue(Path(tmp).is_relative_to(worker.parent))
+            self.assertTrue(any(call.args == (worker, SHA, TREE) for call in custody.call_args_list))
+        self.assertNotEqual(invoked[0][0], invoked[2][0])
+        self.assertFalse(result["automatic_go"])
+
+    def test_governed_queue_ordinary_red_visits_all_sixteen_but_never_quorum(self):
+        nodes = [f"tests/test_ci_stub.py::test_case_{i:02d}" for i in range(32)]
+        groups = shards.partition(shards.manifest(SHA, TREE, nodes), 16)
+        fake = FakePytest(require_parallel=False, nodes=nodes)
+        invoked = []
+        lock = threading.Lock()
+
+        def copy_worker(repo, target, sha, tree):
+            target.mkdir()
+            return target
+
+        def invoke(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            if not any(arg.startswith("--junitxml=") for arg in argv):
+                return result
+            ids = argv[argv.index("--") + 1:]
+            index = groups.index(ids)
+            with lock:
+                invoked.append(index)
+            if index == 0:
+                path = Path(next(a.split("=", 1)[1] for a in argv if a.startswith("--junitxml=")))
+                xml = ET.parse(path)
+                for case, nodeid in zip(xml.iter("testcase"), ids):
+                    case.set("name", nodeid.split("::")[-1])
+                    case.set("file", nodeid.split("::")[0])
+                    ET.SubElement(case, "failure").text = "PRIVATE_ASSERTION"
+                xml.write(path)
+                return subprocess.CompletedProcess(argv, 1, "PRIVATE_TRACE", "")
+            return result
+
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", invoke), \
+                    patch.object(runner, "_private_worker_checkout", side_effect=copy_worker), \
+                    patch.object(runner, "verify_parallel") as quorum:
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=16, max_workers=4,
+                               output_junit=output, governed_concurrent=True)
+                quorum.assert_not_called()
+            self.assertFalse(output.exists())
+        self.assertEqual(sorted(invoked), list(range(16)))
+        self.assertEqual(caught.exception.reason, "SHARD_PYTEST_NONZERO")
+        self.assertTrue(caught.exception.diagnostic_scan["complete"])
+        self.assertEqual(caught.exception.diagnostic_scan["attempted_shards"], 16)
+
+    def test_governed_queue_terminal_signal_stops_unclaimed_shards(self):
+        from types import SimpleNamespace
+        nodes = [f"tests/test_ci_stub.py::test_case_{i:02d}" for i in range(32)]
+        groups = shards.partition(shards.manifest(SHA, TREE, nodes), 16)
+        fake = FakePytest(require_parallel=False, nodes=nodes)
+        second_started = threading.Event()
+        dispatch_stopped = threading.Event()
+        invoked = []
+        lock = threading.Lock()
+
+        def copy_worker(repo, target, sha, tree):
+            target.mkdir()
+            return target
+
+        def invoke(argv, *, cwd, env, timeout=3600):
+            if not any(arg.startswith("--junitxml=") for arg in argv):
+                return fake(argv, cwd=cwd, env=env, timeout=timeout)
+            index = groups.index(argv[argv.index("--") + 1:])
+            with lock:
+                invoked.append(index)
+            if index == 0:
+                self.assertTrue(second_started.wait(timeout=5))
+                return subprocess.CompletedProcess(argv, -9, "PRIVATE_SIGNAL", "")
+            if index == 1:
+                second_started.set()
+                self.assertTrue(dispatch_stopped.wait(timeout=5))
+            return fake(argv, cwd=cwd, env=env, timeout=timeout)
+
+        private_threading = SimpleNamespace(Lock=threading.Lock, RLock=threading.RLock, Event=lambda: dispatch_stopped)
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", invoke), \
+                    patch.object(runner, "threading", private_threading), \
+                    patch.object(runner, "_private_worker_checkout", side_effect=copy_worker), \
+                    patch.object(runner, "verify_parallel") as quorum:
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=16, max_workers=2,
+                               output_junit=output, governed_concurrent=True)
+                quorum.assert_not_called()
+            self.assertFalse(output.exists())
+        self.assertEqual(sorted(invoked), [0, 1])
+        self.assertEqual(caught.exception.reason, "SHARD_PROCESS_SIGNAL")
+        self.assertTrue(dispatch_stopped.is_set())
+
+    def test_governed_queue_dirty_worker_stops_future_claims(self):
+        from types import SimpleNamespace
+        nodes = [f"tests/test_ci_stub.py::test_case_{i:02d}" for i in range(32)]
+        groups = shards.partition(shards.manifest(SHA, TREE, nodes), 16)
+        fake = FakePytest(require_parallel=False, nodes=nodes)
+        second_started = threading.Event()
+        dispatch_stopped = threading.Event()
+        invoked, dirty = [], set()
+        lock = threading.Lock()
+
+        def copy_worker(repo, target, sha, tree):
+            target.mkdir()
+            return target
+
+        def invoke(argv, *, cwd, env, timeout=3600):
+            if argv[:3] == ["git", "status", "--porcelain=v1"] and cwd in dirty:
+                return subprocess.CompletedProcess(argv, 0, "?? mutated.py", "")
+            if not any(arg.startswith("--junitxml=") for arg in argv):
+                return fake(argv, cwd=cwd, env=env, timeout=timeout)
+            index = groups.index(argv[argv.index("--") + 1:])
+            with lock:
+                invoked.append(index)
+            if index == 0:
+                self.assertTrue(second_started.wait(timeout=5))
+                result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+                dirty.add(cwd)
+                return result
+            if index == 1:
+                second_started.set()
+                self.assertTrue(dispatch_stopped.wait(timeout=5))
+            return fake(argv, cwd=cwd, env=env, timeout=timeout)
+
+        private_threading = SimpleNamespace(Lock=threading.Lock, RLock=threading.RLock,
+                                            Event=lambda: dispatch_stopped)
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", invoke), \
+                    patch.object(runner, "threading", private_threading), \
+                    patch.object(runner, "_private_worker_checkout", side_effect=copy_worker), \
+                    patch.object(runner, "verify_parallel") as quorum:
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=16, max_workers=2,
+                               output_junit=output, governed_concurrent=True)
+                quorum.assert_not_called()
+            self.assertFalse(output.exists())
+        self.assertEqual(sorted(invoked), [0, 1])
+        self.assertEqual(caught.exception.reason, "SOURCE_CHECKOUT_DIRTY")
+        self.assertTrue(dispatch_stopped.is_set())
+
     def test_governed_parallel_rejects_infra_error_and_incomplete_scan(self):
         names, invoked, fake = self._ordinary_red_pytest(stop=True)
         def copy_worker(repo, target, sha, tree):

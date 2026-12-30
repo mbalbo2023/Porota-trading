@@ -78,6 +78,15 @@ def repo(tmp_path):
     # still runs against exact predecessor HOLD bytes, not YAML regenerated
     # by flipping booleans or removing the current authority controls.
     restore_exact_hold_fixture(tmp_path)
+    # Archived exact old Predeploy and manifest restored above. Only modern
+    # managed fixture copies the successor source inventories: the prior HOLD
+    # verifier does not bind these successor-only paths.
+    for path in (*guard.MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE,
+                 *guard.MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE,
+                 *[p for p in guard.fci_namespace_authority.SOURCE_FILES if p.startswith("scripts/rc6_fci_namespace_")],
+                 "tests/test_rc6_fci_namespace_diagnostic.py",
+                 guard.fci_namespace_authority.WORKFLOW):
+        (tmp_path/path).unlink(missing_ok=True)
     # This is the exact historical HOLD fixture, not the new managed catalogue.
     # The newly introduced workflow and source paths did not exist in HOLD.
     for path in (*guard.PRECLAIM_NEW_FILES, *guard.ACCESS_NEW_FILES, guard.ACCESS_ARCHIVE):
@@ -107,7 +116,7 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 15
+    assert evidence["catalog_size"] == 16
     assert not (ROOT / guard.PRECLAIM_WORKFLOW_PATH).exists()
     assert not (ROOT / guard.WORKFLOWS / guard.ACCESS_NAME).exists()
     assert (ROOT / guard.ACCESS_ARCHIVE).is_file()

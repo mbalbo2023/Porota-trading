@@ -727,6 +727,13 @@ class SourceBridgeControlTests(unittest.TestCase):
                 self.assertTrue(retired)
                 self.assertNotIn(authority.ACCESS_WORKFLOW_PATH, paths)
             diagnostic = {authority.ACCESS_NAME} if access and not retired else set()
+            fci = authority.FCI_NAMESPACE_REVISION in manifest
+            if fci:
+                self.assertTrue(managed)
+                self.assertEqual(authority.FCI_NAMESPACE_WORKFLOW, "rc6-fci-namespace-diagnostic.yml")
+                diagnostic.add(authority.FCI_NAMESPACE_WORKFLOW)
+            else:
+                self.assertNotIn(".github/workflows/rc6-fci-namespace-diagnostic.yml", paths)
             self.assertEqual(receipt["catalog_size"], 15 + len(diagnostic))
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)

@@ -954,7 +954,8 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         shard_count: int, output_junit: Path,
         max_workers: int | None = None,
         retired_nodeids: list[str] | tuple[str, ...] = (),
-        progress=None, sdk_profiles=False, diagnostic_progress=None, governed_concurrent=False) -> dict:
+        progress=None, sdk_profiles=False, diagnostic_progress=None, governed_concurrent=False,
+        schedule_diagnostic=None) -> dict:
     """Discover globally, execute exact IDs concurrently, attest actual XML."""
     repo = Path(repo).resolve(strict=True)
     output_junit = Path(output_junit)
@@ -1245,6 +1246,22 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             return out
 
         started_parallel = time.monotonic()
+        # Separate, opt-in, in-memory observation; never included in a receipt.
+        schedule = None
+        if governed_concurrent and callable(schedule_diagnostic):
+            try:
+                from scripts.rc6_ci_shard_schedule_diagnostic import ShardScheduleDiagnostic
+                schedule = ShardScheduleDiagnostic(shard_count, max_workers, scheduler="DYNAMIC_FIFO")
+            except Exception:
+                pass
+
+        def observe_schedule(operation, *args):
+            if schedule is not None:
+                try:
+                    getattr(schedule, operation)(*args)
+                except Exception:
+                    pass
+
         receipts = []
         if max_workers == 1:
             # Execute one fresh pytest child at a time. Continue only after
@@ -1264,11 +1281,32 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 error.diagnostic_scan = diagnostic_scan(True)
                 raise error
         elif governed_concurrent:
-            # Fixed worker lanes use non-aliased Git copies and private home/
-            # caches. A lane never runs two pytest processes concurrently.
+            # Private worker lanes use non-aliased Git copies and private
+            # home/caches. A lane never runs two pytest processes concurrently.
+            # Assign the next available whole shard, not a fixed lane stride.
             # Ordinary fully-accounted REDs continue diagnostic coverage;
             # infrastructure/identity errors stop scheduling new work.
             stop = threading.Event()
+            dispatch_lock = threading.Lock()
+            next_shard = 0
+
+            def claim_next_shard(lane):
+                # Assign only an existing, exact partition index. The worker
+                # stays private and serial; no shard is split, re-run or lost.
+                nonlocal next_shard
+                with dispatch_lock:
+                    if stop.is_set() or next_shard >= shard_count:
+                        return None
+                    index = next_shard
+                    next_shard += 1
+                    observe_schedule("claimed", index, lane)
+                    return index
+
+            def stop_dispatch():
+                # Atomic with claiming; a started shard is joined normally.
+                with dispatch_lock:
+                    stop.set()
+
             contexts = []
             for lane in range(max_workers):
                 worker = temp_dir / f"w{lane}"
@@ -1286,29 +1324,37 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 obtained = []
                 worker_repo, private = contexts[lane]
                 try:
-                    for i in range(lane, shard_count, max_workers):
-                        if stop.is_set():
+                    while True:
+                        i = claim_next_shard(lane)
+                        if i is None:
                             break
-                        _verify_checkout(worker_repo, candidate_sha, source_tree_sha)
-                        item = run_one(i, worker_repo, private)
-                        if item is not None:
-                            obtained.append(item)
+                        try:
+                            _verify_checkout(worker_repo, candidate_sha, source_tree_sha)
+                            item = run_one(i, worker_repo, private)
+                            if item is not None:
+                                obtained.append(item)
+                        finally:
+                            observe_schedule("returned", i)
                     _verify_checkout(worker_repo, candidate_sha, source_tree_sha)
                     return obtained
-                except (ParallelRunnerRed, OSError, ValueError):
-                    stop.set()
+                except BaseException:
+                    # Stop future assignments on any unexpected worker exit;
+                    # the original exception is still propagated unchanged.
+                    stop_dispatch()
                     raise
             hard_error = None
+            observe_schedule("dispatch")
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [executor.submit(lane_work, lane) for lane in range(max_workers)]
                 for future in as_completed(futures):
                     try:
                         receipts.extend(future.result())
                     except (ParallelRunnerRed, OSError, ValueError) as error:
-                        stop.set()
+                        stop_dispatch()
                         if hard_error is None:
                             hard_error = error if isinstance(error, ParallelRunnerRed) else ParallelRunnerRed("SUBPROCESS_INVALID")
             _verify_checkout(repo, candidate_sha, source_tree_sha)
+            observe_schedule("join")
             if hard_error is not None:
                 if any(row["status"] == "RED" for row in diagnostic_rows):
                     hard_error.diagnostic_scan = diagnostic_scan(False)
@@ -1359,6 +1405,12 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 "active_scope_verified": "SDK_ABSENT",
                 "archive_scope_verified": "PINNED_OFFHOST_OVERLAY_ONLY",
             }
+        if schedule is not None:
+            try:
+                from scripts.rc6_ci_shard_schedule_diagnostic import publish
+                publish(schedule, schedule_diagnostic)
+            except Exception:
+                pass
         return receipt
 
 
@@ -1373,9 +1425,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="source-only exact product regression; never a release receipt")
     parser.add_argument("--source-workers", type=int, choices=SOURCE_ENGINEERING_WORKER_OPTIONS,
                         default=None, help="bounded source-only worker count")
+    parser.add_argument("--schedule-diagnostic", action="store_true",
+                        help="opt-in offhost terminal timing on successful exact source quorum")
     args = parser.parse_args(argv)
     if args.source_workers is not None and not args.source_engineering:
         parser.error("--source-workers requires --source-engineering")
+    if args.schedule_diagnostic and not args.source_engineering:
+        parser.error("--schedule-diagnostic requires --source-engineering")
+    observations = []
     try:
         if args.source_engineering:
             from scripts import rc6_dual_suite_plan as dual
@@ -1386,7 +1443,8 @@ def main(argv: list[str] | None = None) -> int:
             proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
                         shard_count=args.shards, max_workers=args.source_workers or SOURCE_ENGINEERING_WORKERS,
                         output_junit=args.output_junit,
-                        retired_nodeids=retired, sdk_profiles=True, governed_concurrent=True)
+                        retired_nodeids=retired, sdk_profiles=True, governed_concurrent=True,
+                        **({"schedule_diagnostic": observations.append} if args.schedule_diagnostic else {}))
             proof["status"] = "SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN"
             proof["artifact_admission"] = False
             proof["automatic_go"] = False
@@ -1405,6 +1463,12 @@ def main(argv: list[str] | None = None) -> int:
             print("RC6_PARALLEL_PILOT=RED|automatic_go=NO", file=sys.stderr)
         return 2
     print("RC6_PARALLEL_PILOT=" + json.dumps(proof, separators=(",", ":"), sort_keys=True))
+    if len(observations) == 1:
+        try:
+            print("RC6_SHARD_SCHEDULE_DIAGNOSTIC=" +
+                  json.dumps(observations[0], separators=(",", ":"), sort_keys=True), file=sys.stderr)
+        except Exception:
+            pass
     return 0
 
 
