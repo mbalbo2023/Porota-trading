@@ -12,7 +12,9 @@ from pathlib import Path
 import stat
 import time
 
-MAX_BYTES = 2 * 1024**3
+# Bounded #323 fix-forward: operator-approved 3 GiB after preclaim observed
+# 2293366084 logical bytes. Same scope, byte hashing and all other bounds.
+MAX_BYTES = 3 * 1024**3
 MAX_ENTRIES = 8192
 MAX_SECONDS = 90
 _ARTIFACT_NAMES = ("dynamic-shadow", "dynamic-shadow-deferred",
