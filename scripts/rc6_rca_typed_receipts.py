@@ -30,6 +30,7 @@ DEPLOY_SIGNATURES = {
     ("DEFERRED_LEARNING_CONTINUITY_PREFLIGHT", "DEFERRED_LEARNING_CONTINUITY_BLOCKED"):
         "deferred_learning",
     ("PREFLIGHT", "OWNER_BUSY"): "deploy_owner",
+    ("POSTFLIGHT", "RUNTIME_STARTUP_TIMEOUT"): "runtime_startup",
     ("RETIRED_HISTORY_PREFLIGHT", "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED"):
         "retired_runtime_transition",
     ("COLD2_ROOTLESS_PREFLIGHT", "COLD2_ROOTLESS_OPERATOR_PAUSE_UNVERIFIED"):
@@ -282,6 +283,41 @@ def predeploy_diagnostic(receipt: dict) -> tuple[list[dict], dict]:
         return [], {"state": "REJECTED"}
 
 
+def _startup_timeout_component(receipt):
+    """Distinguish the exact observed signer wait from an unspecified timeout.
+
+    The controller's last classification is a symptom, not proof of market
+    phase, channel failure, or causal precedence over other pending checks.
+    Never copy PIDs, digests, raw reasons or other controller data to RCA.
+    """
+    controller = receipt.get("controller")
+    if (receipt.get("market_provider") != "IOL_REST"
+            or receipt.get("fixed_income_sale_requested") is not True
+            or receipt.get("transition_started") is not True
+            or type(controller) is not dict
+            or set(controller) != {"status", "reason", "fixed_income_sale"}
+            or controller["status"] != "PENDING"
+            or controller["reason"] != "FI_PAPER_SALE_ACTIVATION_PENDING"):
+        return "runtime_startup"
+    sale = controller["fixed_income_sale"]
+    if (type(sale) is not dict
+            or set(sale) != {"state", "model", "variants", "release_sha256", "policy_sha256",
+                             "signer_key_sha256", "signer_pid"}
+            or sale["state"] != "SIGNER_PENDING"
+            or sale["model"] not in ("VERSIONED_IOL_INTRADAY_PAPER_ASSUMPTIONS", "RELEASE_REVIEWED_IOL_REST_VN")
+            or sale["signer_pid"] is not None or sale["signer_key_sha256"] is not None):
+        return "runtime_startup"
+    variants = sale["variants"]
+    if variants is not None and (type(variants) is not int or variants < 0):
+        return "runtime_startup"
+    for key in ("release_sha256", "policy_sha256"):
+        digest = sale[key]
+        if (type(digest) is not str or len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)):
+            return "runtime_startup"
+    return "fixed_income_sale_signer_pending"
+
+
 def normalize(receipt_bytes: bytes, metadata: object, *, expected_schema: str | None = None) -> dict:
     """Purely parse one exact receipt. Reject malformed or mismatched evidence."""
     if not isinstance(metadata, dict) or set(metadata) != META_FIELDS:
@@ -350,6 +386,8 @@ def normalize(receipt_bytes: bytes, metadata: object, *, expected_schema: str | 
                     continuity = receipt.get("deferred_deploy_continuity")
                     if not isinstance(continuity, dict) or continuity.get("schema") != "rc6.deferred-deploy-continuity.v1" or continuity.get("state") != "UNBRIDGED_EVIDENCE":
                         component = None
+                if component == "runtime_startup":
+                    component = _startup_timeout_component(receipt)
                 if component:
                     events.append(event(component, phase, state, code))
             relay = receipt.get("release_evidence")

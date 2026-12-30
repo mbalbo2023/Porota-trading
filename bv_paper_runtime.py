@@ -1443,6 +1443,11 @@ def run_reader(store, stop, *, phase_fn=None, store_factory=None):
         return _reader_status_write(store, state, detail)
 
     try:
+        # The supervisor's key channel is one-shot per child PID, not per
+        # trading session. Attest its independent signer before the calendar
+        # loop without a store, broker, market reader or order authority.
+        from rc6_fixed_income_sale_witness import exit_reader_witness_from_environment
+        sale_witness = exit_reader_witness_from_environment(None)
         while not stop.is_set():
             phase = phase_fn()
             if phase != "OPEN":
@@ -1454,7 +1459,11 @@ def run_reader(store, stop, *, phase_fn=None, store_factory=None):
                     reader = None
                     next_login = 0.0
                 if loaded:
-                    policy = sale_witness = None
+                    policy = None
+                    # Release session/DB references, not the protected key.
+                    # Reopening in this PID must not consume a second FD.
+                    if sale_witness is not None:
+                        sale_witness.store = None
                     if store_factory is not None:
                         active_store = None
                     loaded = False
@@ -1472,11 +1481,11 @@ def run_reader(store, stop, *, phase_fn=None, store_factory=None):
                     EXIT_POLL_SECONDS, IOLExitStatusUnavailable, connect_iol_gateway_reader,
                     iol_gateway_reader_needs_reattach,
                 )
-                from rc6_fixed_income_sale_witness import exit_reader_witness_from_environment
                 if active_store is None:
                     active_store = store_factory()
                 policy = _role_component("PaperSessionPolicy")()
-                sale_witness = exit_reader_witness_from_environment(active_store)
+                if sale_witness is not None:
+                    sale_witness.store = active_store
                 loaded = True
             if reader is None:
                 if time.monotonic() < next_login:
@@ -1522,6 +1531,8 @@ def run_reader(store, stop, *, phase_fn=None, store_factory=None):
                 next_login = time.monotonic() + (EXIT_POLL_SECONDS if local_probe else 60)
                 stop.wait(5)
     finally:
+        if sale_witness is not None:
+            sale_witness.store = None
         try:
             status("STOPPED")
         finally:
