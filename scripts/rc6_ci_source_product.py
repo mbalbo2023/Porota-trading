@@ -232,9 +232,16 @@ def verify_receipt(proof, sha, tree, junit):
             and proof.get("source_sha") == sha and proof.get("source_tree_sha") == tree
             and proof.get("artifact_admission") is False and proof.get("automatic_go") is False
             and proof.get("runtime_authority") is False and proof.get("ci_activated") is False
-            and proof.get("shards") == 16 and proof.get("execution_workers") == 1
+            and proof.get("shards") == 16
+            and type(proof.get("execution_workers")) is int
+            and proof["execution_workers"] == parallel.SOURCE_ENGINEERING_WORKERS
+            and proof.get("worker_isolation") == "PRIVATE_CHECKOUT_PER_WORKER"
             and positive(proof.get("discovered")) and type(proof.get("executed")) is int
             and proof["executed"] == proof["discovered"], "SOURCE_PRODUCT_QUORUM_INVALID")
+    phases = proof.get("phase_elapsed_ms")
+    require(type(phases) is dict and set(phases) == {"collect", "parallel_test", "quorum"}
+            and all(type(value) is int and 0 <= value <= 3600000 for value in phases.values()),
+            "SOURCE_PRODUCT_QUORUM_INVALID")
     partition = proof.get("sdk_partition")
     require(type(partition) is dict and partition.get("schema") == "rc6.ci.sdk-partition.v1"
             and partition.get("active_scope_verified") == "SDK_ABSENT"
@@ -276,6 +283,8 @@ def verify_receipt(proof, sha, tree, junit):
             "retired_testcases": proof["retired_testcases"], "active": partition["active_collected_executed"],
             "archive": partition["archive_collected_executed"], "collection_sha256": proof["collection_sha256"],
             "junit_sha256": digest, "failures": 0, "errors": 0, "skipped": 0,
+            "execution_workers": proof["execution_workers"], "worker_isolation": proof["worker_isolation"],
+            "phase_elapsed_ms": phases,
             "image": "NOT_BUILT", "artifact": "NOT_CREATED",
             "native_fund_paper": "NOT_EXECUTED_ISOLATED_IMAGE_REQUIRED",
             "runtime": "NO_VERIFICADO", "real_orders_physical": "NO_VERIFICADO",

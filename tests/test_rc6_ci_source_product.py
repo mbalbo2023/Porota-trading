@@ -88,7 +88,9 @@ def proof(tmp_path):
     value = dict(schema_version=1, status="SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN",
                  source_sha=SHA, source_tree_sha=TREE, artifact_admission=False,
                  automatic_go=False, runtime_authority=False, ci_activated=False, shards=16,
-                 execution_workers=1, discovered=2, executed=2, retired_testcases=3,
+                 execution_workers=2, worker_isolation="PRIVATE_CHECKOUT_PER_WORKER",
+                 phase_elapsed_ms={"collect": 1, "parallel_test": 2, "quorum": 3},
+                 discovered=2, executed=2, retired_testcases=3,
                  globally_discovered=5, combined_junit_sha256=hashlib.sha256(junit.read_bytes()).hexdigest(),
                  collection_sha256="c"*64, sdk_partition={
                      "schema": "rc6.ci.sdk-partition.v1", "active_scope_verified": "SDK_ABSENT",
@@ -102,6 +104,9 @@ def test_source_receipt_never_claims_image_artifact_or_runtime(tmp_path):
     value, junit = proof(tmp_path)
     result = guard.verify_receipt(value, SHA, TREE, junit)
     assert result["status"] == "SOURCE_ONLY_GREEN"
+    assert result["execution_workers"] == 2
+    assert result["worker_isolation"] == "PRIVATE_CHECKOUT_PER_WORKER"
+    assert result["phase_elapsed_ms"]["parallel_test"] == 2
     assert result["image"] == "NOT_BUILT" and result["artifact"] == "NOT_CREATED"
     assert result["native_fund_paper"] == "NOT_EXECUTED_ISOLATED_IMAGE_REQUIRED"
     assert result["runtime"] == "NO_VERIFICADO" and result["artifact_admission"] is False
@@ -111,6 +116,8 @@ def test_source_receipt_never_claims_image_artifact_or_runtime(tmp_path):
     ("status", "GREEN_QUORUM_OFFLINE_ONLY"), ("source_sha", "d"*40), ("source_tree_sha", "e"*40),
     ("artifact_admission", True), ("automatic_go", True), ("runtime_authority", True),
     ("ci_activated", True), ("executed", 1), ("shards", 15), ("globally_discovered", 4),
+    ("execution_workers", 1), ("worker_isolation", "SHARED"),
+    ("phase_elapsed_ms", {"collect": -1, "parallel_test": 2, "quorum": 3}),
 ])
 def test_receipt_wrong_source_authority_or_quorum_denied(tmp_path, field, wrong):
     value, junit = proof(tmp_path)
