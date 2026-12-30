@@ -179,17 +179,8 @@ _EQUITY_DISPATCH = fields(
     "equity_dispatch.reason|Motivo del cupo aplicado por Equity")
 
 
-_CAPACITY_SELECTOR_TIMING = fields(
-    "selector_timing.state|Timing del selector PAPER (corte actual)|status;"
-    "selector_timing.reason|Motivo del timing no acreditado;"
-    "selector_timing.source_as_of|Reloj del corte de timing|datetime;"
-    "selector_timing.selector_wall_seconds|Tiempo total de cálculo del selector (s)|number;"
-    "selector_timing.selector_cpu_seconds|CPU total del selector (s)|number;"
-    "selector_timing.poll_seconds|Cadencia configurada del selector (s)|number")
-
-
 def CAPACITY_DETAIL(row):
-    columns = tuple(field for field in (*_CAPACITY_SELECTOR_TIMING, *_CAPACITY_WORKER, *_EQUITY_DISPATCH, *_CAPACITY_SAMPLE)
+    columns = tuple(field for field in (*_CAPACITY_WORKER, *_EQUITY_DISPATCH, *_CAPACITY_SAMPLE)
                     if lookup(row, field.key) is not None or lookup(row, field.key + "_reason"))
     if row.get("engine") == "SCALPING":
         columns += tuple(field for field in _CAPACITY_EVENT_TOTALS if lookup(row, field.key) is not None)

@@ -1916,6 +1916,96 @@ class DeploymentFailureTests(unittest.TestCase):
     def test_managed_closed_without_pause_is_also_held_before_claim(self):
         self.managed_window_hold("CLOSED")
 
+    def test_managed_retired_inventory_byte_budget_is_typed_before_claim(self):
+        from scripts.rc6_retired_runtime_custody import inventory
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        database = self.root / host.DB_RELATIVE
+        archive = database.parent / "artifacts" / database.name / "dynamic-shadow-deferred-archive"
+        archive.mkdir(parents=True)
+        performance = database.parent / (database.name + ".performance.sqlite")
+        pack = archive / "pack.json.gz"
+        # Historical measured coordinates, simulated with sparse files only.
+        for path, size in ((performance, 1966653440), (pack, 233310656)):
+            with path.open("wb") as stream:
+                stream.truncate(size)
+            self.assertEqual(path.stat().st_size, size)
+            self.assertLess(path.stat().st_blocks * 512, 1024**2)
+        current = self.identity.state / "current.json"
+        before = current.read_bytes()
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value="OPEN"), patch.object(
+                manager, "resume_cleanup", wraps=manager.resume_cleanup) as cleanup, patch(
+                "scripts.rc6_retired_runtime_custody.inventory", wraps=inventory) as observed_inventory:
+            with self.assertRaisesRegex(host.Hold, "RETIRED_HISTORY_INVENTORY_UNVERIFIED"):
+                manager.deploy(self.root, SHA, TREE, "31-1")
+            cleanup.assert_not_called()
+            observed_inventory.assert_called_once_with(database, hash_bytes=False)
+        self.assertEqual(manager.receipt["phase"], "RETIRED_HISTORY_PREFLIGHT")
+        self.assertEqual(manager.receipt["retired_history_inventory_failure"], {
+            "schema": "rc6.retired-history-inventory-failure.v1", "reason": "RETIRED_HISTORY_BUDGET",
+            "dimension": "TOTAL_BYTES", "observed": 2199964096, "limit": 2147483648})
+        self.assertNotIn("managed_promotion_claim", manager.receipt)
+        self.assertFalse((self.identity.state / "consumed-promotions").exists())
+        self.assertEqual(current.read_bytes(), before)
+        self.assertTrue(all(call[:2] in (("container", "ls"), ("container", "inspect"))
+                            or (call[:2] == ("container", "exec") and call[-1] == host.OPERATOR_PAUSE_PROBE)
+                            for call in manager.docker.calls))
+
+    def test_managed_retired_inventory_io_failure_is_typed_without_raw_message(self):
+        import errno
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value="OPEN"), patch(
+                "scripts.rc6_retired_runtime_custody.inventory",
+                side_effect=PermissionError(errno.EACCES, "private-marker", "/private/path")):
+            with self.assertRaisesRegex(host.Hold, "RETIRED_HISTORY_INVENTORY_UNVERIFIED"):
+                manager.deploy(self.root, SHA, TREE, "31-1")
+        failure = manager.receipt["retired_history_inventory_failure"]
+        self.assertEqual(failure, {"schema": "rc6.retired-history-inventory-failure.v1",
+                                   "reason": "RETIRED_HISTORY_ACCESS_DENIED"})
+        self.assertNotIn("private-marker", json.dumps(failure))
+        self.assertNotIn("/private/path", json.dumps(failure))
+        self.assertNotIn("managed_promotion_claim", manager.receipt)
+        self.assertFalse((self.identity.state / "consumed-promotions").exists())
+
+    def test_managed_legacy_cold2_is_no_longer_active_dependency_or_inventory(self):
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        current_path = self.identity.state / "current.json"
+        previous = json.loads(current_path.read_text())
+        previous.update(cold2_pending={"state": "LEGACY_PENDING"}, cold2_custody={"legacy": "unused"})
+        host.write_json(current_path, previous)
+        cold2 = self.root / "data/deploy" / ("rc6-failed-cold-" + "a"*32)
+        cold2.parent.mkdir(exist_ok=True)
+        cold2.symlink_to(self.root / "nonexistent-cold2-target")
+        result = manager.deploy(self.root, SHA, TREE, "31-1")
+        self.assertEqual(result["state"], "VALIDADO_RUNTIME")
+        self.assertNotIn("cold2_pending", result)
+        self.assertNotIn("cold2_custody", result)
+        self.assertEqual(result["retired_runtime_history"]["state"], "RETIRED_NON_COLD2_HISTORY_PRESERVED")
+        inv = result["retired_runtime_history"]["inventory"]
+        self.assertEqual(inv["schema"], "rc6.retired-history.v3")
+        self.assertEqual(inv["cold2_archive_policy"], "DECOMMISSIONED_OUT_OF_SCOPE")
+        self.assertFalse(result["health"]["retired_history_unchanged"])
+        self.assertTrue(result["health"]["retired_non_cold2_history_unchanged"])
+        self.assertEqual(result["health"]["cold2_archive_policy"], "DECOMMISSIONED_OUT_OF_SCOPE")
+        # Read-only deployment inventory does not delete or traverse old COLD2.
+        self.assertTrue(cold2.is_symlink())
+
+    def test_managed_modern_v1_history_does_not_implicitly_rebind_to_v3(self):
+        self.managed_deploy_fixture()
+        manager = self.manager(previous=True)
+        path = self.modern_paper_predecessor(manager)
+        previous = json.loads(path.read_text())
+        previous["retired_runtime_history"]["state"] = "RETIRED_HISTORY_PRESERVED"
+        previous["retired_runtime_history"]["inventory"]["schema"] = "rc6.retired-history.v1"
+        previous["retired_runtime_history"]["inventory"].pop("cold2_archive_policy")
+        host.write_json(path, previous)
+        with self.assertRaisesRegex(host.Hold, "RETIRED_HISTORY_CHANGED"):
+            manager.deploy(self.root, SHA, TREE, "31-1")
+        self.assertNotIn("managed_promotion_claim", manager.receipt)
+        self.assertFalse((self.identity.state / "consumed-promotions").exists())
+
     def test_managed_paused_preopen_reserves_before_cleanup_and_deploys(self):
         self._managed_paused_phase("PREOPEN")
 
@@ -1954,7 +2044,7 @@ class DeploymentFailureTests(unittest.TestCase):
         current = self.identity.state / "current.json"
         previous = json.loads(current.read_text())
         previous["runtime_topology"] = host.PAPER_RUNTIME_TOPOLOGY
-        previous["retired_runtime_history"] = {"state": "RETIRED_HISTORY_PRESERVED",
+        previous["retired_runtime_history"] = {"state": "RETIRED_NON_COLD2_HISTORY_PRESERVED",
                                                "inventory": inventory(self.root / host.DB_RELATIVE)}
         host.write_json(current, previous)
         for role, cid in previous["roles"].items():
@@ -2169,7 +2259,7 @@ class DeploymentFailureTests(unittest.TestCase):
         current = self.identity.state / "current.json"
         previous = json.loads(current.read_text())
         previous["runtime_topology"] = host.PAPER_RUNTIME_TOPOLOGY
-        previous["retired_runtime_history"] = {"state": "RETIRED_HISTORY_PRESERVED",
+        previous["retired_runtime_history"] = {"state": "RETIRED_NON_COLD2_HISTORY_PRESERVED",
                                                "inventory": inventory(self.root / host.DB_RELATIVE)}
         host.write_json(current, previous)
         for role, cid in previous["roles"].items():

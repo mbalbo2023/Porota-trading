@@ -1,19 +1,24 @@
-"""Static historical segments and fail-closed manifest/reader regressions."""
-import hashlib
+"""Control-only retired-manifest parser; no historical report or SQLite reader."""
+import importlib.util
 import json
 import os
-import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from rc6_performance.common import canonical
-from rc6_performance.report import evidence_report
-from rc6_performance.segments import evidence_paths, manifest_path
-from tests.performance_archive_fixture import AT, make_archive, insert_event
+from scripts import rc6_retired_performance_manifest as parser
+from scripts.rc6_retired_performance_manifest import evidence_paths, manifest_path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_retired_performance_segment_reader_and_duplicate_fixture_are_absent():
+    for path in ("rc6_performance/segments.py", "tests/performance_archive_fixture.py"):
+        assert not (ROOT / path).exists()
+    assert importlib.util.find_spec("rc6_performance.segments") is None
+    assert not hasattr(parser, "evidence_bytes")
 
 
 class EvidenceSegmentTests(unittest.TestCase):
@@ -21,46 +26,31 @@ class EvidenceSegmentTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.evidence = make_archive(self.root / "evidence.db")
+        self.evidence = self.root / "evidence.db"
+        self.evidence.touch()
 
     def make_two_segments(self):
-        successor = make_archive(Path(str(self.evidence) + ".segment.000001.sqlite"))
+        successor = Path(str(self.evidence) + ".segment.000001.sqlite")
+        successor.touch()
         manifest_path(self.evidence).write_text(json.dumps({
             "schema": "rc6.performance-segments.v1", "segments": [self.evidence.name, successor.name],
             "active": successor.name}))
         return successor
 
-    def test_late_old_shard_probe_and_committed_wal_remain_visible(self):
-        successor = self.make_two_segments()
-        with closing(sqlite3.connect(self.evidence)) as old:
-            old.execute("PRAGMA wal_autocheckpoint=0")
-            insert_event(old, "old-wal-key", "market_snapshots", -77, {"value": "committed_in_WAL"})
-            old.execute("INSERT INTO exit_probes VALUES(?,?,?,?)", ("paper-late", "CONDITION", AT, canonical({"from": "OLD"})))
-            old.commit()
-            with closing(sqlite3.connect(successor)) as new, new:
-                insert_event(new, "new-key", "market_snapshots", -76, {"value": "new"})
-                new.execute("INSERT INTO exit_probes VALUES(?,?,?,?)",
-                            ("paper-late", "CONDITION", "2026-11-02T16:26:00-03:00", canonical({"from":"NEW"})))
-            before = self.evidence.read_bytes()
-            before_wal = Path(str(self.evidence) + "-wal").read_bytes()
-            with patch("rc6_performance.report.exit_latencies", return_value={}) as metrics:
-                report = evidence_report(self.evidence)
-            assert self.evidence.read_bytes() == before
-            assert Path(str(self.evidence) + "-wal").read_bytes() == before_wal
-        assert report["selection"]["captured_events"] == 2
-        assert report["selection"]["evidence_segments"] == 2
-        assert report["selection"]["cross_segment_probe_duplicates"] == 1
-        visible = [probe for probe in metrics.call_args.args[0] if probe["paper_id"] == "paper-late"]
-        assert len(visible) == 1
-        assert json.loads(visible[0]["detail_json"])["from"] == "OLD"
 
-    def test_cross_segment_duplicate_capture_key_fails_closed(self):
+
+    def test_control_parser_returns_ordered_membership_without_reading_shards(self):
         successor = self.make_two_segments()
-        for shard in (self.evidence, successor):
-            with closing(sqlite3.connect(shard)) as db, db:
-                insert_event(db, "duplicate-key", "market_snapshots", 1, {"_rowid": 1})
-        with self.assertRaisesRegex(ValueError, "DUPLICATE_EVENT_KEY"):
-            evidence_report(self.evidence)
+        original_open = os.open
+        opened = []
+
+        def record_open(path, flags, *args, **kwargs):
+            opened.append(Path(path))
+            return original_open(path, flags, *args, **kwargs)
+
+        with patch("scripts.rc6_retired_performance_manifest.os.open", side_effect=record_open):
+            self.assertEqual(evidence_paths(self.evidence), (self.evidence, successor))
+        self.assertEqual(opened, [manifest_path(self.evidence)])
 
     def test_missing_or_ambiguous_manifest_shards_fail_closed(self):
         manifest = manifest_path(self.evidence)
@@ -70,7 +60,7 @@ class EvidenceSegmentTests(unittest.TestCase):
             "active": "../untrusted.db"
         }))
         with self.assertRaisesRegex(ValueError, "MANIFEST"):
-            evidence_report(self.evidence)
+            evidence_paths(self.evidence)
         manifest.write_text("{bad-json")
         with self.assertRaisesRegex(ValueError, "MANIFEST"):
             evidence_paths(self.evidence)
@@ -82,12 +72,6 @@ class EvidenceSegmentTests(unittest.TestCase):
             evidence_paths(self.evidence)
 
 
-    def test_manifest_switch_during_report_is_rejected(self):
-        legitimate = evidence_paths(self.evidence)
-        with patch("rc6_performance.report.evidence_paths",
-                   side_effect=[legitimate, legitimate + legitimate]):
-            with self.assertRaisesRegex(ValueError, "CHANGED_DURING_REPORT"):
-                evidence_report(self.evidence)
 
 
     def test_missing_manifest_listed_segment_is_never_silently_skipped(self):
@@ -98,7 +82,7 @@ class EvidenceSegmentTests(unittest.TestCase):
             "active": successor,
         }))
         with self.assertRaisesRegex(ValueError, "MISSING_OR_SYMLINK"):
-            evidence_report(self.evidence)
+            evidence_paths(self.evidence)
 
 
     def test_manifest_size_budget_and_json_depth_fail_closed(self):
@@ -148,7 +132,7 @@ class EvidenceSegmentTests(unittest.TestCase):
                                         st_mode=before.st_mode, st_nlink=before.st_nlink,
                                         st_size=before.st_size, st_mtime_ns=before.st_mtime_ns,
                                         st_ctime_ns=before.st_ctime_ns)
-        with patch("rc6_performance.segments.os.fstat", return_value=changed_inode):
+        with patch("scripts.rc6_retired_performance_manifest.os.fstat", return_value=changed_inode):
             with self.assertRaisesRegex(ValueError, "MANIFEST"):
                 evidence_paths(self.evidence)
 
@@ -169,7 +153,7 @@ class EvidenceSegmentTests(unittest.TestCase):
             manifest.symlink_to(target)
             return genuine_open(path, flags, *args, **kwargs)
 
-        with patch("rc6_performance.segments.os.open", side_effect=swap_before_open):
+        with patch("scripts.rc6_retired_performance_manifest.os.open", side_effect=swap_before_open):
             with self.assertRaisesRegex(ValueError, "MANIFEST"):
                 evidence_paths(self.evidence)
         self.assertTrue(observed)
@@ -189,6 +173,6 @@ class EvidenceSegmentTests(unittest.TestCase):
             os.replace(replacement, manifest)
             return genuine_loads(value)
 
-        with patch("rc6_performance.segments.json.loads", side_effect=replace_then_parse):
+        with patch("scripts.rc6_retired_performance_manifest.json.loads", side_effect=replace_then_parse):
             with self.assertRaisesRegex(ValueError, "MANIFEST"):
                 evidence_paths(self.evidence)

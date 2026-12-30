@@ -122,16 +122,6 @@ def render(p, destination, tab):
                 "detail.recibo_selección.sha256|Huella del recibo de selección;"
                 "detail.recibo_selección.file|Archivo del recibo de selección"),
                 "sistema-selector-paper", 1, label="Recibo del selector PAPER")
-        timing = p.paper_selector_timing
-        scope = ("Recibo histórico PAPER · no constituye timing vigente de rueda."
-                 if timing.get("state") == "HISTORICAL_RECEIPT" else
-                 "Tiempo de cálculo del selector PAPER · recibo vinculado al corte; PID físico no acreditado desde el dashboard.")
-        selector_evidence += "<h3>Timing del selector PAPER</h3><p>" + e(scope) + "</p>"
-        selector_evidence += definition_list(timing, fields(
-            "state|Estado del timing|status;reason|Motivo;phase|Fase observada;"
-            "source_as_of|Reloj del corte|datetime;completed_at|Fin del cálculo|datetime;"
-            "selector_wall_seconds|Tiempo total (s)|number;selector_cpu_seconds|CPU total (s)|number;"
-            "poll_seconds|Cadencia configurada (s)|number"))
         return (f"<section class='panel' id='evidencia-ordenes-reales'><h2>Evidencia de órdenes reales</h2>"
                 f"<p>{e(receipt)}</p></section>"
                 "<section class='panel' id='evidencia-selector-paper'><h2>Selector operativo PAPER</h2>"

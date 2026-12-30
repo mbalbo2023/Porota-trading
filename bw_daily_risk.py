@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value, utc_microseconds
 from bt_caucion_paper import money
-from rc6_performance.writer_timing import WriterTiming
 from rc6_performance.snapshot_writer import (ProjectionWriter, SnapshotUnavailable,
                                              risk_tables_have_triggers)
 
@@ -198,8 +197,8 @@ class DailyRisk:
     def _evaluate_periodic_snapshot(self, at):
         # This optimization serves the supervisor's standalone periodic
         # evaluation, never a caller-owned admission/fill transaction.
-        with WriterTiming("DAILY_RISK") as timing, closing(self.store.connect()) as c, c:
-            writer = ProjectionWriter(c, timing, "DAILY_RISK")
+        with closing(self.store.connect()) as c, c:
+            writer = ProjectionWriter(c, "DAILY_RISK")
             if risk_tables_have_triggers(c):
                 raise SnapshotUnavailable("DAILY_RISK_TRIGGERED_PROJECTION")
             writes, state_params = [], {}
@@ -235,10 +234,8 @@ class DailyRisk:
                         # another redundant read; other fallbacks don't.
                         self._periodic_locked_next = (
                             str(exc) == "PAPER_PROJECTION_SNAPSHOT_BUSY")
-            with WriterTiming("DAILY_RISK") as timing, closing(self.store.connect()) as c, c:
-                timing.before_begin()
+            with closing(self.store.connect()) as c, c:
                 c.execute('BEGIN IMMEDIATE')
-                timing.acquired()
                 return self.evaluate(at, connection=c, quotes=quotes, projection_only=True)
         return self._evaluate_cut(at, connection=connection, quotes=quotes,
                                   projection_only=projection_only)

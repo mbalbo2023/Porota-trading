@@ -298,7 +298,8 @@ def validate_deferred_incomplete_receipt(receipt, release):
 
 
 def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_admin=_FI_ADMIN_HISTORICAL,
-                             shadow_maintenance_pause_sha256=_SHADOW_MAINTENANCE_HISTORICAL, require_paper_only=False):
+                             shadow_maintenance_pause_sha256=_SHADOW_MAINTENANCE_HISTORICAL, require_paper_only=False,
+                             require_current_history=False):
     from scripts.porota_rootless_host import runtime_roles, paper_only_runtime, validate_resource_evidence, fi_admin_request, Hold
 
     require(returncode == 0, 'HOST_COMMAND_FAILED')
@@ -336,16 +337,29 @@ def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_
         validate_resource_evidence(health.get('resources'), paper_only=True)
         custody = receipt.get('retired_runtime_history')
         inv = custody.get('inventory', {}) if type(custody) is dict else {}
-        require(type(custody) is dict and custody.get('state') == 'RETIRED_HISTORY_PRESERVED'
+        require(type(custody) is dict and type(inv) is dict
                 and custody.get('analytical_completion') == 'NO_VERIFICADO'
                 and custody.get('historical_files_modified') is False
-                and health.get('retired_history_unchanged') is True
-                and inv.get('schema') == 'rc6.retired-history.v1'
                 and type(inv.get('inventory_sha256')) is str
                 and re.fullmatch(r'[0-9a-f]{64}', inv['inventory_sha256'])
                 and all(type(inv.get(k)) is int and inv[k] >= 0 for k in ('files', 'entries', 'bytes'))
                 and inv['files'] <= inv['entries'],
                 'RETIRED_HISTORY_CUSTODY_UNVERIFIED')
+        if inv.get('schema') == 'rc6.retired-history.v1':
+            require(not require_current_history and custody.get('state') == 'RETIRED_HISTORY_PRESERVED'
+                    and health.get('retired_history_unchanged') is True
+                    and 'cold2_archive_policy' not in inv and 'cold2_archive_policy' not in health,
+                    'RETIRED_HISTORY_CUSTODY_UNVERIFIED')
+        else:
+            require(inv.get('schema') == 'rc6.retired-history.v3'
+                    and set(inv) == {'schema', 'files', 'entries', 'bytes', 'inventory_sha256', 'cold2_archive_policy'}
+                    and inv.get('cold2_archive_policy') == 'DECOMMISSIONED_OUT_OF_SCOPE'
+                    and custody.get('state') == 'RETIRED_NON_COLD2_HISTORY_PRESERVED'
+                    and health.get('retired_history_unchanged') is False
+                    and health.get('retired_non_cold2_history_unchanged') is True
+                    and health.get('cold2_archive_policy') == 'DECOMMISSIONED_OUT_OF_SCOPE'
+                    and 'cold2_custody' not in receipt and 'cold2_pending' not in receipt,
+                    'RETIRED_HISTORY_CUSTODY_UNVERIFIED')
     elif receipt.get('shadow_isolated'):
         validate_resource_evidence(health.get('resources'))
     require(receipt.get('cleanup', {}).get('state') == 'COMPLETE', 'RUNTIME_CLEANUP_INCOMPLETE')
@@ -727,7 +741,7 @@ def _telegram_ack_integral(receipt):
 def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_succeeded):
     """Record Actions' integral verdict without rewriting the physical result."""
     from scripts.porota_rootless_jobs import release_evidence_valid
-    from scripts.rc6_installed_runtime_metrics import ROLE_RESOURCE_SCOPE, role_resource_metrics_complete
+    from scripts.rc6_installed_runtime_metrics import runtime_functional_health_complete, PERFORMANCE_RETIRED
     from scripts.rc6_trader_sql_audit import trader_source_audit_acceptable
     phases = deployment_phases(receipt)
     checks = {}
@@ -740,7 +754,7 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
     else:
         inventory = _evidence_row(receipt.get('installed_inventory'))
         scheduler = _evidence_row(inventory.get('scheduler'))
-        metrics = _evidence_row(inventory.get('runtime_metrics'))
+        functional = _evidence_row(inventory.get('runtime_functional_health'))
         replay = _evidence_row(receipt.get('synthetic_replay'))
         refreshed = _evidence_row(receipt.get('release_evidence'))
         retired_units = scheduler.get('operational_ppi_units')
@@ -749,16 +763,15 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
             'physical_and_initial_health': (receipt.get('state') == 'VALIDADO_RUNTIME'
                 and _evidence_row(phases['physical_installation']).get('state') == 'DESPLEGADO'
                 and _evidence_row(phases['initial_health']).get('state') == 'VALIDADO_RUNTIME'),
-            'installed_inventory': (_matches_installed(inventory, receipt) and _matches_installed(metrics, receipt)
+            'installed_inventory': (_matches_installed(inventory, receipt) and _matches_installed(functional, receipt)
                 and _complete_sqlite_inventory(inventory)
                 and scheduler.get('state') == 'OBSERVED' and type(requested) is int and requested > 0
                 and requested == scheduler.get('observed_units')
                 and isinstance(retired_units, dict)
                 and all(value == 'INACTIVE_OR_ABSENT' for value in retired_units.values())
-                and metrics.get('state') == 'OBSERVED'
-                and metrics.get('scope') == ROLE_RESOURCE_SCOPE
-                and role_resource_metrics_complete(metrics.get('containers'), receipt)
-                and type(metrics.get('real_orders_sent')) is int and metrics['real_orders_sent'] == 0),
+                and inventory.get('read_only') is True
+                and type(inventory.get('real_orders_sent')) is int and inventory['real_orders_sent'] == 0
+                and runtime_functional_health_complete(functional, receipt)),
             'critical_scheduler_bindings': _evidence_row(scheduler.get('critical_bindings')).get('state') == 'VALIDADO_RUNTIME',
             'unique_observation_timer': _observation_timer_verified(receipt, scheduler),
             'isolated_replay': (_matches_installed(replay, receipt) and replay.get('status') == 'PASS'
@@ -804,7 +817,8 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
                                 'telegram_ack_postflight': telegram_ack,
                                 'bounded_postflight_state': bounded_state,
                                 'trader_sql_reconciliation_state': 'NO_VERIFICADO',
-                                'observed_at': datetime.now(timezone.utc).isoformat(), 'checks': checks}
+                                'observed_at': datetime.now(timezone.utc).isoformat(), 'checks': checks,
+                                'performance_measurement': {'state': 'NO_VERIFICADO', 'reason': PERFORMANCE_RETIRED}}
     decode_error = dashboard.get('receipt_decode_error', dashboard.get('reason'))
     if isinstance(decode_error, str) and decode_error in DASHBOARD_RECEIPT_ERRORS:
         phases['integral_audit']['diagnostics'] = {'dashboard_receipt': decode_error}
@@ -1300,7 +1314,7 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None)
                 if operation in {'deploy', 'migrate'}:
                     try:
                         validate_runtime_receipt(result, release, proc.returncode, download=download, fi_admin=fi_admin,
-                            require_paper_only=True)
+                            require_paper_only=True, require_current_history=True)
                     except ValueError as exc:
                         raise HostFailure(str(exc), result) from exc
                     deployment_phases(result, host_verified=True)

@@ -66,7 +66,9 @@ def test_retirement_history_read_only_and_byte_exact(tmp_path):
     before = {path: hashlib.sha256(path.read_bytes()).hexdigest()
               for path in files if path.is_file()}
     result = inventory(database)
-    assert result["files"] == 3 and result["bytes"] == 21
+    assert result["schema"] == "rc6.retired-history.v3"
+    assert result["cold2_archive_policy"] == "DECOMMISSIONED_OUT_OF_SCOPE"
+    assert result["files"] == 2 and result["bytes"] == 17
     assert result == inventory(database)
     assert {path: hashlib.sha256(path.read_bytes()).hexdigest()
             for path in files if path.is_file()} == before
@@ -75,7 +77,7 @@ def test_retirement_history_read_only_and_byte_exact(tmp_path):
     assert inventory(database)["inventory_sha256"] != result["inventory_sha256"]
     (directory / "report.json").write_bytes(b"historical")
     (archive / "pack").rename(archive / "renamed")
-    assert inventory(database)["inventory_sha256"] != result["inventory_sha256"]
+    assert inventory(database) == result
 
 
 def test_retirement_inventory_rejects_alias_and_budget(tmp_path):

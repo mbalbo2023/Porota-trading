@@ -90,7 +90,7 @@ def test_denials_release_scope_lock_before_measuring_open_exit_budget(tmp_path, 
         assert transport.calls == ["token", GGAL[0]]
 
 
-def test_gateway_clock_cache_does_not_cache_freshness_and_ipc_cost_is_bounded(tmp_path, tmp_path_factory):
+def test_gateway_clock_cache_does_not_cache_freshness_without_ipc_cost(tmp_path, tmp_path_factory):
     from datetime import timedelta
     from rc6_iol_market_gateway import _parse_native_clock_text, RECENT_TRADE_SECONDS
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory) as (owner, client, transport, _):
@@ -106,8 +106,9 @@ def test_gateway_clock_cache_does_not_cache_freshness_and_ipc_cost_is_bounded(tm
         assert _parse_native_clock_text.cache_info().hits > 0
         owner._clock = lambda: AT + timedelta(seconds=RECENT_TRADE_SECONDS + 1)
         assert client.recent_trades() == []
-        costs = client.owner_status()["local_ipc"]
-        assert costs["dispatch_cost"]["iol_recent_trades"]["calls"] == 3
-        assert costs["scope"] == "IPC_DISPATCH_THREAD_NOT_NATIVE_ROUTER_CPU"
-        assert costs["dispatch_cost"]["iol_recent_trades"]["thread_cpu_ms"] >= 0
+        ipc = client.owner_status()["local_ipc"]
+        assert "dispatch_cost" not in ipc
+        assert isinstance(ipc["peer_closed"], dict)
+        assert isinstance(ipc["peer_closed_max_ms"], dict)
+        assert not hasattr(owner, "_ipc_cost")
         _parse_native_clock_text.cache_clear()

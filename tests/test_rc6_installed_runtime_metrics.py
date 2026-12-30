@@ -2,14 +2,12 @@ from datetime import datetime, timezone
 
 import pytest
 
-from scripts.rc6_installed_runtime_metrics import CONTAINER_PROBE
+from tests import rc6_retired_runtime_metrics_fixture as legacy_metrics
 
 
 @pytest.fixture
 def probe():
-    namespace = {'__name__': 'rc6_metrics_test'}
-    exec(compile(CONTAINER_PROBE, '<rc6-runtime-probe>', 'exec'), namespace)
-    return namespace
+    return vars(legacy_metrics)
 
 
 def test_scalping_observation_pulse_preserves_literal_without_granting_readiness(probe):
@@ -42,21 +40,22 @@ def test_cgroup_interval_is_based_on_deltas_and_excludes_inactive_cache(probe):
 
 def test_wal_size_distinguishes_absent_and_unavailable_without_writing(tmp_path, probe):
     database = tmp_path / 'paper.db'
-    assert probe['wal_size'](database) is None
+    size=lambda path: probe['wal_size'](path, lstat=lambda entry: entry.lstat())
+    assert size(database) is None
     database.touch()
-    assert probe['wal_size'](database) == 0
+    assert size(database) == 0
     wal = database.with_name('paper.db-wal')
     wal.write_bytes(b'fake')
-    assert probe['wal_size'](database) == 4
+    assert size(database) == 4
     assert probe['wal_window'](4, 0)['delta_bytes'] == -4
     wal.unlink()
     wal.symlink_to(database)
-    assert probe['wal_size'](database) is None
+    assert size(database) is None
 
 def synthetic_worker_metrics():
     """Test-only receipt for the eight exact children, not real runtime data."""
     from copy import deepcopy
-    from scripts import rc6_installed_runtime_metrics as metrics
+    from tests import rc6_retired_runtime_metrics_fixture as metrics
     from scripts.porota_rootless_host import controller_roles
     stamp = "2026-12-27T19:50:00+00:00"
     epoch = datetime.fromisoformat(stamp).timestamp()
@@ -102,8 +101,8 @@ def _metrics_case(tmp_path):
                                     'wrong_role', 'cgroup_missing', 'cgroup_memory_missing',
                                     'window_failed', 'window_cpu_missing', 'window_duration_zero',
                                     'window_cpu_bool', 'window_cpu_infinite'])
-def test_aggregate_cannot_certify_partial_role_resource_evidence(tmp_path, monkeypatch, failure):
-    from scripts import rc6_installed_runtime_metrics as metrics
+def test_aggregate_cannot_certify_partial_role_resource_evidence(tmp_path, failure):
+    from tests import rc6_retired_runtime_metrics_fixture as metrics
     manager, current, containers = _metrics_case(tmp_path)
     dashboard = containers['dashboard']
     if failure == 'role_absent':
@@ -131,31 +130,23 @@ def test_aggregate_cannot_certify_partial_role_resource_evidence(tmp_path, monke
         dashboard['sample_window']['cpu_cores_mean'] = True
     elif failure == 'window_cpu_infinite':
         dashboard['sample_window']['cpu_cores_mean'] = float('inf')
-    monkeypatch.setattr(metrics, 'database_snapshot', lambda _path: current['database'])
-    monkeypatch.setattr(metrics, '_host_capacity', lambda _manager: {})
-    monkeypatch.setattr(metrics, '_container_metrics', lambda _manager, _current, role: containers[role])
-    observed = metrics.observe_runtime_metrics(manager, current)
-    assert observed['state'] == 'NO_VERIFICADO'
-    assert observed['reason'] == 'INSTALLED_ROLE_RESOURCE_METRICS_INCOMPLETE'
-    assert observed['containers'] == containers
+    # Historical receipt validation only: the host sample producer is retired.
+    assert not metrics.role_resource_metrics_complete(containers, current)
 
 
-def test_complete_bounded_role_resource_snapshot_does_not_certify_operational_window(tmp_path, monkeypatch):
-    from scripts import rc6_installed_runtime_metrics as metrics
+def test_complete_bounded_role_resource_snapshot_does_not_certify_operational_window(tmp_path):
+    from tests import rc6_retired_runtime_metrics_fixture as metrics
     manager, current, containers = _metrics_case(tmp_path)
-    monkeypatch.setattr(metrics, 'database_snapshot', lambda _path: current['database'])
-    monkeypatch.setattr(metrics, '_host_capacity', lambda _manager: {})
-    monkeypatch.setattr(metrics, '_container_metrics', lambda _manager, _current, role: containers[role])
-    observed = metrics.observe_runtime_metrics(manager, current)
-    assert observed['state'] == 'OBSERVED'
-    assert observed['scope'] == 'BOUNDED_ROLE_RESOURCE_SNAPSHOT'
-    assert observed['reason'] is None
-    assert observed['operational_window_state'] == 'NO_VERIFICADO'
-    assert observed['real_orders_sent'] == 0
+    assert metrics.role_resource_metrics_complete(containers, current)
+    assert containers['observer']['worker_resources']['performance_window_state'] == 'NOT_APPLICABLE_CLOSED_WINDOW'
+    from scripts.porota_rootless_host import Hold
+    with pytest.raises(Hold, match='OPERATOR_PERFORMANCE_MEASUREMENT_RETIRED'):
+        from scripts import rc6_installed_runtime_metrics as retired_producer
+        retired_producer.observe_runtime_metrics(manager, current)
 
 
 def test_missing_exact_worker_resource_metrics_cannot_certify_integral_inventory(tmp_path):
-    from scripts import rc6_installed_runtime_metrics as metrics
+    from tests import rc6_retired_runtime_metrics_fixture as metrics
     _, current, containers = _metrics_case(tmp_path)
     containers['observer'].pop('worker_resources', None)
     assert not metrics.role_resource_metrics_complete(containers, current)
@@ -172,7 +163,11 @@ def test_proc_stat_status_extracts_only_exact_numeric_fields_and_rejects_pid_reu
     (directory/'stat').write_bytes(stat())
     (directory/'status').write_bytes(b'Name:\tignored\nState:\tS (sleeping)\nPid:\t42\nPPid:\t1\nVmRSS:\t1024 kB\n')
     clock = datetime.fromtimestamp(1001,timezone.utc).isoformat()
-    args = dict(proc=tmp_path,clock=lambda:10.,wall=lambda:2000.,boot=lambda:1000.,hz=lambda:100)
+    def read_bytes(path, maximum):
+        with path.open('rb') as stream:
+            return stream.read(maximum)
+    args= dict(proc=tmp_path,clock=lambda:10.,wall=lambda:2000.,boot=lambda:1000.,hz=lambda:100,
+               read_bytes=read_bytes)
     result = probe['process_sample'](pid,clock,**args)
     assert result == {'pid':42,'parent_pid':1,'start_ticks':100,'kernel_started_unix_s':1001.,
                       'cpu_ticks':20,'clock_ticks_per_s':100,'rss_bytes':1048576,'monotonic_s':10.}
@@ -186,21 +181,21 @@ def test_proc_stat_status_extracts_only_exact_numeric_fields_and_rejects_pid_reu
     assert probe['process_sample'](pid,clock,**args) is None
 
 
-def test_proc_generation_cannot_change_between_stat_and_status_reads(tmp_path, probe, monkeypatch):
+def test_proc_generation_cannot_change_between_stat_and_status_reads(tmp_path, probe):
     def row(start):
         values = [b'0'] * 22
         values[0], values[1], values[19] = b'S', b'1', str(start).encode()
         return b'42 (worker) ' + b' '.join(values)
     values = iter([row(100), b'Pid: 42\nPPid: 1\nState: S\nVmRSS: 10 kB\n', row(101)])
-    monkeypatch.setitem(probe,'proc_bytes',lambda *_:next(values))
     assert probe['process_sample'](42,datetime.fromtimestamp(1001,timezone.utc).isoformat(),
-        proc=tmp_path,clock=lambda:10.,wall=lambda:2000.,boot=lambda:1000.,hz=lambda:100) is None
+        proc=tmp_path,clock=lambda:10.,wall=lambda:2000.,boot=lambda:1000.,hz=lambda:100,
+        read_bytes=lambda *_:next(values)) is None
 
 
 @pytest.mark.parametrize("mutation",["reused","exited","duplicate","controller_changed","dirty_math","missing_child",
                                      "closed_is_not_absence","stale_receipt","unknown_phase_claim","wrong_parent"])
 def test_worker_consumer_rejects_missing_or_incoherent_sample(tmp_path, mutation):
-    from scripts import rc6_installed_runtime_metrics as metrics
+    from tests import rc6_retired_runtime_metrics_fixture as metrics
     _,current,containers=_metrics_case(tmp_path)
     p=containers["observer"]
     rows=p["worker_resources"]["workers"]

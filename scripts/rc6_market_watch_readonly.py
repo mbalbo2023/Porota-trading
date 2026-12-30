@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import gzip
 import io
 import zipfile
 import zlib
@@ -30,17 +29,6 @@ SCHEMA = "rc6.market-watch-readonly.v1"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 ROOT = Path("/opt/porota-trading")
 DB_REL = Path("data/paper_v17/observer_v17.db")
-# Limits observed in exact product sources, never a prediction from branch HEAD:
-# deployed SHA21b6 (EvidenceStore default128MiB) and reviewed release
-# candidate SHA494116 (256MiB, NOT deployed when this monitor was authored).
-# Only a physically matched runtime source SHA may select either limit.
-PERFORMANCE_LIMIT_BY_SOURCE_SHA = {
-    "21b6d6b3882a35f1f5ad0469df739c5b0d6d2f76": 128 * 1024**2,
-    "494116c1200b1c2914369d1e0ffd186c1906d781": 256 * 1024**2,
-    # P0-deployed source has the same capture.py blob (a94f5b1148a6...) as
-    # 494116c; pin its physical source identity rather than guessing a limit.
-    "b3cbe57a5b4b82016a65a0e253b251abbb84a04c": 256 * 1024**2,
-}
 SEVERITY = {"GREEN": 0, "P2": 1, "P1": 2, "P0": 3}
 # The private release may add its own isolated SHADOW role to the base pair.
 CONTAINERS = ("observer", "dashboard")
@@ -255,78 +243,8 @@ def load_bounded(path, maximum=MAX_JSON_BYTES):
         return None
 
 
-def read_performance_report(path, maximum=MAX_JSON_BYTES):
-    """Legacy publication decoder only; a new archive view is never current status."""
-    payload, metadata = _read_json_report(path, maximum)
-    if payload and payload.get("schema") == "rc6.performance-archive-report.v2":
-        return None, {**metadata, "status": "HISTORICAL_ARCHIVE_ONLY"}
-    return payload, metadata
 
 
-def _read_json_report(path, maximum, *, compressed=False):
-    """Classify a bounded report read without exporting its contents or file identity.
-
-    File metadata is informational only; even VALID is not proof of a fresh
-    report or healthy Performance worker. Do not follow links or open SQLite.
-    """
-    record = {"status": "UNREADABLE", "file_type": None, "size_bytes": None,
-              "mtime_ns": None, "limit_bytes": maximum, "read_only": True}
-
-    def failed(status):
-        return None, {**record, "status": status}
-
-    def identity(info):
-        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
-                info.st_size, info.st_mtime_ns)
-
-    try:
-        before = path.lstat()
-    except FileNotFoundError:
-        return failed("MISSING")
-    except OSError:
-        return failed("UNREADABLE")
-    if stat.S_ISLNK(before.st_mode):
-        record["file_type"] = "SYMLINK"
-        return failed("NOT_REGULAR_FILE")
-    if not stat.S_ISREG(before.st_mode):
-        record["file_type"] = "OTHER"
-        return failed("NOT_REGULAR_FILE")
-    record.update(file_type="REGULAR_FILE", size_bytes=before.st_size,
-                  mtime_ns=before.st_mtime_ns)
-    if before.st_nlink != 1:
-        return failed("UNSAFE_FILE")
-    if before.st_size > maximum:
-        return failed("OVERSIZE")
-    fingerprint = identity(before)
-    try:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
-        with os.fdopen(os.open(path, flags), "rb") as source:
-            if identity(os.fstat(source.fileno())) != fingerprint:
-                return failed("CHANGED_DURING_READ")
-            raw = source.read(maximum + 1)
-            opened_after = os.fstat(source.fileno())
-        path_after = path.lstat()
-    except OSError:
-        try:
-            same_path = identity(path.lstat()) == fingerprint
-        except OSError:
-            same_path = False
-        return failed("UNREADABLE" if same_path else "CHANGED_DURING_READ")
-    if (identity(opened_after) != fingerprint or identity(path_after) != fingerprint
-            or len(raw) != before.st_size):
-        return failed("CHANGED_DURING_READ")
-    try:
-        def reject_non_json_constant(_):
-            raise ValueError("NON_JSON_NUMBER")
-        if compressed:
-            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
-                raw = stream.read(maximum + 1)
-            if len(raw) > maximum:
-                return failed("OVERSIZE")
-        value = json.loads(raw, parse_constant=reject_non_json_constant)
-    except (ValueError, TypeError, RecursionError, OSError, EOFError, zlib.error):
-        return failed("MALFORMED")
-    return (value, {**record, "status": "VALID"}) if isinstance(value, dict) and value else failed("MALFORMED")
 
 
 def finding(code, severity, *, evidence=None):
@@ -1281,227 +1199,10 @@ def _db_snapshot(path):
                 'paper_open_contracts':activity}
 
 
-def _performance_recorded_period(path):
-    """Checkpoint-only indexed bounds: zero SQLite or filesystem writes."""
-    base = {"status": "NO_VERIFICADO", "read_only": True,
-            "ordering": "EVENT_ID_PRIMARY_KEY",
-            "first_recorded_at": None, "last_recorded_at": None}
-    def descriptor(item):
-        try:
-            meta = item.lstat()
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
-            raise ValueError("UNSAFE_PERFORMANCE_FILE")
-        return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
-    try:
-        before = descriptor(path)
-        if before is None:
-            return {**base, "status": "NO_EVIDENCE_FILES"}
-        sidecars = (Path(str(path) + "-wal"), Path(str(path) + "-shm"))
-        before_sidecars = tuple(descriptor(item) for item in sidecars)
-        if any(meta is not None for meta in before_sidecars):
-            # mode=ro may mutate WAL shared memory. An active WAL can also
-            # contain newer events than the checkpoint. Neither is admissible.
-            return {**base, "reason": "WAL_ACTIVE_OR_PRESENT"}
-    except (OSError, ValueError):
-        return {**base, "reason": "FILESYSTEM_STAT_UNAVAILABLE"}
-    # Immutable forces SQLite not to create -wal or -shm, and reads only the
-    # checkpointed main DB. Reject a concurrent writer by comparing metadata.
-    uri = "file:" + quote(str(path), safe="/") + "?mode=ro&immutable=1"
-    try:
-        with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as db:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA busy_timeout=100")
-            stop_at = time.monotonic() + .2
-            db.set_progress_handler(lambda: int(time.monotonic() > stop_at), 1000)
-            first = db.execute("SELECT recorded_at FROM events ORDER BY id ASC LIMIT 1").fetchone()
-            last = db.execute("SELECT recorded_at FROM events ORDER BY id DESC LIMIT 1").fetchone()
-            if first is None and last is None:
-                result = {**base, "status": "EMPTY"}
-            elif first is None or last is None:
-                result = {**base, "reason": "BOUNDARY_MISMATCH"}
-            else:
-                def date_value(row):
-                    value = row[0]
-                    if type(value) is not str or len(value) > 64:
-                        raise ValueError("UNVERIFIED_TIMESTAMP")
-                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                    if parsed.tzinfo is None:
-                        raise ValueError("UNVERIFIED_TIMESTAMP")
-                    return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
-                first_at, last_at = date_value(first), date_value(last)
-                result = {**base, "status": "OBSERVED", "first_recorded_at": first_at,
-                          "last_recorded_at": last_at}
-        after = descriptor(path)
-        after_sidecars = tuple(descriptor(item) for item in sidecars)
-        if (after != before or after_sidecars != before_sidecars or
-                any(meta is not None for meta in after_sidecars)):
-            return {**base, "reason": "PERFORMANCE_SNAPSHOT_CHANGED"}
-        return result
-    except (sqlite3.Error, OSError, ValueError, TypeError):
-        return {**base, "reason": "SQLITE_READ_OR_SCHEMA_UNAVAILABLE"}
 
 
-def _performance_segment_manifest(stem):
-    """Bounded, exact-name manifest read; never open or mutate a SQLite shard."""
-    manifest = Path(str(stem) + ".segments.json")
-    try:
-        meta = manifest.lstat()
-    except FileNotFoundError:
-        return (stem,), None
-    if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
-            or not 0 < meta.st_size <= 16384):
-        raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-    before = (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
-    try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(manifest, flags), "rb") as source:
-            opened = os.fstat(source.fileno())
-            if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != before:
-                raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-            raw = source.read(16385)
-        if len(raw) > 16384:
-            raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-        payload = json.loads(raw)
-    except (OSError, ValueError, TypeError, RecursionError) as exc:
-        raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED") from exc
-    names = payload.get("segments") if isinstance(payload, dict) else None
-    if (not isinstance(payload, dict)
-            or payload.get("schema") != "rc6.performance-segments.v1"
-            or not isinstance(names, list) or not 1 <= len(names) <= 128
-            or any(not isinstance(name, str) or len(name) > 128 for name in names)
-            or names[0] != stem.name or payload.get("active") != names[-1]
-            or len(names) != len(set(names))):
-        raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-    for index, name in enumerate(names):
-        if index and not re.fullmatch(re.escape(stem.name)
-                                      + r"\.segment\.[0-9]{6,}\.sqlite", name):
-            raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-    end = manifest.lstat()
-    if (end.st_dev, end.st_ino, end.st_size, end.st_mtime_ns) != before:
-        raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-    return tuple(stem.parent / name for name in names), before
 
 
-def performance_evidence_capacity_stat(root, *, default_limit=None, runtime_source_sha=None):
-    """Lstat dedicated evidence bytes; read only two indexed timestamp boundaries.
-
-    Never infer a future product's 256MiB from a DRAFT branch: the active limit
-    is attached to the physical runtime source SHA verified by the host probe.
-    An unknown source reports NO_VERIFICADO rather than a false capacity state.
-    """
-    if default_limit is not None and (type(default_limit) is not int or default_limit < 1):
-        raise ValueError("PERFORMANCE_DEFAULT_CAPACITY_LIMIT_INVALID")
-    limit_source = "EXPLICIT_EXPECTED_NOT_RUNTIME" if default_limit is not None else "NO_VERIFICADO"
-    if default_limit is None:
-        default_limit = PERFORMANCE_LIMIT_BY_SOURCE_SHA.get(runtime_source_sha)
-        if default_limit is not None:
-            limit_source = "EXACT_RUNTIME_SOURCE_SHA"
-    db = Path(root) / DB_REL
-    stem = Path(str(db) + ".performance.sqlite")
-    def segment_unknown():
-        return {"state": "NO_VERIFICADO_SEGMENT_MANIFEST", "health": "NO_VERIFICADO",
-                "evidence_total_bytes": None, "active_evidence_bytes": None,
-                "all_segments_evidence_bytes": None, "evidence_segments": None,
-                "read_only": True,
-                "recorded_period": {"status": "NO_VERIFICADO", "read_only": True,
-                                    "first_recorded_at": None, "last_recorded_at": None},
-                "report_freshness": "NO_VERIFICADO", "provider_requests": 0,
-                "real_order_routes_called": 0}
-    segmented = False
-    try:
-        shards, manifest_before = _performance_segment_manifest(stem)
-        segmented = manifest_before is not None
-        sizes = {"db": 0, "wal": 0, "shm": 0}
-        all_bytes = 0
-        snapshots = []
-        for shard in shards:
-            local = {}
-            for kind, path in (("db", shard), ("wal", Path(str(shard) + "-wal")),
-                               ("shm", Path(str(shard) + "-shm"))):
-                try:
-                    info = path.lstat()
-                except FileNotFoundError:
-                    if segmented and kind == "db":
-                        raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-                    local[kind] = (0, None)
-                    continue
-                if (not stat.S_ISREG(info.st_mode) or info.st_size < 0
-                        or (segmented and info.st_nlink != 1)):
-                    raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED" if segmented
-                                     else "UNSAFE_PERFORMANCE_FILE")
-                local[kind] = (info.st_size, (info.st_dev, info.st_ino,
-                                               info.st_size, info.st_mtime_ns))
-            snapshots.append(local)
-            all_bytes += sum(value[0] for value in local.values())
-        sizes = {name: snapshots[-1][name][0] for name in sizes}
-        active_bytes = sum(sizes.values())
-        # Reject a manifest swap or file-size/identity race while observing.
-        # A manifest may also appear after the initial no-manifest legacy read.
-        after_shards, manifest_after = _performance_segment_manifest(stem)
-        if after_shards != shards or manifest_after != manifest_before:
-            raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-        if segmented:
-            for shard, old in zip(shards, snapshots):
-                for name, suffix in (("db", ""), ("wal", "-wal"), ("shm", "-shm")):
-                    path = Path(str(shard) + suffix)
-                    try:
-                        info = path.lstat()
-                        current = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                    except FileNotFoundError:
-                        current = None
-                    if current != old[name][1]:
-                        raise ValueError("PERFORMANCE_SEGMENTS_UNVERIFIED")
-    except OSError:
-        if not segmented:
-            return {"state": "NO_VERIFICADO_FILESYSTEM_STAT", "health": "NO_VERIFICADO",
-                    "read_only": True, "report_freshness": "NO_VERIFICADO"}
-        return segment_unknown()
-    except (ValueError, TypeError) as exc:
-        if not segmented and str(exc) == "UNSAFE_PERFORMANCE_FILE":
-            return {"state": "NO_VERIFICADO_UNSAFE_FILE_TYPE", "health": "NO_VERIFICADO",
-                    "read_only": True, "report_freshness": "NO_VERIFICADO"}
-        return segment_unknown()
-    if segmented:
-        # Immutable-only probes are allowed when WAL/SHM are absent; otherwise
-        # the currently writing shard cannot prove its newest timestamp.
-        newest = _performance_recorded_period(shards[-1])
-        oldest = _performance_recorded_period(shards[0]) if newest["status"] == "OBSERVED" else None
-        if oldest and oldest["status"] == "OBSERVED":
-            period = {"status": "OBSERVED", "read_only": True,
-                      "ordering": "SEGMENT_MANIFEST_AND_EVENT_ID_PRIMARY_KEY",
-                      "first_recorded_at": oldest["first_recorded_at"],
-                      "last_recorded_at": newest["last_recorded_at"]}
-        else:
-            period = {"status": "NO_VERIFICADO", "read_only": True,
-                      "ordering": "SEGMENT_MANIFEST_AND_EVENT_ID_PRIMARY_KEY",
-                      "first_recorded_at": None, "last_recorded_at": None,
-                      "reason": ((newest or {}).get("reason") or (oldest or {}).get("reason")
-                                 or "SEGMENT_BOUNDARY_UNAVAILABLE")}
-    else:
-        period = _performance_recorded_period(stem)
-    try:
-        final_shards, final_guard = _performance_segment_manifest(stem)
-        if final_shards != shards or final_guard != manifest_before:
-            return segment_unknown()
-    except (OSError, ValueError, TypeError):
-        return segment_unknown()
-    return {"state": ("NO_EVIDENCE_FILES" if all_bytes == 0
-                      else "NO_VERIFICADO_CAPACITY_LIMIT" if default_limit is None
-                      else "AT_OR_ABOVE_DEFAULT_LIMIT" if active_bytes >= default_limit
-                      else "BELOW_DEFAULT_LIMIT_NOT_HEALTH"),
-            "default_capacity_bytes": default_limit,
-            "capacity_limit_source": limit_source,
-            "evidence_total_bytes": active_bytes,
-            "active_evidence_bytes": active_bytes,
-            "all_segments_evidence_bytes": all_bytes,
-            "evidence_segments": len(shards),
-            "evidence_by_component_bytes": sizes,
-            "recorded_period": period,
-            "read_only": True,
-            "report_freshness": "NO_VERIFICADO",
-            "provider_requests": 0, "real_order_routes_called": 0}
 
 def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=None):
     root = Path(root)

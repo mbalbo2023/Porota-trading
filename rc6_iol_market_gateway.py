@@ -491,7 +491,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._ipc_lock = Lock()
         self._peer_closed = Counter()
         self._peer_closed_max_ms = {}
-        self._ipc_cost = {}  # fixed operation vocabulary, no request bodies
         self._wire_consumer = None
         self._fi_exit_books = deque(maxlen=SALE_BOOK_RETENTION)
         self._fi_exit_books_lock = Lock()
@@ -815,9 +814,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         for field, allowed in (("pool_state", TRADE_POOL_STATES), ("degradation_reason", TRADE_POOL_REASONS)):
             value = metrics.get(field)
             result[field] = value if type(value) is str and value in allowed else "NO_VERIFICADO"
-        timing = getattr(self.trade_stream, "trade_latency", None)
-        if callable(timing):
-            result["trade_latency"] = timing()
         return result
 
     def _reference_permitted(self, peer_pid):
@@ -1774,20 +1770,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             return self._response("IOL_GATEWAY_READ_DEADLINE", wire_calls="NO_VERIFICADO")
 
     def dispatch(self, request, *, peer_pid=None):
-        # Thread CPU excludes time waiting on the separate native demand
-        # router. Wall time includes that wait. Fixed labels bound residency.
-        op = request.get("op") if isinstance(request, dict) else None
-        label = op if type(op) is str and op in _IPC_OPERATIONS else "other"
-        start, cpu = time.monotonic_ns(), time.thread_time_ns()
-        try:
-            return self._dispatch(request, peer_pid=peer_pid)
-        finally:
-            elapsed, spent = time.monotonic_ns() - start, time.thread_time_ns() - cpu
-            with self._ipc_lock:
-                count, wall, total_cpu, peak = self._ipc_cost.get(label, (0, 0, 0, 0))
-                self._ipc_cost[label] = count + 1, wall + elapsed, total_cpu + spent, max(peak, elapsed)
-
-    def _dispatch(self, request, *, peer_pid=None):
         if not isinstance(request, dict):
             return self._response("IOL_GATEWAY_REQUEST_DENIED")
         operation = request.get("op")
@@ -1839,13 +1821,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         if type(window.get(key)) in (bool, int)}
                 with self._ipc_lock:
                     result["local_ipc"] = {"peer_closed": dict(self._peer_closed),
-                                           "peer_closed_max_ms": dict(self._peer_closed_max_ms),
-                                           "dispatch_cost": {
-                                               op: {"calls": count, "wall_ms": wall // 1_000_000,
-                                                    "thread_cpu_ms": cpu // 1_000_000,
-                                                    "max_wall_ms": peak // 1_000_000}
-                                               for op, (count, wall, cpu, peak) in self._ipc_cost.items()},
-                                           "scope": "IPC_DISPATCH_THREAD_NOT_NATIVE_ROUTER_CPU"}
+                                           "peer_closed_max_ms": dict(self._peer_closed_max_ms)}
             return result
         if operation != "iol_market_read" or set(request) not in (
                 REQUEST_FIELDS, REQUEST_FIELDS | {"prior_fi_book"}):

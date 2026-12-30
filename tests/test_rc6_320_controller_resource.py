@@ -2,7 +2,6 @@
 from contextlib import closing
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-import json
 
 import pytest
 
@@ -227,8 +226,4 @@ def test_controller_skips_only_repeated_future_entry_scope_not_exits(monkeypatch
     monkeypatch.setattr(visor, "VisorFuturesFeed", Feed)
     runtime.run_clock(store, children, Stop(), clock_fn=lambda: AT, interval=0)
     assert counter == dict(entry_scope=1, round=3, future_exits=3, spot_exits=3, adds=1, entries=1)
-    receipts = [json.loads(line) for line in capsys.readouterr().err.splitlines()
-                if line.startswith('{"event":"PAPER_CONTROLLER_STAGE_TIMING_V1"')]
-    assert len(receipts) == 1
-    assert set(receipts[0]["controller"]) >= {"spot_supervisor", "future_feed", "future_supervisor"}
-    assert "DLR/FIXTURE" not in json.dumps(receipts)
+    assert "PAPER_CONTROLLER_STAGE_TIMING_V1" not in capsys.readouterr().err

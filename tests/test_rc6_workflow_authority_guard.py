@@ -80,7 +80,7 @@ def repo(tmp_path):
     restore_exact_hold_fixture(tmp_path)
     # This is the exact historical HOLD fixture, not the new managed catalogue.
     # The newly introduced workflow and source paths did not exist in HOLD.
-    for path in (*guard.PRECLAIM_NEW_FILES, *guard.ACCESS_NEW_FILES):
+    for path in (*guard.PRECLAIM_NEW_FILES, *guard.ACCESS_NEW_FILES, guard.ACCESS_ARCHIVE):
         (tmp_path / path).unlink(missing_ok=True)
     return tmp_path
 
@@ -107,9 +107,10 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 16
+    assert evidence["catalog_size"] == 15
     assert not (ROOT / guard.PRECLAIM_WORKFLOW_PATH).exists()
-    assert (ROOT / guard.WORKFLOWS / guard.ACCESS_NAME).is_file()
+    assert not (ROOT / guard.WORKFLOWS / guard.ACCESS_NAME).exists()
+    assert (ROOT / guard.ACCESS_ARCHIVE).is_file()
     assert len(guard.COMPACT_CATALOG) == 7
     assert evidence["compacted"] == 29
     assert evidence["physical_monitor"] == "NO_VERIFICADO"

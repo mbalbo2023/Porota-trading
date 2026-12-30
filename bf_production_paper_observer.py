@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import zip_longest
 from pathlib import Path
-from time import perf_counter, process_time
+from time import perf_counter
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -553,7 +553,7 @@ def _ppi_native_book_identity(store, symbol, asset_class, settlement, identity=N
 
 
 def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catalog_read_error,
-                            persist_iol=False, observation_hold=None, timings=None):
+                            persist_iol=False, observation_hold=None):
     from bl_candle_engine import record_iol_trade_sample
     from bs_instrument_contracts import aware_datetime
     from iol_rest_readonly_rc6 import IOLRestError
@@ -564,7 +564,6 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
             or (identity[0], identity[1], identity[4]) != request):
         raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
     checked = aware_datetime(now_iso())
-    lookup_started = perf_counter()
     # Test comparators and specialized observations can retain their legacy
     # catalog path. The installed IOL spot profile uses its exact venue terms.
     from rc6_iol_market_gateway import IOLGatewayMarketReader, iol_primary_enabled
@@ -578,9 +577,6 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
         else:
             metadata = financial_catalog.lookup(store, *request, market=identity[2], currency=identity[3])
     terms = financial_catalog.quote_terms(metadata, now=checked, iol_live_settlement=live_spot)
-    rest_started = perf_counter()
-    if timings is not None:
-        timings["contract_lookup_ms"] = (rest_started - lookup_started) * 1000
     receipts = []
     catalog_reader = persist_iol and metadata is not None and live_spot and isinstance(reader, IOLGatewayMarketReader)
     try:
@@ -616,9 +612,6 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
                 with suppress(sqlite3.Error, OSError):
                     store.event("IOL_CATALOG_RECEIPT_HOLD", identity[0])
         raise
-    receipt_started = perf_counter()
-    if timings is not None:
-        timings["rest_confirmation_ms"] = (receipt_started - rest_started) * 1000
     reason = ("CATALOG_READ_ERROR" if catalog_read_error else terms["opening_block_reason"])
     if metadata and metadata.get("raw", {}).get("iol_local_etf_reference") is True:
         try:
@@ -648,14 +641,12 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
             with suppress(OSError, sqlite3.Error):
                 code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
                 store.event("IOL_CANDLE_TRADE_SAMPLE_HOLD", f"{identity[0]}: {code}")
-    if timings is not None:
-        timings["receipt_and_persistence_ms"] = (perf_counter() - receipt_started) * 1000
     return quote
 
 
 def _read_scanner_quote(reader, store, symbol, asset_class, settlement, *,
                         priority="DISCOVERY", identity=None, scanner_primary=None,
-                        catalog_read_error=False, persist_iol=False, observation_hold=None, timings=None):
+                        catalog_read_error=False, persist_iol=False, observation_hold=None):
     """Reuse one Current+Book GET pair for an optional private native Book1.
 
     A missing/ambiguous five-key cannot bind the diagnostic hash; it does not
@@ -668,7 +659,7 @@ def _read_scanner_quote(reader, store, symbol, asset_class, settlement, *,
         return _read_iol_scanner_quote(reader, store, request=(symbol, asset_class, settlement),
                                        identity=identity, priority=priority,
                                        catalog_read_error=catalog_read_error, persist_iol=persist_iol,
-                                       observation_hold=observation_hold, timings=timings)
+                                       observation_hold=observation_hold)
 
     scope = reader.read_scope(priority=priority, identity=identity) if hasattr(reader, "read_scope") else nullcontext()
     with scope:
@@ -1687,20 +1678,9 @@ def _caucion_blocked_closed_catalog_tick(store, phase, last_attempt):
 def _release_idle_catalog_heap():
     """Return free catalog allocations to Linux after the closed-session pass.
 
-    Live broker/reader objects remain untouched. Report the actual RSS change:
-    an allocator trim does not imply that memory was reclaimed.
+    Live broker/reader objects remain untouched. Report only the allocator
+    capability; do not sample process resource utilization.
     """
-    def rss_kib():
-        try:
-            with open("/proc/self/status", encoding="ascii") as status:
-                for line in status:
-                    if line.startswith("VmRSS:"):
-                        return int(line.split()[1])
-        except (OSError, ValueError, IndexError):
-            pass
-        return None
-
-    before = rss_kib()
     import gc
     gc.collect()
     available = False
@@ -1713,8 +1693,7 @@ def _release_idle_catalog_heap():
         available = True
     except (AttributeError, OSError):
         pass
-    return {"rss_before_kib": before, "rss_after_kib": rss_kib(),
-            "allocator_trim_available": available}
+    return {"allocator_trim_available": available}
 
 
 def _eligible_symbols(store):
@@ -2793,7 +2772,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     gateway_rejections = {}
     iol_keys = {}
     checked_at = now_iso()
-    catalog_started, catalog_cpu = perf_counter(), process_time()
+    catalog_started = perf_counter()
     try:
         if iol:
             from bs_instrument_contracts import aware_datetime
@@ -2810,7 +2789,6 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         identities = {}
         catalog_error = getattr(exc, "sqlite_errorname", type(exc).__name__)
     catalog_ms = (perf_counter() - catalog_started) * 1000
-    catalog_cpu_ms = (process_time() - catalog_cpu) * 1000
     exact = {request: key for request, key in identities.items() if key is not None}
     legacy_catalog = bool(identities) and not exact
     universe = list(identities if include_legacy_summary and legacy_catalog else exact)
@@ -2966,7 +2944,6 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     else:
         plan["catalog_status"] = "ELIGIBLE_INSTRUMENTS" if exact else "NO_ELIGIBLE_INSTRUMENTS"
     if iol:
-        plan["iol_catalog_timings_ms"] = {"wall": round(catalog_ms, 3), "cpu": round(catalog_cpu_ms, 3)}
         if gateway_rejections:
             plan["iol_catalog_identity_rejections"] = {
                 "reason": "IOL_GATEWAY_EXACT_IDENTITY_UNSUPPORTED",
@@ -3655,25 +3632,6 @@ def _scanner_pause_valuation_reuse(store, *, iol, checked_at):
                     "checked_at": checked_at.isoformat(), "entry_authority": False}
     except (sqlite3.Error, OSError, ValueError, TypeError):
         return None
-
-
-def _scanner_gateway_dispatch_cost(metrics):
-    """Bounded cumulative gateway IPC counters, no requests or identities."""
-    from rc6_iol_market_gateway import _IPC_OPERATIONS
-
-    ipc = metrics.get("local_ipc") if isinstance(metrics, dict) else None
-    if not isinstance(ipc, dict) or ipc.get("scope") != "IPC_DISPATCH_THREAD_NOT_NATIVE_ROUTER_CPU":
-        return None
-    counters = ipc.get("dispatch_cost")
-    if not isinstance(counters, dict):
-        return None
-    fields = ("calls", "wall_ms", "thread_cpu_ms", "max_wall_ms")
-    result = {}
-    for key in sorted(_IPC_OPERATIONS | {"other"}):
-        value = counters.get(key)
-        if isinstance(value, dict) and all(type(value.get(f)) is int and value[f] >= 0 for f in fields):
-            result[key] = {f: value[f] for f in fields}
-    return result
 
 
 def _link_scanner_gates(store, outcomes):
@@ -4980,7 +4938,6 @@ def run():
                 confirmed_generation = None
             iol_metrics = None
             ws_rows = ()
-            ws_elapsed_ms = None
             sampled_at = None
             prior_confirmed = {}
             if iol:
@@ -5002,7 +4959,6 @@ def run():
                     confirmed_trades = {key: clocks for key, clocks in confirmed_trades.items()
                                         if clocks[0] >= cutoff}
                     prior_confirmed = confirmed_trades.copy()
-                    ws_started = perf_counter()
                     try:
                         if (iol_metrics.get("wire_budget") or {}).get("rate_mode") == "AUTO":
                             from rc6_iol_market_gateway import RECENT_SCANNER_LIMIT
@@ -5012,7 +4968,6 @@ def run():
                         sampled_at = datetime.now(timezone.utc)
                     except (IOLRestError, SharedFeedUnavailable):
                         pass  # REST retains its existing guards and discovery cadence.
-                    ws_elapsed_ms = (perf_counter() - ws_started) * 1000
             readiness_started = perf_counter()
             (focus, symbols, eligible_total, cursor_before, cursor_after,
              feasibility) = _runtime_readiness(store, record_event=True, iol_metrics=iol_metrics,
@@ -5090,7 +5045,6 @@ def run():
                 from rc6_dynamic_universe.iol_coverage import prioritize_funded_discovery
                 symbols = prioritize_funded_discovery(symbols, active_plan)
             scopes = {tuple(s["request"]): s for s in active_plan.get("read_scopes", [])}
-            ws_receipt_times = {tuple(row["identity"]): datetime.fromisoformat(row["received_at"]) for row in ws_rows}
             ws_trade_times = {tuple(row["identity"]): datetime.fromisoformat(row["trade_at"]) for row in ws_rows}
             opened_identities = {}
             if iol or getattr(reader, "budget_enabled", False):
@@ -5112,7 +5066,6 @@ def run():
                         dispatch.record(request_key, now_iso(), "BEFORE_REST", DEFERRED)
                     continue
                 symbol_clock = time.perf_counter()
-                symbol_timings = {} if iol else None
                 requested_before = cycle_requested
                 failure_phase, failure_identity, failure_quote_clock = "IDENTITY", None, None
                 try:
@@ -5151,15 +5104,10 @@ def run():
                     if iol:
                         dispatch.rows[request_key].update(read_started=True, started_at=now_iso())
                         family_reads[asset_class] += 1
-                    if iol and priority in {"WARM", "HOT"} and tuple(scope_identity) in ws_receipt_times:
-                        elapsed = (datetime.now(timezone.utc) - ws_receipt_times[tuple(scope_identity)]).total_seconds()
-                        if elapsed >= 0:
-                            symbol_timings["ws_received_to_confirmation_ms"] = elapsed * 1000
                     failure_phase = "QUOTE_READ"
                     q = _read_scanner_quote(reader, store, symbol, asset_class, settlement,
                         priority=priority, identity=scope_identity, scanner_primary=scanner_primary,
-                        catalog_read_error=catalog_read_error, persist_iol=iol, observation_hold=observation_hold,
-                        timings=symbol_timings)
+                        catalog_read_error=catalog_read_error, persist_iol=iol, observation_hold=observation_hold)
                     failure_phase, failure_quote_clock = "QUOTE_PERSIST", q.observed_at
                     if coverage and tuple(scope_identity) == coverage.get("rest_followed_trade"):
                         coverage["followed_book"] = book_followup(
@@ -5203,24 +5151,16 @@ def run():
                     # persisted Book without granting a new entry or cash.
                     if not observation_hold:
                         failure_phase = "PAPER_ENTRY"
-                        entry_policy_started = perf_counter() if iol else None
-                        entry_policy_cpu = process_time() if iol else None
                         cedear_window = cedear_opening_gate(asset_class, datetime.now(TZ))
                         entry_options = _scanner_quote_entry_options(
                             request_key, focus=focus, feasibility=feasibility, confirmed_pair=bool(pair),
                             cedear_window=cedear_window, pair=pair, iol_session=iol)
                         if iol:
-                            symbol_timings["entry_policy_ms"] = (perf_counter() - entry_policy_started) * 1000
-                            symbol_timings["entry_policy_cpu_ms"] = (process_time() - entry_policy_cpu) * 1000
                             entry_options["scanner_receipt"] = dispatch.rows[request_key]
-                        broker_started = perf_counter() if iol else None
-                        broker_cpu = process_time() if iol else None
                         # Always call the broker, even under NO_GO; its first
                         # obligation is to supervise/close existing exposure.
                         broker.on_quote(q, **entry_options)
                         if iol:
-                            symbol_timings["broker_ms"] = (perf_counter() - broker_started) * 1000
-                            symbol_timings["broker_cpu_ms"] = (process_time() - broker_cpu) * 1000
                             dispatch.record(request_key, now_iso(), failure_phase,
                                             entry_options["opening_block_reason"] or "PAPER_BROKER_CALLED",
                                             scanner_reason=entry_options["scanner_opening_block_reason"],
@@ -5263,8 +5203,6 @@ def run():
                             dispatch.abort_reason = read_error
                         break
                 finally:
-                    for stage, elapsed in (symbol_timings or {}).items():
-                        iol_stages.setdefault(stage, []).append(elapsed)
                     latency = round((time.perf_counter() - symbol_clock) * 1000, 2)
                     latencies.append(latency)
                     if iol and cycle_requested > requested_before:
@@ -5319,12 +5257,9 @@ def run():
                     reuse_mark = _scanner_pause_valuation_reuse(
                         store, iol=iol, checked_at=datetime.now(TZ))
                     if reuse_mark is None:
-                        valuation_started, valuation_cpu = perf_counter(), process_time()
                         broker.mark_equity(quotes)
                         if iol:
-                            feasibility["scanner_valuation"] = {
-                                "state": "MARKED", "wall_ms": (perf_counter() - valuation_started) * 1000,
-                                "cpu_ms": (process_time() - valuation_cpu) * 1000}
+                            feasibility["scanner_valuation"] = {"state": "MARKED"}
                     else:
                         feasibility["scanner_valuation"] = reuse_mark
                 except ValueError as exc:
@@ -5401,7 +5336,6 @@ def run():
                 }
                 feasibility["iol_scan_timings_ms"] = {
                     "generation": (metrics or {}).get("session_generation"), "measured_at": cycle_finished,
-                    "ws_priority_read": round(ws_elapsed_ms, 3) if ws_elapsed_ms is not None else None,
                     "readiness": round(readiness_ms, 3),
                     "dispatch_setup": round(dispatch_setup_ms, 3),
                     "stages": {name: {"n": len(values), "total": round(sum(values), 3), "p95": round(
@@ -5428,9 +5362,6 @@ def run():
                     feasibility["iol_wire_budget"] = metrics["wire_budget"]
                 if metrics and isinstance(metrics.get("trade_coverage"), dict):
                     feasibility["iol_trade_coverage"] = metrics["trade_coverage"]
-                ipc_cost = _scanner_gateway_dispatch_cost(metrics)
-                if ipc_cost is not None:
-                    feasibility["iol_gateway_dispatch_cost_cumulative"] = ipc_cost
             # Link to the previous actual scan even if its receipt was deferred.
             previous_scanner_started_at = cycle_started
             renewal_due = False

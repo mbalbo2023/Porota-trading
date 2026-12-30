@@ -61,7 +61,7 @@ def transition(tmp_path, monkeypatch):
     return manager, old, saved, stopped, called, manifest
 
 
-@pytest.mark.parametrize("key", ["cold2_pending","deferred_incomplete_pending","shadow_maintenance_transition"])
+@pytest.mark.parametrize("key", ["deferred_incomplete_pending","shadow_maintenance_transition"])
 def test_unfinished_historical_transition_fails_before_inventory_or_image_reads(transition, key):
     mgr,old,saved,_,called,_=transition
     with host.user_lock(mgr.identity.state/"deploy.lock") as fd:
@@ -85,6 +85,9 @@ def test_retired_history_missing_pause_fails_before_inventory(transition, monkey
 
 def test_retired_history_lock_fence_and_exact_readonly_custody(transition):
     mgr,old,saved,stopped,called,_=transition
+    # Decommissioned COLD2 coordinates may exist on a historical predecessor,
+    # but never become admission requirements or successor custody.
+    old = dict(old, cold2_pending={"state":"PREPARED"}, cold2_custody=[{"state":"HISTORICAL"}])
     with pytest.raises(host.Hold,match="RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED"):
         mgr.retired_history_preflight(old,None)
     with host.user_lock(mgr.identity.state/"deploy.lock") as fd:
@@ -95,6 +98,11 @@ def test_retired_history_lock_fence_and_exact_readonly_custody(transition):
         assert called==[]
         stopped["State"]["Running"]=False
         mgr.retain_retired_history(old,fd)
+        assert mgr.receipt["retired_runtime_history"]["state"] == "RETIRED_NON_COLD2_HISTORY_PRESERVED"
+        observed = mgr.receipt["retired_runtime_history"]["inventory"]
+        assert observed["schema"] == "rc6.retired-history.v3"
+        assert observed["cold2_archive_policy"] == "DECOMMISSIONED_OUT_OF_SCOPE"
+        assert "cold2_pending" not in mgr.receipt and "cold2_custody" not in mgr.receipt
         assert mgr.receipt["retired_runtime_history"]["historical_files_modified"] is False
         assert mgr.receipt["retired_runtime_history"]["analytical_completion"]=="NO_VERIFICADO"
         assert mgr.receipt["deferred_recovery_custody"][0]["scope"]=="EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY"

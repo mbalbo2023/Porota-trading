@@ -597,22 +597,8 @@ def access_observation(home, uid, root, source_sha, run_id):
 
 
 def main():
-    args = sys.argv[1:]
-    if (len(args) != 3 or args[0] != "--access-inspection" or
-            not re.fullmatch(r"[a-f0-9]{40}", args[1]) or
-            not re.fullmatch(r"[1-9][0-9]{0,19}", args[2]) or
-            args[2] in (FAILURE_RUN_ID, PRIOR_DIAGNOSTIC_RUN_ID)):
-        return 2
-    try:
-        uid = os.getuid()
-        account = pwd.getpwuid(uid)
-        require(uid == os.geteuid() > 0 and os.getgid() == os.getegid()
-                and account.pw_name == "porotaadmin", "ACCOUNT_UNVERIFIED")
-        receipt = access_observation(Path(account.pw_dir), uid, ROOT, *args[1:])
-    except (OSError, ValueError, KeyError):
-        return 2
-    print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
-    return 0
+    """Former remote entry point: retained observation helpers are test-only."""
+    return 2
 
 
 if __name__ == "__main__":

@@ -1,75 +1,20 @@
-"""A375: no-write bounded stat of performance evidence quota."""
+"""The old performance archive capacity API is no longer a monitoring path."""
+import ast
 from pathlib import Path
-import inspect
-import json
 
-import pytest
-
-from scripts import rc6_market_watch_readonly as watch
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def files(root):
-    directory = root / "data" / "paper_v17"
-    directory.mkdir(parents=True, exist_ok=True)
-    base = directory / "observer_v17.db.performance.sqlite"
-    return base, Path(str(base) + "-wal"), Path(str(base) + "-shm")
-
-
-def test_missing_evidence_files_never_green(tmp_path):
-    result = watch.performance_evidence_capacity_stat(tmp_path)
-    assert result["state"] == "NO_EVIDENCE_FILES"
-    assert result["report_freshness"] == "NO_VERIFICADO"
-    assert result["evidence_total_bytes"] == 0
-    assert result["real_order_routes_called"] == 0
-
-
-def test_capacity_components_and_existing_file_metadata_unchanged(tmp_path):
-    db, wal, shm = files(tmp_path)
-    db.write_bytes(b"ABCD")
-    wal.write_bytes(b"EFG")
-    shm.write_bytes(b"HI")
-    before = [(p.stat().st_mtime_ns, p.read_bytes()) for p in (db, wal, shm)]
-    observed = watch.performance_evidence_capacity_stat(tmp_path, default_limit=10)
-    after = [(p.stat().st_mtime_ns, p.read_bytes()) for p in (db, wal, shm)]
-    assert observed["state"] == "BELOW_DEFAULT_LIMIT_NOT_HEALTH"
-    assert observed["evidence_total_bytes"] == 9
-    assert observed["evidence_by_component_bytes"] == {"db": 4, "wal": 3, "shm": 2}
-    assert observed["report_freshness"] == "NO_VERIFICADO"
-    assert before == after
-    assert "observer_v17.db" not in json.dumps(observed)
-
-
-def test_exact_capacity_is_an_alert_not_quota_increase(tmp_path):
-    db, wal, _ = files(tmp_path)
-    db.write_bytes(b"a" * 6)
-    wal.write_bytes(b"b" * 4)
-    observed = watch.performance_evidence_capacity_stat(tmp_path, default_limit=10)
-    assert observed["state"] == "AT_OR_ABOVE_DEFAULT_LIMIT"
-    assert observed["evidence_total_bytes"] == 10
-    assert observed["provider_requests"] == 0
-
-
-def test_symlink_rejected_without_following_it(tmp_path):
-    db, _, _ = files(tmp_path)
-    db.symlink_to(tmp_path / "private-secret.txt")
-    result = watch.performance_evidence_capacity_stat(tmp_path)
-    assert result["state"] == "NO_VERIFICADO_UNSAFE_FILE_TYPE"
-    assert result["health"] == "NO_VERIFICADO"
-    assert "private-secret" not in json.dumps(result)
-
-
-def test_no_runtime_db_open_or_market_mutation_in_probe_contract():
-    source = inspect.getsource(watch.performance_evidence_capacity_stat)
-    assert "lstat()" in source
-    assert "sqlite3.connect" not in source
-    assert "unlink(" not in source
-    assert "write_" not in source
-    assert "PPI" not in source
-    assert 'performance_evidence_capacity_stat(' not in inspect.getsource(watch.probe)
-    assert 'read_performance_report(' not in inspect.getsource(watch.probe)
-
-
-def test_limit_must_be_int_positive(tmp_path):
-    for value in (0, -1, True, 1.0):
-        with pytest.raises(ValueError, match="PERFORMANCE_DEFAULT_CAPACITY_LIMIT_INVALID"):
-            watch.performance_evidence_capacity_stat(tmp_path, default_limit=value)
+def test_retired_performance_capacity_and_decoder_api_are_absent_from_monitor():
+    source = (ROOT / "scripts/rc6_market_watch_readonly.py").read_text()
+    tree = ast.parse(source)
+    retired = {"performance_evidence_capacity_stat", "read_performance_report",
+               "_performance_recorded_period", "_performance_segment_manifest", "_read_json_report",
+               "PERFORMANCE_LIMIT_BY_SOURCE_SHA"}
+    definitions = {node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    assert not retired & (definitions | names)
+    # No hidden old archive reads have been embedded into the active monitor.
+    assert ".performance.sqlite" not in source
+    assert "rc6.performance-archive-report.v2" not in source
+    assert "probe" in definitions and "recent_critical_host" in definitions

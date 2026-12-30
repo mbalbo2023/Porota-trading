@@ -1,0 +1,53 @@
+{
+  "schema": "RC6_PERFORMANCE_TIMING_RETIREMENT_SOURCE_CUSTODY_V1",
+  "base_source_sha": "403a1dda0710ef0dda09158b44a934b1e632d255",
+  "base_source_tree": "308656493f15b0f2d25ca0771f5f534ba9bf0fc4",
+  "operator_intent": "Eliminate active operational performance timing and publication; no replacement capture, polling job or scheduling.",
+  "removed_timing_modules": [
+    {
+      "path": "rc6_performance/controller_timing.py",
+      "git_blob_sha1": "d87e651aaa1b54c344998de36a49cddce74ca930",
+      "sha256": "d62e17863988bb0e58310c6afd770d6189cce648f1f54edfc25da17eba68e680",
+      "reason": "Optional timing emitter physically retired; no replacement producer."
+    },
+    {
+      "path": "rc6_performance/writer_timing.py",
+      "git_blob_sha1": "04f13e54c6e15b5e9047534f1a447ee88e1e2d2b",
+      "sha256": "d00fdcbfe032cffe5b3b85d808fc473b3a52fa8b3033d5b51bf9ad75e67782f1",
+      "reason": "Optional timing emitter physically retired; no replacement producer."
+    }
+  ],
+  "retired_tests": [
+    {
+      "path": "tests/test_rc6_writer_timing.py",
+      "git_blob_sha1": "d0738be90ebe5726f3bfba5678e4492478ef0519",
+      "sha256": "7b68e545c3a1d94d0f1086f6e9750369fd5132d7e24895a8e012b5ad59e23672",
+      "nodeids": [
+        "tests/test_rc6_writer_timing.py::TestTiming::test_begin_busy",
+        "tests/test_rc6_writer_timing.py::TestTiming::test_clock_error_cannot_change_commit",
+        "tests/test_rc6_writer_timing.py::TestTiming::test_commit",
+        "tests/test_rc6_writer_timing.py::TestTiming::test_filter_fast_and_unknown",
+        "tests/test_rc6_writer_timing.py::TestTiming::test_logging_error_cannot_change_commit",
+        "tests/test_rc6_writer_timing.py::TestTiming::test_rollback_error"
+      ],
+      "reason": "Only asserts removed writer timing emission, clock/diagnostic behavior and diagnostic stage allowlist. PAPER transaction and WAL safety retained in successor regressions."
+    },
+    {
+      "path": "tests/test_rc6_paper_selector_owner.py",
+      "git_blob_sha1": "6fb735e05d646db23e96249b15c1d3ec942f24e7",
+      "sha256": "19faac53add297ecf55735ea03c794c96a052bd61226fbbf83b0e5684d458384",
+      "nodeids": [
+        "tests/test_rc6_paper_selector_owner.py::test_paper_timing_independent_of_current_selector_and_clock",
+        "tests/test_rc6_paper_selector_owner.py::test_timing_upgrade_only_for_bound_complete_profile"
+      ],
+      "reason": "Only asserts removed selector timing publisher and profile upgrades. Operational selector receipt, native cadence, financial golden, ledger, trace and fail-closed tests retained."
+    }
+  ],
+  "retired_test_nodeid_count": 8,
+  "successor_guard_file": "tests/test_rc6_performance_timing_retirement.py",
+  "scope_notes": [
+    "No old source duplication and no skip/xfail or retired-release-test exclusion added.",
+    "Historical timing reader retained at that step; superseded by RC6_SELECTOR_TIMING_READER_RETIREMENT_SOURCE_CUSTODY_20261229.json, which preserves its source and retires the reader. No new timing receipt written.",
+    "Controller health, supervision/futures exits, PAPER risk guard, same-cut SQLite, planned journal, factual cut evidence, query/transform deadlines, allocator reclamation and trace publication bounds remain."
+  ]
+}

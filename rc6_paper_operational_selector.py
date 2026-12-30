@@ -1,61 +1,19 @@
 """Operational observation selector: owned by PAPER, no provider or order API."""
 from contextlib import ExitStack
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
 import time
 
-from rc6_dynamic_universe.common import digest, stamp
+from rc6_dynamic_universe.common import stamp
 from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, failure, root, ledger_source_identity
 from rc6_paper_selector_schedule import Ledger, ledger_exists, ERRORS as SCHEDULE_ERRORS
-from rc6_paper_selector_timing import PROFILE_TIMING_SCHEMA, validated_phase_profile
 from co_market_sessions_hf6 import TZ
 from rc6_observation_clock import completed_session_today, session_context, POLL_SECONDS
 from rc6_paper_selector_core import PaperSelectionCore, bind_evidence
 
 LOG = logging.getLogger("paper_operational_selector")
-
-
-TIMING_FILE = "operational-selector-timing.json"
-TIMING_SCHEMA = "rc6.paper-operational-selector-timing.v1"
-
-
-def process_started_at():
-    fields = Path("/proc/self/stat").read_text(encoding="ascii").rsplit(") ",1)[1].split()
-    age = time.clock_gettime(time.CLOCK_BOOTTIME)-int(fields[19])/os.sysconf("SC_CLK_TCK")
-    if age < 0:
-        raise ValueError("PAPER_SELECTOR_PROCESS_CLOCK_INVALID")
-    return (datetime.now(timezone.utc)-timedelta(seconds=age)).isoformat()
-
-
-def publish_timing(worker, report, *, started, wall, cpu):
-    # Separate diagnostic: do not renew selection freshness or feed dispatch.
-    source,tree=os.getenv("POROTA_BUILD_SHA"),os.getenv("POROTA_CANDIDATE_TREE_SHA")
-    if not isinstance(source,str) or not isinstance(tree,str) or not started:
-        return
-    completed=datetime.now(timezone.utc).isoformat()
-    if (not stamp(started)<=stamp(report["as_of"])<=stamp(completed)
-            or not 0<=wall<=3600 or not 0<=cpu<=3600):
-        return
-    receipt={"schema":TIMING_SCHEMA,"source_sha":source,"source_tree":tree,
-             "selector_digest":digest(report),"source_as_of":report["as_of"],
-             "phase":report["phase"],"observed_at":completed,"worker_pid":os.getpid(),
-             "worker_started_at":started,"selector_wall_seconds":round(wall,6),
-             "selector_cpu_seconds":round(cpu,6),"poll_seconds":POLL_SECONDS}
-    # Upgrade only a complete profile bound to this very report. Older,
-    # missing or invalid diagnostic data does not discard the v1 totals.
-    try:
-        candidate = getattr(worker, "last_live_selector_profile", None)
-        if (isinstance(candidate, dict) and set(candidate) == {"selector_digest", "profile"}
-                and candidate["selector_digest"] == receipt["selector_digest"]):
-            profile = validated_phase_profile(candidate["profile"], receipt["selector_wall_seconds"],
-                                              receipt["selector_cpu_seconds"])
-            receipt.update(schema=PROFILE_TIMING_SCHEMA, phase_profile=profile)
-    except Exception:
-        LOG.warning("PAPER_SELECTOR_TIMING_PROFILE_UNAVAILABLE")
-    with worker.files as files:
-        files.write(TIMING_FILE,receipt,payload_limit=16384)
 
 
 def run_worker(database, stop, *, clock_fn=None):
@@ -66,10 +24,6 @@ def run_worker(database, stop, *, clock_fn=None):
         os.nice(10)
     except OSError:
         pass
-    try:
-        actual_started = process_started_at()
-    except (OSError, ValueError, IndexError):
-        actual_started = None
     worker = None
     provisioned = None
     previous_success = None
@@ -115,7 +69,6 @@ def run_worker(database, stop, *, clock_fn=None):
                     worker = PaperSelectionCore(database, evidence_root=root(database),
                         history_database=history if history.exists() else None,
                         shutdown_requested=stop.is_set)
-                tick_wall, tick_cpu = time.monotonic(), time.process_time()
                 with ExitStack() as stack:
                     journal = attempt = None
                     if context["phase"] == "OPEN":
@@ -157,13 +110,6 @@ def run_worker(database, stop, *, clock_fn=None):
                                             else type(error).__name__)
                     else:
                         report=worker.tick(at)
-                try:
-                    publish_timing(worker, report, started=actual_started,
-                                   wall=time.monotonic()-tick_wall, cpu=time.process_time()-tick_cpu)
-                except Exception:
-                    # This diagnostic follows the committed operational cut;
-                    # even an unexpected telemetry error cannot revoke it.
-                    LOG.warning("PAPER_SELECTOR_TIMING_UNAVAILABLE")
                 if report["status"] == "PAPER_SELECTION_OBSERVED":
                     previous_success = report["as_of"]
                     if context["phase"] == "CLOSED" and report.get("preopen_immutable") is True:

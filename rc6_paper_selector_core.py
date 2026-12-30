@@ -29,21 +29,11 @@ LOG = logging.getLogger("paper_selector_core")
 VERSION = "WS-CLOSE-PROGRAMMING-05-RUNTIME-v2"
 
 def release_idle_heap():
-    """Return already-free glibc heap pages after the full report is released.
+    """Return free glibc pages without sampling RSS or collecting timings.
 
-    This changes neither a live object nor a cgroup/host policy. The optional
-    allocator capability and actual RSS delta are recorded, never assumed.
+    Preserve allocator reclamation without modifying live objects or host policy.
     """
-    def rss():
-        try:
-            return next(int(line.split()[1]) for line in
-                Path('/proc/self/status').read_text().splitlines() if line.startswith('VmRSS:'))
-        except (OSError, ValueError, StopIteration):
-            return None
-    before = rss()
-    started = time.monotonic()
     gc.collect()
-    available = False
     try:
         import ctypes
         libc = ctypes.CDLL(None)
@@ -51,11 +41,8 @@ def release_idle_heap():
         trim.argtypes = [ctypes.c_size_t]
         trim.restype = ctypes.c_int
         trim(0)
-        available = True
     except (AttributeError, OSError):
         pass
-    return {'allocator_trim_available': available, 'rss_before_kib': before,
-            'rss_after_kib': rss(), 'elapsed_seconds': round(time.monotonic()-started, 6)}
 
 
 def _paper_public_source_input(path, *, limit=8 * 1024**2):
@@ -354,22 +341,8 @@ class PaperSelectionCore:
         return {"points": list(points.values()), "counters": counters, "last_trade": last}
 
     def tick(self, as_of, *, planned_attempt=None):
-        self.last_live_selector_profile = None
+        # Safety clock bounds the optional causal trace within the native poll.
         tick_started = time.monotonic()
-        measured_at = tick_started
-        measured_cpu_at = time.process_time()
-        phase_seconds, phase_cpu_seconds = {}, {}
-        def measured(name):
-            nonlocal measured_at, measured_cpu_at
-            ended, cpu_ended = time.monotonic(), time.process_time()
-            phase_seconds[name] = round(max(0, ended-measured_at), 3)
-            phase_cpu_seconds[name] = round(max(0, cpu_ended-measured_cpu_at), 3)
-            measured_at, measured_cpu_at = ended, cpu_ended
-        def measured_live(name):
-            try:
-                measured(name)
-            except Exception:
-                pass
         at = stamp(as_of)
         with self.files as files:
             capacity_policy = paper_capacity_no_promotion()
@@ -383,12 +356,11 @@ class PaperSelectionCore:
             previous = files.read(checkpoint_name) or {}
             if previous and stamp(previous["as_of"]) > at:
                 raise ValueError("PAPER_SELECTION_CHECKPOINT_FROM_FUTURE")
-            self.last_sqlite_diagnostics = {}
             source_id, _ = self._metadata(at, previous.get("as_of", at.isoformat()))
             sources, source_errors = self._sources()
             inputs = read_runtime(self.database, as_of=at, tenure_quotes=None,
                 row_limit=self.row_limit, market_provider=self.market_provider,
-                query_budget_seconds=2.0, diagnostics=self.last_sqlite_diagnostics,
+                query_budget_seconds=2.0,
                 live_selection=True)
             reuse = (previous.get("source_identity") == source_id and
                      previous.get("runtime_configuration") == configuration)
@@ -397,7 +369,6 @@ class PaperSelectionCore:
             started = previous.get("started_at", at.isoformat())
             context = session_context(at)
             capacity = inputs.pop("iol_capacity_cycles")
-            measured("state_and_inputs")
             def build_cut(known):
                 from rc6_paper_preopen import build_preopen_inputs
                 pre = build_preopen_inputs(self.database, self.history_database, as_of=at,
@@ -428,7 +399,6 @@ class PaperSelectionCore:
             del build_cut
             if frozen is not None:
                 _share_equal_frozen_rows(frozen)
-            measured("preopen")
             base = {"schema": VERSION, "mode": "OBSERVE_ONLY", "as_of": at.isoformat(),
                 "session": context["session"], "phase": context["phase"],
                 "source_database_effect": "READ_ONLY", "provider_requests": 0,
@@ -494,7 +464,6 @@ class PaperSelectionCore:
                 previous.pop("engines", None)
                 compatible = bundle = observations = source_reports = None
                 release_idle_heap()
-            measured("planner_pipeline")
             from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, envelope, operational_report
             from rc6_paper_selection_measurements import retain_live_receipt, selection_measurements
             live = durable_report_view(report, catalog_ready_count=ready_count)
@@ -518,31 +487,12 @@ class PaperSelectionCore:
                 receipt = {"status": "RETENTION_UNAVAILABLE"}
                 LOG.warning("PAPER_SELECTION_RECEIPT_RETENTION_UNAVAILABLE")
             files.write(checkpoint_name, durable_checkpoint_view(checkpoint))
-            measured_live("receipt_and_checkpoint")
             files.write(FILE, envelope(live, receipt, source_sha=source, source_tree=tree),
                         payload_limit=PAYLOAD_LIMIT)
-            measured_live("selection_publication")
-            trace_state = "NOT_ATTEMPTED"
             if live["phase"] == "OPEN" and live["status"] == "PAPER_SELECTION_OBSERVED":
                 try:
                     from rc6_paper_selection_trace import publish
                     publish(files, report, live, fingerprint, started=tick_started, stop=self.shutdown_requested)
-                    trace_state = "RETURNED"
                 except Exception as error:
-                    trace_state = "FAILED"
                     LOG.warning("PAPER_SELECTION_TRACE_UNAVAILABLE:%s", type(error).__name__)
-            measured_live("selection_trace")
-            try:
-                sql = self.last_sqlite_diagnostics
-                self.last_live_selector_profile = {"selector_digest": fingerprint,
-                    "profile": {"stages": {name: {"wall_seconds": seconds,
-                        "cpu_seconds": phase_cpu_seconds[name]}
-                        for name, seconds in phase_seconds.items()},
-                        "sql": {"elapsed_ms": sql["sql_elapsed_ms"],
-                                "transform_ms": sql["transform_elapsed_ms"],
-                                "stage_count": len(sql["stages"])}
-                            if {"sql_elapsed_ms", "transform_elapsed_ms", "stages"} <= sql.keys() else None,
-                        "trace_state": trace_state}}
-            except Exception:
-                self.last_live_selector_profile = None
             return live

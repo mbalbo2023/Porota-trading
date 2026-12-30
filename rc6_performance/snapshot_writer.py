@@ -19,13 +19,12 @@ _UPGRADE_SQL = {
 
 
 class ProjectionWriter:
-    def __init__(self, c, timing, stage):
+    def __init__(self, c, stage):
         if stage not in _UPGRADE_SQL:
             raise ValueError("PAPER_PROJECTION_STAGE_UNKNOWN")
         if c.in_transaction:
             raise ValueError("PAPER_PROJECTION_TRANSACTION_ALREADY_OPEN")
         self.c = c
-        self.timing = timing
         self.stage = stage
         self.upgraded = False
         if c.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
@@ -52,7 +51,6 @@ class ProjectionWriter:
         c.execute("PRAGMA query_only=OFF")
         budget = c.execute("PRAGMA busy_timeout").fetchone()[0]
         c.execute("PRAGMA busy_timeout=0")
-        self.timing.before_begin()
         try:
             c.execute(_UPGRADE_SQL[self.stage])
         except sqlite3.OperationalError as exc:
@@ -63,7 +61,6 @@ class ProjectionWriter:
             raise
         finally:
             c.execute(f"PRAGMA busy_timeout={budget}")
-        self.timing.acquired()
         if not c.in_transaction or c.total_changes != self.changes:
             raise ValueError("PAPER_PROJECTION_UPGRADE_CHANGED")
         self.upgraded = True

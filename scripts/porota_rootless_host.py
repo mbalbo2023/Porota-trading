@@ -1913,7 +1913,7 @@ print(json.dumps({'pause': proof, 'gate': operator_pause_reason(now)}))
 """
 
 
-RUNTIME_PROBE = '''import json,os,sqlite3
+RUNTIME_PROBE = '''import json,os,sqlite3,sys
 if os.getenv('POROTA_RC6_MARKET_PROVIDER')!='IOL_REST':
     raise SystemExit(21)
 from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,observe_paper_selector
@@ -1927,6 +1927,10 @@ assert len(rows)==1
 result=dict(rows[0])
 health_path='/app/data/paper_v17/artifacts/observer_v17.db/runtime-health.json'
 result['controller']=read_controller_health(health_path,provider='IOL_REST',paper_only=True)
+# This optional argument is an identity-only recheck for the installed inventory.
+if sys.argv[1:]==['--functional-worker-identity']:
+    from scripts.rc6_installed_runtime_metrics import controller_worker_identities
+    result['worker_identities']=controller_worker_identities(result['controller'])
 for operation in ('create_order','confirm_order','cancel_order'):
     try: IOLRestReadOnly('/tmp').call(operation,{})
     except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
@@ -2107,15 +2111,30 @@ class Host:
         return {**{k: current[k] for k in ("source_sha", "source_tree", "image_id", "release_manifest_sha256")},
                 "scope": "EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY"}
 
+    def retired_history_inventory(self, *, hash_bytes=True):
+        from scripts.rc6_retired_runtime_custody import inventory, inventory_failure_detail
+        try:
+            observed = inventory(self.root / DB_RELATIVE, hash_bytes=hash_bytes)
+        except (OSError, ValueError) as exc:
+            # Preserve the existing public HOLD umbrella and fail-closed bound.
+            # The additional receipt is allowlisted, never the raw exception.
+            self.receipt["retired_history_inventory_failure"] = inventory_failure_detail(exc)
+            raise Hold("RETIRED_HISTORY_INVENTORY_UNVERIFIED") from exc
+        require(type(observed) is dict and observed.get("schema") == "rc6.retired-history.v3"
+                and observed.get("cold2_archive_policy") == "DECOMMISSIONED_OUT_OF_SCOPE",
+                "RETIRED_HISTORY_CUSTODY_INVALID")
+        return observed
+
     def retired_history_preflight(self, current, lock_fd, *, initial_migration_retry=False,
                                   pause=None):
-        from scripts.rc6_retired_runtime_custody import inventory
         self.retirement_lock_held(lock_fd)
-        # No interrupted, uncommitted historical mutation is silently erased.
+        # Other interrupted historical mutations remain a blocking condition.
+        # COLD2 is decommissioned, so its old pending/custody coordinates
+        # are not operational prerequisites or part of the successor receipt.
         require(all(current.get(key) is None for key in (
-            "cold2_pending", "deferred_incomplete_pending", "shadow_maintenance_transition")),
+            "deferred_incomplete_pending", "shadow_maintenance_transition")),
             "RETIRED_HISTORY_PENDING_MUTATION")
-        for key in ("cold2_custody", "deferred_incomplete_custody", "deferred_recovery_custody"):
+        for key in ("deferred_incomplete_custody", "deferred_recovery_custody"):
             if key in current:
                 require(type(current[key]) is list and len(current[key]) <= 64 and
                         all(type(row) is dict for row in current[key]), "RETIRED_HISTORY_CUSTODY_INVALID")
@@ -2126,11 +2145,11 @@ class Host:
                 # its cleaned, empty receipt cannot prove the historical bytes.
                 # Only admit the bounded inventory; custody follows the real
                 # migration producer under the same exclusive deploy lock.
-                inventory(self.root / DB_RELATIVE, hash_bytes=False)
+                self.retired_history_inventory(hash_bytes=False)
             elif paper_only_runtime(current):
                 previous = current.get("retired_runtime_history")
-                observed = inventory(self.root / DB_RELATIVE)
-                require(isinstance(previous, dict) and previous.get("state") == "RETIRED_HISTORY_PRESERVED" and
+                observed = self.retired_history_inventory()
+                require(isinstance(previous, dict) and previous.get("state") == "RETIRED_NON_COLD2_HISTORY_PRESERVED" and
                         previous.get("inventory") == observed, "RETIRED_HISTORY_CHANGED")
                 self.receipt["retired_runtime_history"] = previous
             else:
@@ -2140,7 +2159,7 @@ class Host:
                         "RETIRED_RUNTIME_NEW_RELEASE_REQUIRED")
                 # A live writer could still append. This is only bound/access
                 # admission; exact hashing follows physical retirement.
-                inventory(self.root / DB_RELATIVE, hash_bytes=False)
+                self.retired_history_inventory(hash_bytes=False)
         except (OSError, ValueError) as exc:
             raise Hold("RETIRED_HISTORY_INVENTORY_UNVERIFIED") from exc
 
@@ -2164,7 +2183,6 @@ class Host:
                             "RC6_INDEX_DEPLOY_PREDECESSOR_RESTART_ENABLED")
 
     def retain_retired_history(self, current, lock_fd):
-        from scripts.rc6_retired_runtime_custody import inventory
         self.retirement_lock_held(lock_fd)
         if current:
             for role in runtime_roles(current):
@@ -2172,16 +2190,13 @@ class Host:
                 require(item["State"].get("Running") is False and item["State"].get("Restarting") is False and
                         item["State"].get("Pid") == 0 and
                         item["HostConfig"]["RestartPolicy"].get("Name") == "no", "RETIRED_RUNTIME_FENCE_UNVERIFIED")
-        try:
-            observed = inventory(self.root / DB_RELATIVE)
-        except (OSError, ValueError) as exc:
-            raise Hold("RETIRED_HISTORY_INVENTORY_UNVERIFIED") from exc
+        observed = self.retired_history_inventory()
         if current and paper_only_runtime(current):
             require(current["retired_runtime_history"]["inventory"] == observed,
                     "RETIRED_HISTORY_CHANGED")
             return
         self.receipt["retired_runtime_history"] = {
-            "state": "RETIRED_HISTORY_PRESERVED", "inventory": observed,
+            "state": "RETIRED_NON_COLD2_HISTORY_PRESERVED", "inventory": observed,
             "analytical_completion": "NO_VERIFICADO", "historical_files_modified": False,
             "predecessor": {k: current[k] for k in ("source_sha", "source_tree", "image_id", "attempt", "roles")} if current else None,
         }
@@ -2195,12 +2210,8 @@ class Host:
             require(len(carried) <= 64, "RETIRED_HISTORY_CUSTODY_INVALID")
 
     def confirm_retired_history(self, lock_fd):
-        from scripts.rc6_retired_runtime_custody import inventory
         self.retirement_lock_held(lock_fd)
-        try:
-            observed = inventory(self.root / DB_RELATIVE)
-        except (OSError, ValueError) as exc:
-            raise Hold("RETIRED_HISTORY_INVENTORY_UNVERIFIED") from exc
+        observed = self.retired_history_inventory()
         proof = self.receipt.get("retired_runtime_history")
         require(isinstance(proof, dict) and proof.get("inventory") == observed,
                 "RETIRED_HISTORY_CHANGED")
@@ -2802,7 +2813,9 @@ class Host:
                     require(gate == "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM",
                             "PAPER_TRANSITION_GATE_UNVERIFIED")
                     self.receipt["operator_pause"]["successor_gate"] = gate
-                self.receipt["health"]["retired_history_unchanged"] = self.confirm_retired_history(deploy_lock_fd)
+                self.receipt["health"]["retired_non_cold2_history_unchanged"] = self.confirm_retired_history(deploy_lock_fd)
+                self.receipt["health"]["retired_history_unchanged"] = False
+                self.receipt["health"]["cold2_archive_policy"] = "DECOMMISSIONED_OUT_OF_SCOPE"
                 if guard:
                     guard()
                 require(database_snapshot(self.root / DB_RELATIVE) == before, "DATABASE_CHANGED_IDENTITY")
@@ -2928,7 +2941,7 @@ def main(argv=None):
         elif args.operation == "inventory":
             from scripts.porota_rootless_jobs import scheduler_lock, verified_host
             from scripts.rc6_iol_installed_inventory import run_host_inventory
-            from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+            from scripts.rc6_installed_runtime_metrics import observe_runtime_functional_health
             from scripts.rc6_telegram_ack_postflight import observe_telegram_postflight
 
             with scheduler_lock(manager.identity):
@@ -2937,7 +2950,8 @@ def main(argv=None):
                          current.get("market_provider")) == (args.source_sha, args.source_tree, args.attempt, "IOL_REST"),
                         "INVENTORY_INSTALLED_RELEASE_MISMATCH")
                 result = run_host_inventory(manager, current)
-                result["runtime_metrics"] = observe_runtime_metrics(manager, current)
+                result["runtime_functional_health"] = observe_runtime_functional_health(
+                    manager, current, installed_inventory=result)
                 result["telegram_ack_postflight"] = observe_telegram_postflight(manager, current, host_api=sys.modules[__name__])
         else:
             require(all((args.release_dir, args.source_sha, args.source_tree, args.attempt)), "RELEASE_ARGUMENTS_REQUIRED")

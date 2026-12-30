@@ -643,13 +643,6 @@ class Projection:
                                                 expected_source_identity=identity)
 
     @cached_property
-    def paper_selector_timing(self):
-        from rc6_paper_selector_timing import read_paper_selector_timing
-        return read_paper_selector_timing(self.paper_selection_root, as_of=self.now,
-            selection=self.paper_selection, expected_source_identity=self.paper_selection_source_identity)
-
-
-    @cached_property
     def selection_due(self):
         from co_market_sessions_hf6 import byma_paper_spot_phase
         return self.market_provider == "IOL_REST" and byma_paper_spot_phase(self.now) == "OPEN"

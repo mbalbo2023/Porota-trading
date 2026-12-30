@@ -35,7 +35,6 @@ from rc6_market_quote_contract import D, Quote
 from rc6_runtime_default_contract import (ECONOMICS_REPORT_ONLY, PAPER_ECONOMIC_MODES, live_economics_mode)
 from rc6_quote_snapshot_read_contract import latest_quote_row, quote_from_snapshot
 from rc6_performance.lineage import trace_spot_signal, mark as mark_lineage, native_clock
-from rc6_performance.writer_timing import WriterTiming
 
 # PAPER scope covers every known family. Specialized families
 # still fail closed in decide/_open unless their own contract and simulator
@@ -4121,12 +4120,10 @@ class PaperBroker:
             candidate_stop_risk=str(candidate_risk_value),
             concurrent_risk_preview=snapshot_dict(concurrent_preview))
         paper_id = "PAPER-" + uuid.uuid4().hex
-        with WriterTiming("SPOT_BUY_LOCKED") as timing, self.store.connect() as c:
+        with self.store.connect() as c:
             # Serializa contra otras compras y colocaciones de caución.
             # No se hace red ni IA dentro de esta transacción.
-            timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
-            timing.acquired()
             key_error=self._decision_key_error(c,features)
             if key_error:
                 return False,key_error,None
@@ -4552,17 +4549,15 @@ class PaperBroker:
             # changed the database, recompute once under the original lock.
             from rc6_performance.snapshot_writer import ProjectionWriter, SnapshotUnavailable
             try:
-                with WriterTiming("EQUITY_MARK") as timing, closing(self.store.connect()) as c, c:
-                    writer = ProjectionWriter(c, timing, "EQUITY_MARK")
+                with closing(self.store.connect()) as c, c:
+                    writer = ProjectionWriter(c, "EQUITY_MARK")
                     return self._mark_equity_locked(quotes, as_of, c, before_write=writer.acquire)
             except SnapshotUnavailable:
                 pass
         # Un snapshot financiero consistente mientras lector/escáner/reloj
         # escriben concurrentemente. No hay red ni IA dentro de este bloqueo.
-        with WriterTiming("EQUITY_MARK") as timing, closing(self.store.connect()) as c, c:
-            timing.before_begin()
+        with closing(self.store.connect()) as c, c:
             c.execute("BEGIN IMMEDIATE")
-            timing.acquired()
             return self._mark_equity_locked(quotes, as_of, c)
 
     def _mark_equity_locked(self, quotes, as_of, c, *, before_write=None):
