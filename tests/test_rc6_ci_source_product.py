@@ -661,3 +661,43 @@ def test_dual_suite_catalog_prune_never_introduces_or_hides_active_tests(tmp_pat
     successor.unlink()
     with pytest.raises(dual.PartitionHold, match="PRUNE_INVALID"):
         dual.verify_catalog_prune(tmp_path, raw, dual.digest(raw), reduced)
+
+
+@pytest.mark.parametrize("cpu,memory,expected", [
+    (4, 16*1024**3, 4), (8, 10*1024**3, 4),
+    (4, 10*1024**3-1, 2), (3, 16*1024**3, 2),
+    (None, None, 2), (True, 16*1024**3, 2), (4, True, 2),
+])
+def test_source_worker_capacity_selection(cpu, memory, expected):
+    assert guard.select_source_workers(cpu, memory) == expected
+
+
+def test_four_worker_receipt_requires_exact_outer_selection(tmp_path):
+    value, junit = proof(tmp_path)
+    value["execution_workers"] = 4
+    assert guard.verify_receipt(value, SHA, TREE, junit, expected_workers=4)["execution_workers"] == 4
+    with pytest.raises(guard.SourceProductRed):
+        guard.verify_receipt(value, SHA, TREE, junit, expected_workers=2)
+    value["execution_workers"] = 2
+    with pytest.raises(guard.SourceProductRed):
+        guard.verify_receipt(value, SHA, TREE, junit, expected_workers=4)
+
+
+def test_capacity_respects_inherited_cgroup_limits(tmp_path, monkeypatch):
+    proc, root = tmp_path / "proc", tmp_path / "cgroup"
+    (proc / "self").mkdir(parents=True)
+    (proc / "meminfo").write_text("MemAvailable: 16000000 kB\n")
+    (proc / "self/cgroup").write_text("0::/parent/child\n")
+    child = root / "parent/child"
+    child.mkdir(parents=True)
+    (child / "cpu.max").write_text("max 100000")
+    (child / "memory.max").write_text("max")
+    parent = child.parent
+    (parent / "cpu.max").write_text("300000 100000")
+    (parent / "memory.max").write_text(str(12*1024**3))
+    (parent / "memory.current").write_text(str(3*1024**3))
+    monkeypatch.setattr(guard.os, "sched_getaffinity", lambda _: {0, 1, 2, 3})
+    assert guard.observed_source_capacity(proc, root) == (3, 9*1024**3)
+    assert guard.select_source_workers(*guard.observed_source_capacity(proc, root)) == 2
+    (parent / "memory.current").unlink()
+    assert guard.observed_source_capacity(proc, root) == (None, None)

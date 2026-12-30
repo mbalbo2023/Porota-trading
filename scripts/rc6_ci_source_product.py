@@ -226,7 +226,62 @@ def positive(value):
     return type(value) is int and value > 0
 
 
-def verify_receipt(proof, sha, tree, junit):
+FOUR_WORKER_MEMORY_RESERVE = 10 * 1024**3
+
+
+def select_source_workers(cpu_count, memory_available):
+    """Bound hosted source-only parallelism; unknown capacity keeps proven two."""
+    if (type(cpu_count) is int and cpu_count >= 4 and
+            type(memory_available) is int and memory_available >= FOUR_WORKER_MEMORY_RESERVE):
+        return 4
+    return parallel.SOURCE_ENGINEERING_WORKERS
+
+
+def observed_source_capacity(proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
+    """Read effective Linux affinity, memory headroom and ancestor cgroup limits.
+
+    No host mutation, allocation, network or load probe. Unknown/malformed
+    capacity may not authorize the four-worker path.
+    """
+    try:
+        cpus = len(os.sched_getaffinity(0))
+        raw = (proc / "meminfo").read_text(encoding="ascii")
+        available = re.findall(r"^MemAvailable:\s+([0-9]+) kB$", raw, re.MULTILINE)
+        if len(available) != 1:
+            return None, None
+        memory = int(available[0]) * 1024
+        groups = [line.split(":", 2)[2] for line in
+                  (proc / "self/cgroup").read_text(encoding="utf-8").splitlines()
+                  if line.startswith("0::")]
+        if len(groups) != 1:
+            return None, None
+        relative = Path(groups[0])
+        if not relative.is_absolute() or ".." in relative.parts:
+            return None, None
+        group = root.joinpath(*relative.parts[1:])
+        if not group.is_dir() or root not in (group, *group.parents):
+            return None, None
+        for current in (group, *(p for p in group.parents if p == root or root in p.parents)):
+            cpu = current / "cpu.max"
+            if cpu.exists():
+                quota, period = cpu.read_text(encoding="ascii").split()
+                period = int(period)
+                if period <= 0:
+                    return None, None
+                if quota != "max":
+                    cpus = min(cpus, int(quota) // period)
+            limit = current / "memory.max"
+            if limit.exists():
+                maximum = limit.read_text(encoding="ascii").strip()
+                if maximum != "max":
+                    used = int((current / "memory.current").read_text(encoding="ascii"))
+                    memory = min(memory, max(0, int(maximum) - used))
+        return cpus, memory
+    except (OSError, ValueError, AttributeError, IndexError):
+        return None, None
+
+
+def verify_receipt(proof, sha, tree, junit, *, expected_workers=parallel.SOURCE_ENGINEERING_WORKERS):
     require(type(proof) is dict and proof.get("schema_version") == 1
             and proof.get("status") == "SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN"
             and proof.get("source_sha") == sha and proof.get("source_tree_sha") == tree
@@ -234,7 +289,8 @@ def verify_receipt(proof, sha, tree, junit):
             and proof.get("runtime_authority") is False and proof.get("ci_activated") is False
             and proof.get("shards") == 16
             and type(proof.get("execution_workers")) is int
-            and proof["execution_workers"] == parallel.SOURCE_ENGINEERING_WORKERS
+            and type(expected_workers) is int and expected_workers in parallel.SOURCE_ENGINEERING_WORKER_OPTIONS
+            and proof["execution_workers"] == expected_workers
             and proof.get("worker_isolation") == "PRIVATE_CHECKOUT_PER_WORKER"
             and positive(proof.get("discovered")) and type(proof.get("executed")) is int
             and proof["executed"] == proof["discovered"], "SOURCE_PRODUCT_QUORUM_INVALID")
@@ -293,10 +349,12 @@ def verify_receipt(proof, sha, tree, junit):
 
 def run(repo, sha, tree):
     scratch = preflight(repo, sha, tree)
+    workers = select_source_workers(*observed_source_capacity())
     with tempfile.TemporaryDirectory(prefix="rc6-source-proof-", dir=scratch) as temp:
         junit = Path(temp) / "product.junit.xml"
         result = quiet(repo, [sys.executable, "-B", "-m", "scripts.rc6_ci_parallel_runner",
-                              "--source-engineering", "--source-sha", sha, "--source-tree-sha", tree,
+                              "--source-engineering", "--source-workers", str(workers),
+                              "--source-sha", sha, "--source-tree-sha", tree,
                               "--repo", str(repo), "--shards", "16", "--output-junit", str(junit)],
                        timeout=3600)
         # No raw output or JUnit leaves the private runner.
@@ -316,7 +374,7 @@ def run(repo, sha, tree):
         lines = result.stdout.splitlines()
         require(len(lines) == 1 and lines[0].startswith("RC6_PARALLEL_PILOT="),
                 "SOURCE_PRODUCT_QUORUM_INVALID")
-        return verify_receipt(json.loads(lines[0].split("=", 1)[1]), sha, tree, junit)
+        return verify_receipt(json.loads(lines[0].split("=", 1)[1]), sha, tree, junit, expected_workers=workers)
 
 
 def main():

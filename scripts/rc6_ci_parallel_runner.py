@@ -35,7 +35,8 @@ from scripts.rc6_ci_pytest_identity import PROPERTY, nodeid_digest
 
 
 FAILED_TEST_BASE_LIMIT = 32
-SOURCE_ENGINEERING_WORKERS = 2
+SOURCE_ENGINEERING_WORKERS = 2  # conservative fallback
+SOURCE_ENGINEERING_WORKER_OPTIONS = (2, 4)
 
 
 def _safe_test_base(value):
@@ -1370,7 +1371,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-junit", required=True, type=Path)
     parser.add_argument("--source-engineering", action="store_true",
                         help="source-only exact product regression; never a release receipt")
+    parser.add_argument("--source-workers", type=int, choices=SOURCE_ENGINEERING_WORKER_OPTIONS,
+                        default=None, help="bounded source-only worker count")
     args = parser.parse_args(argv)
+    if args.source_workers is not None and not args.source_engineering:
+        parser.error("--source-workers requires --source-engineering")
     try:
         if args.source_engineering:
             from scripts import rc6_dual_suite_plan as dual
@@ -1379,7 +1384,8 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, OSError):
                 raise _red("TEST_POLICY_INVALID") from None
             proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
-                        shard_count=args.shards, max_workers=SOURCE_ENGINEERING_WORKERS, output_junit=args.output_junit,
+                        shard_count=args.shards, max_workers=args.source_workers or SOURCE_ENGINEERING_WORKERS,
+                        output_junit=args.output_junit,
                         retired_nodeids=retired, sdk_profiles=True, governed_concurrent=True)
             proof["status"] = "SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN"
             proof["artifact_admission"] = False
