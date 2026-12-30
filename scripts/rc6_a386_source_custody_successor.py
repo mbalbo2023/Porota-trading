@@ -24,7 +24,10 @@ BROAD_TEST = "tests/test_rc6_current_metadata_broad_authority.py"
 MODULE = "scripts/rc6_a386_source_custody_successor.py"
 REGRESSION = "tests/test_rc6_a386_source_custody_successor.py"
 MAIN_TRANSITION_TEST = "tests/test_rc6_main_transition_guard.py"
-TRANSITION = frozenset({SCOPE_PATH, PLAN, GUARD_TEST, V2_TEST, BROAD_TEST, MAIN_TRANSITION_TEST})
+SCHEDULE_AUTHORITY_TEST = "tests/test_rc6_ci_schedule_diagnostic_authority.py"
+PROVENANCE_CANARY_TEST = "tests/test_rc6_control_provenance_canary.py"
+TRANSITION = frozenset({SCOPE_PATH, PLAN, GUARD_TEST, V2_TEST, BROAD_TEST, MAIN_TRANSITION_TEST,
+                        SCHEDULE_AUTHORITY_TEST, PROVENANCE_CANARY_TEST})
 NEW_PINS = frozenset({MODULE, REGRESSION, TEST})
 FALSE_FIELDS = broad.FALSE_FIELDS | {"workflow_authority", "selector_exclusion_authority"}
 Hold = first.Hold

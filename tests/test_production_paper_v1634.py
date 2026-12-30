@@ -522,10 +522,23 @@ def test_actualizacion_fallida_preserva_catalogo_fresco_y_no_inventa_disponibili
     assert after == before
 
 
-def test_cotizacion_mep_del_catalogo_no_gasta_ars_ni_usd_generico(tmp_path, real_catalog):
+def test_cotizacion_mep_del_catalogo_no_gasta_ars_ni_usd_generico(tmp_path, real_catalog, monkeypatch):
     store = PaperStore(str(tmp_path / "paper.db"))
     raw = next(r for r in real_catalog if r["ticker"] == "AAPLD")
-    observed_at = datetime.now(timezone.utc).isoformat()
+    # US/BYMA normal session, independent of the CI runner's clock.
+    # Preserve the real catalog policy, freshness and final engine admission.
+    from am_us_equity_calendar_rc6 import cedear_opening_gate
+    fixed_now = datetime.fromisoformat("2026-12-30T15:00:00-03:00")
+    assert cedear_opening_gate("CEDEARS", fixed_now)[0]
+    real_terms = catalog.quote_terms
+    real_block = catalog.rc6_underlying_opening_block
+    assert real_block("AAPLD", "CEDEARS", fixed_now) == ""
+    observed_at = fixed_now.isoformat()
+    monkeypatch.setattr(observer, "now_iso", lambda: observed_at)
+    monkeypatch.setattr(catalog, "quote_terms",
+                        lambda record, *, now=None, **kwargs: real_terms(record, now=now or fixed_now, **kwargs))
+    monkeypatch.setattr(catalog, "rc6_underlying_opening_block",
+                        lambda ticker, kind, now=None: real_block(ticker, kind, now or fixed_now))
     unbound = catalog.normalize_record(raw, "INMEDIATA", observed_at, "fixture-request-only")
     assert unbound["settlement_source"] == "REQUEST_CANDIDATE"
     assert catalog.quote_terms(unbound)["opening_block_reason"] == "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"
@@ -539,26 +552,30 @@ def test_cotizacion_mep_del_catalogo_no_gasta_ars_ni_usd_generico(tmp_path, real
                                  {"bid": 99, "ask": 100, "bidsize": 10000, "asksize": 10000, "date": source_at}, metadata=metadata)
     broker = PaperBroker(store, initial_cash="1000000", initial_cash_usd="10000")
     assert q.currency == "USD_MEP" and q.contract.currency == "USD_MEP"
+    assert q.observed_at == q.book_at == q.trade_at == observed_at
+    assert not q.opening_block_reason
     assert broker._open(q, D("0.8"), {})[0] is False
-    assert broker._cash(currency="USD") == 10000
+    assert broker._cash(currency="USD", as_of=q.observed_at) == 10000
     # El capital por moneda es identidad persistente: un caso financiado usa
     # una cuenta PAPER separada, no reinterpreta la misma DB durante el día.
     funded_store = PaperStore(str(tmp_path / "funded-mep.db"))
     funded = PaperBroker(funded_store, initial_cash_by_currency={"USD_MEP": "10000"}, daily_loss_pct="100")
-    assert funded._open(q, D("0.8"), {})[0]
+    opened, reason, _ = funded._open(q, D("0.8"), {})
+    assert opened, reason
     p = funded_store.open_positions()[0]
     assert p["currency"] == "USD_MEP"
-    assert funded._cash() == 1000000
-    assert funded._cash(currency="USD_MEP") < 10000
+    assert funded._cash(as_of=q.observed_at) == 1000000
+    assert funded._cash(currency="USD_MEP", as_of=q.observed_at) < 10000
     ccl = replace(q, currency="USD_CCL", contract=replace(q.contract, currency="USD_CCL"))
     assert not funded._close(p, ccl, "TEST")
     closing_at = (datetime.fromisoformat(q.observed_at)+timedelta(minutes=1)).isoformat()
-    closing = replace(q, bid=D("110"), ask=D("111"), observed_at=closing_at, book_at=closing_at)
+    closing = replace(q, bid=D("110"), ask=D("111"), observed_at=closing_at, book_at=closing_at,
+                      trade_at=closing_at)
     assert funded._close(p, closing, "TEST")
     closed = funded_store.recent_closed()[0]
     assert funded._cash(currency="USD_MEP", as_of=closing.observed_at) == 10000 + D(closed["net_pnl"])
-    assert funded._cash() == 1000000
-    assert funded._cash(currency="USD_CCL") == 0
+    assert funded._cash(as_of=closing.observed_at) == 1000000
+    assert funded._cash(currency="USD_CCL", as_of=closing.observed_at) == 0
     values = funded.mark_equity({}, as_of=closing.observed_at)
     assert values["ARS"]["realized_pnl"] == 0
     assert values["USD_MEP"]["realized_pnl"] == D(closed["net_pnl"])

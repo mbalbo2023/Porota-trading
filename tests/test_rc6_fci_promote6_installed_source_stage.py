@@ -16,16 +16,20 @@ class TestInstalled(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix="rc6-successor-synthetic-",dir=Path.home())
         self.addCleanup(self.tmp.cleanup)
-        self.home=Path(self.tmp.name)
+        self.home=Path(self.tmp.name).resolve(strict=True)
         self.root=self.home/"root"
         self.state=self.home/".local/state/porota-rc6"
         self.release=self.state/"releases"/s.PINNED_SOURCE
         self.src=self.release/"source"
         for d in (self.src/"scripts",self.root/"data/deploy"):
             d.mkdir(mode=0o700,parents=True)
-        # Ancestors simulated at safe modes, source directories always private.
-        for d in (self.src,self.src/"scripts"):
-            d.chmod(0o700)
+        # Path.mkdir(parents=True) gives intermediate dirs default modes
+        # derived from the runner umask (often 0002), not the leaf's mode.
+        # Set every synthetic directory explicitly, including intermediates;
+        # no chmod or mode assumption on the surrounding runner's HOME.
+        for d in (self.home, *self.home.rglob("*")):
+            if d.is_dir():
+                d.chmod(0o700)
         pins={}; rows=[]
         self.files={}
         for name in s.INSTALLED_PINS:
@@ -73,15 +77,23 @@ class TestInstalled(unittest.TestCase):
         self.release_obj["members"][self.manifest_p.name]={"sha256":s.sha(raw),"bytes":len(raw)}
         self.sync_release()
     def call(self,**kw):
-        # GitHub runner uid need not be 1000. Normalize only synthetic fixture
-        # stat metadata to the contract's fixed uid, never host paths or data.
+        # GitHub runner uid and HOME ancestor modes need not model the
+        # deployed host. Only in this synthetic fixture, normalize ownership
+        # beneath self.home and simulate trusted outer ancestors. Real fixture
+        # mode/link/type/size/mtime changes stay visible to the source checks.
         orig_stat=s._stat;orig_fstat=os.fstat
         class Owned:
             def __init__(self,meta):self.meta=meta
             def __getattr__(self,name):return 1000 if name=="st_uid" else getattr(self.meta,name)
+        class TrustedOuter:
+            def __init__(self,meta):self.meta=meta
+            def __getattr__(self,name):
+                return self.meta.st_mode & ~0o022 if name=="st_mode" else getattr(self.meta,name)
         def fixture_stat(path,stage):
-            m=orig_stat(path,stage)
-            return Owned(m) if Path(path).is_relative_to(self.home) else m
+            m=orig_stat(path,stage);p=Path(path)
+            if p.is_relative_to(self.home):return Owned(m)
+            if p in self.home.parents:return TrustedOuter(m)
+            return m
         with patch.object(s,"PINNED_RELEASE",self.digest),patch.object(s,"_stat",fixture_stat),patch.object(os,"fstat",lambda fd:Owned(orig_fstat(fd))):
             return s.installed_sources(self.home,self.expected,kw.get("digest",self.digest),kw.get("uid",1000))
     def assert_stage(self,stage,**kw):
@@ -102,6 +114,16 @@ class TestInstalled(unittest.TestCase):
     def test_root_mode(self):
         self.release.chmod(0o777)
         self.assert_stage("PRIVATE_ROOT_MODE")
+    def test_intermediate_fixture_ancestor_mode(self):
+        # This intermediate is not in the shorter PRIVATE_ROOT tuple:
+        # read_exact must still detect its insecure group write bit.
+        (self.home/".local").chmod(0o775)
+        self.assert_stage("CURRENT_READ_ANCESTOR_MODE")
+    def test_fixture_directory_modes_explicit(self):
+        directories=[self.home, *(d for d in self.home.rglob("*") if d.is_dir())]
+        self.assertTrue(directories)
+        self.assertTrue(all(d.stat().st_mode & 0o777 == 0o700 for d in directories))
+        self.assertEqual(set(self.call()[0]),set(s.INSTALLED_PINS))
     def test_current_alias(self):
         p=self.current_p.with_name("alias-real")
         self.current_p.rename(p);self.current_p.symlink_to(p)

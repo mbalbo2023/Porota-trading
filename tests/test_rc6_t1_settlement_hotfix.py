@@ -176,24 +176,27 @@ def test_mep_catalog_funding_isolated_from_labor_day_policy(tmp_path, monkeypatc
     """Valida USD_MEP sin debilitar ni depender del bloqueo CEDEAR del 07/09.
 
     El contrato de calendario se prueba por separado con una fecha US/BYMA normal.
-    La apertura PAPER usa un book fresco porque esta prueba verifica únicamente
-    identidad monetaria y aislamiento de caja, no replay histórico.
+    Un solo reloj explícito mantiene fresco el book y el catálogo, sin
+    sustituir la comprobación real de admisión del motor PAPER.
     """
     import bf_production_paper_observer as observer
     import bu_instrument_catalog as catalog
 
-    fixed_normal_day = datetime.fromisoformat("2026-09-04T11:00:00-03:00")
+    from am_us_equity_calendar_rc6 import cedear_opening_gate
+    fixed_normal_day = datetime.fromisoformat("2026-12-30T15:00:00-03:00")
+    assert cedear_opening_gate("CEDEARS", fixed_normal_day)[0]
+    real_terms = catalog.quote_terms
     real_block = catalog.rc6_underlying_opening_block
     assert real_block("AAPLD", "CEDEARS", fixed_normal_day) == ""
-    monkeypatch.setattr(
-        catalog,
-        "rc6_underlying_opening_block",
-        lambda ticker, kind, now=None: real_block(ticker, kind, fixed_normal_day),
-    )
+    fresh_at = fixed_normal_day.isoformat()
+    monkeypatch.setattr(observer, "now_iso", lambda: fresh_at)
+    monkeypatch.setattr(catalog, "quote_terms",
+                        lambda record, *, now=None, **kwargs: real_terms(record, now=now or fixed_normal_day, **kwargs))
+    monkeypatch.setattr(catalog, "rc6_underlying_opening_block",
+                        lambda ticker, kind, now=None: real_block(ticker, kind, now or fixed_normal_day))
 
     records = json.loads((ROOT / "tests/fixtures/ppi_catalog_20260827.json").read_text())["records"]
     raw = next(r for r in records if r["ticker"] == "AAPLD")
-    fresh_at = datetime.now(timezone.utc).isoformat()
 
     def paper_quote(metadata):
         return observer.normalize_quote(
@@ -214,6 +217,7 @@ def test_mep_catalog_funding_isolated_from_labor_day_policy(tmp_path, monkeypatc
     assert attested["settlement_source"] == "PPI_FIELD"
     q = paper_quote(attested)
     assert q.currency == "USD_MEP" and q.contract.currency == "USD_MEP"
+    assert q.observed_at == q.book_at == q.trade_at == fresh_at
     assert not q.opening_block_reason
     funded = PaperBroker(
         PaperStore(str(tmp_path / "funded-mep-fresh-book.db")),
@@ -223,8 +227,7 @@ def test_mep_catalog_funding_isolated_from_labor_day_policy(tmp_path, monkeypatc
     opened, reason, _ = funded._open(q, D("0.8"), {})
     assert opened, reason
     assert funded.store.open_positions()[0]["currency"] == "USD_MEP"
-    # Consultamos después del fill real. Usar fresh_at aquí sería un corte
-    # temporal anterior por microsegundos al timestamp que el broker asigna al fill.
-    assert funded._cash(currency="USD_MEP") < D("10000")
-    assert funded._cash(currency="ARS") == D("1000000")
-    assert funded._cash(currency="USD") == D("0")
+    # Consultamos el mismo corte causal que el motor usa para el fill.
+    assert funded._cash(currency="USD_MEP", as_of=q.observed_at) < D("10000")
+    assert funded._cash(currency="ARS", as_of=q.observed_at) == D("1000000")
+    assert funded._cash(currency="USD", as_of=q.observed_at) == D("0")
