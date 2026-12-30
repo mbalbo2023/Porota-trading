@@ -3509,10 +3509,21 @@ def _authorize(check_auth,request,token,authorization):
     except TypeError: check_auth(token,authorization)
 
 
+def legacy_dataset_unavailable():
+    return JSONResponse({
+        "error":"LEGACY_DATASET_NOT_AVAILABLE_IN_PRODUCTION_PAPER",
+        "detail":"Este endpoint pertenece al motor legacy y no describe el estado operativo RC6. Usar /api/observer/state.",
+        "mode":_effective_mode(),
+    },status_code=409)
+
+
 def install(app,check_auth):
     global _installed
     if _installed or _effective_mode() not in MODE_INFO: return
     _installed=True
+    # Bind to this app's installed PAPER middleware, not a mutable module
+    # flag shared with historical/offhost app instances.
+    app.state.paper_legacy_dataset_disabled = True
     def auth(request,token,authorization): _authorize(check_auth,request,token,authorization)
     @app.get("/analisis",response_class=HTMLResponse)
     def annual_analysis(request:Request,family:str=Query(default=""),instrument:str=Query(default=""),
@@ -3712,12 +3723,8 @@ def install(app,check_auth):
         legacy_json={"/api/dashboard","/api/v16/estado","/api/v15/estado",
                      "/api/observation-instruments","/api/learning-logs",
                      "/api/failed-notifications","/reports/monthly"}
-        if request.url.path in legacy_json and response.status_code < 400:
-            return JSONResponse({
-                "error":"LEGACY_DATASET_NOT_AVAILABLE_IN_PRODUCTION_PAPER",
-                "detail":"Este endpoint pertenece al motor legacy y no describe el estado operativo RC6. Usar /api/observer/state.",
-                "mode":_effective_mode(),
-            },status_code=409)
+        if request.url.path in legacy_json and 200 <= response.status_code < 300:
+            return legacy_dataset_unavailable()
         if "text/html" not in ctype or response.status_code>=400: return response
         body=b"".join([chunk async for chunk in response.body_iterator]); content=body.decode("utf-8","replace")
         # /vivo es el nombre histórico de la actividad en tiempo real. En

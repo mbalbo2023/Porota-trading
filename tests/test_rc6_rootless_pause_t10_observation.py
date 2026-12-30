@@ -120,7 +120,9 @@ class RootlessPauseTimer(unittest.TestCase):
             reviewed=json.loads((Path(preopen.__file__).parent/'ops/policy/rc6-byma-reviewed-authority-v1.json').read_text())
             payload={'observed_at':'2026-12-30T11:30:30+00:00','state':'NO_CHANGE','changed_components':[],
                      'pending_review':{'CALENDAR':{'sha256':'9'*64}},'pages':{'CALENDAR':{'status':'OK',
-                       'scope':'h1-to-footer-v2','url':reviewed['pages']['CALENDAR']['url'],'sha256':'9'*64}}}
+                       'scope':'h1-to-footer-v2','url':reviewed['pages']['CALENDAR']['url'],'sha256':'9'*64},
+                       'HOURS':{'status':'OK','scope':'h1-to-footer-v2','url':reviewed['pages']['HOURS']['url'],
+                                'sha256':reviewed['pages']['HOURS']['sha256']}}}
             watcher.write_text(json.dumps(payload));st.enter_context(patch.object(preopen,'BYMA_MORNING_WATCH',watcher))
             # Patch datetime class with actual fromisoformat for watcher parser.
             with patch.object(preopen,'datetime',SimpleNamespace(now=lambda _:NOW,fromisoformat=datetime.fromisoformat)):

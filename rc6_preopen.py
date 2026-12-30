@@ -959,34 +959,65 @@ def byma_morning_watch(today, *, allow_latest_safe=False, now=None):
         if not isinstance(pending,dict):
             return {'state':'RED','reason':'BYMA_PENDING_REVIEW_INVALID'}
         critical=(changed & {'HOURS','CALENDAR'} if state == 'CHANGED_REVIEW_REQUIRED' else set()) | (set(pending) & {'HOURS','CALENDAR'})
-        if critical and state != 'DEGRADED':
+        # The current production backend must not infer approval from an empty
+        # diff. The watcher deliberately creates a new baseline when its prior
+        # file is absent/corrupt, and an unchanged replay can have no pending
+        # review. Compare both authority pages to the exact release policy even
+        # in those cases. Legacy historical reports retain their original
+        # changed-component contract.
+        rootless_runtime = os.environ.get('POROTA_RUNTIME_BACKEND') == 'ROOTLESS'
+        current_policy_states = {'NO_CHANGE','BASELINE_CREATED','CHANGED_REVIEW_REQUIRED'}
+        try:
+            rootless_identity = (_rootless_identity() if state != 'DEGRADED'
+                                 and (critical or (rootless_runtime and state in current_policy_states))
+                                 else None)
+        except Exception:
+            if not (rootless_runtime and state in current_policy_states):
+                raise
+            rootless_identity = None
+        if rootless_runtime and state in current_policy_states and rootless_identity is None:
+            # A broken release identity is not a provider outage. Keep the
+            # pre-existing allowlisted, blocking authority-review reason;
+            # unlike WATCH_UNAVAILABLE it can never be downgraded by Deploy.
+            return {'state':'RED','reason':'BYMA_AUTHORITY_CHANGE_REVIEW_REQUIRED',
+                    'detail':'BYMA_ROOTLESS_IDENTITY_UNVERIFIED'}
+        require_current_policy = (rootless_identity is not None and state in
+                                  current_policy_states)
+        review_components = {'HOURS','CALENDAR'} if require_current_policy else critical
+        if review_components and state != 'DEGRADED':
             try:
                 review_path = BYMA_AUTHORITY_REVIEW
-                if _rootless_identity() is not None:
+                if rootless_identity is not None:
                     # The dispatcher verifies this release source before execution;
                     # policy travels with it while market data remains under ROOT.
                     review_path = Path(__file__).resolve().parent / 'ops/policy/rc6-byma-reviewed-authority-v1.json'
                 review=json.loads(review_path.read_text(encoding='utf-8'))
-                assert review.get('schema') == 'porota-byma-authority-review-v1'
-                assert review.get('decision_effect') == 'OBSERVE_ONLY'
-                assert review.get('real_money_authorized') is False
-                assert today <= date.fromisoformat(str(review.get('valid_through_ar') or ''))
+                if (review.get('schema') != 'porota-byma-authority-review-v1'
+                        or review.get('decision_effect') != 'OBSERVE_ONLY'
+                        or review.get('real_money_authorized') is not False
+                        or today > date.fromisoformat(str(review.get('valid_through_ar') or ''))):
+                    raise ValueError('BYMA_REVIEW_POLICY_UNACCEPTABLE')
                 pages=payload.get('pages') or {}
                 approved=review.get('pages') or {}
-                for name in critical:
+                for name in sorted(review_components):
                     page=pages.get(name) or {}
                     expected=approved.get(name) or {}
                     digest=page.get('sha256')
-                    assert page.get('status') == 'OK' and page.get('scope') == 'h1-to-footer-v2'
-                    assert page.get('url') == expected.get('url')
-                    assert isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)
-                    assert digest in (expected.get('sha256'), expected.get('previous_reviewed_sha256'))
-                    if name in pending:
-                        assert pending[name].get('sha256') == digest
+                    if (page.get('status') != 'OK' or page.get('scope') != 'h1-to-footer-v2'
+                            or not isinstance(expected.get('url'), str) or not expected.get('url')
+                            or page.get('url') != expected.get('url')
+                            or not isinstance(digest, str)
+                            or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                            or digest not in (expected.get('sha256'), expected.get('previous_reviewed_sha256'))
+                            or (name in pending and pending[name].get('sha256') != digest)):
+                        raise ValueError('BYMA_REVIEW_PAGE_UNACCEPTABLE')
             except (OSError,ValueError,TypeError,KeyError,AssertionError,AttributeError):
-                return {'state':'RED','reason':'BYMA_AUTHORITY_CHANGE_REVIEW_REQUIRED',
-                        'critical_components':sorted(critical),
-                        'changed_components':sorted(changed)}
+                result = {'state':'RED','reason':'BYMA_AUTHORITY_CHANGE_REVIEW_REQUIRED',
+                          'critical_components':sorted(critical),
+                          'changed_components':sorted(changed)}
+                if require_current_policy:
+                    result['required_review_components'] = sorted(review_components)
+                return result
         if local.date() != today and not allow_latest_safe:
             return {'state':'RED','reason':'BYMA_WATCH_NOT_TODAY',
                     'observed_at':payload.get('observed_at')}
