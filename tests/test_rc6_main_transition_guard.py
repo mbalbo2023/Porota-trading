@@ -748,6 +748,14 @@ class SourceBridgeControlTests(unittest.TestCase):
                 diagnostic.add(authority.CURRENT_METADATA_BROAD_WORKFLOW)
             else:
                 self.assertNotIn(".github/workflows/rc6-current-metadata-broad-diagnostic.yml", paths)
+            promote6 = authority.FCI_PROMOTE6_NAMESPACE_REVISION in manifest
+            if promote6:
+                self.assertTrue(managed and fci_v2 and broad)
+                from scripts import rc6_fci_promote6_namespace_authority as promote6_authority
+                self.assertEqual(promote6_authority.FILENAME, "rc6-fci-promote6-namespace-diagnostic.yml")
+                diagnostic.add(promote6_authority.FILENAME)
+            else:
+                self.assertNotIn(".github/workflows/rc6-fci-promote6-namespace-diagnostic.yml", paths)
             self.assertEqual(receipt["catalog_size"], 15 + len(diagnostic))
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)
@@ -873,7 +881,13 @@ class SourceBridgeControlTests(unittest.TestCase):
             managed = configured + "  release_provenance_mode: GITHUB_MANAGED_V1\n"
             # The same exact historical nodes remain historical on both reviewed
             # source stages; their result grants no admission or runtime authority.
-            with patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", pins):
+            # This synthetic fixture must explicitly bind the additive A386
+            # pair too, without changing the production two-sided pin.
+            a386_path = "tests/test_rc6_a386_schedule_canary.py"
+            self.assertIn(a386_path, files)
+            a386_digest = hashlib.sha256((old / a386_path).read_bytes()).hexdigest()
+            with patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", pins), \
+                    patch.object(scope, "_A386_MIXED_CONTROL_SOURCE_PIN", (a386_digest, a386_digest)):
                 for source_policy in (hold, managed):
                     policy.write_text(source_policy)
                     with self.subTest(policy=source_policy):
@@ -887,6 +901,15 @@ class SourceBridgeControlTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
                             scope.historical_workflow_cases(root, old, list(files))
                 altered.write_bytes(original)
+                a386 = root / a386_path
+                a386_original = a386.read_bytes()
+                a386.write_bytes(a386_original + b"# A386 drift")
+                for source_policy in (hold, managed):
+                    policy.write_text(source_policy)
+                    with self.subTest(a386_drift=source_policy):
+                        with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
+                            scope.historical_workflow_cases(root, old, list(files))
+                a386.write_bytes(a386_original)
                 for source_policy in (configured, configured + "  release_provenance_mode: UNKNOWN\n"):
                     policy.write_text(source_policy)
                     with self.subTest(legacy=source_policy):

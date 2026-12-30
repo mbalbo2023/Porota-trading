@@ -441,11 +441,11 @@ CURRENT_METADATA_BROAD_REVISION_SHA256 = "9aa4b406e9b069150c9615f6f34a1ddaf75ad5
 CURRENT_METADATA_BROAD_WORKFLOW = "rc6-current-metadata-broad-diagnostic.yml"
 from scripts import rc6_fci_promote6_namespace_authority as fci_promote6_namespace_authority
 FCI_PROMOTE6_NAMESPACE_REVISION = 'github_managed_exact_fci_promote6_namespace_diagnostic_20261230'
-FCI_PROMOTE6_NAMESPACE_REVISION_SHA256 = 'd62a8acce9e552f83d4497c3dea5132afda198ce1b432d9de573cfdaf99fd2ce'
+FCI_PROMOTE6_NAMESPACE_REVISION_SHA256 = 'a337f07360a6e31288b279da6511ff6d38d9d529f16ab6444ef727d2cee153ec'
 FCI_PROMOTE6_NAMESPACE_WORKFLOW = 'rc6-fci-promote6-namespace-diagnostic.yml'
 from scripts import rc6_a386_source_custody_successor as a386_custody
 A386_CUSTODY_REVISION = a386_custody.REVISION
-A386_CUSTODY_REVISION_SHA256 = "478a621c64b098ad074bbedf5365245ff40556b981b1caa9a5cb288066bdf70d"
+A386_CUSTODY_REVISION_SHA256 = "61614e069cfbcffde900ac34da9edf98847ab7a4efcabe5d0b28b58d02ecf90d"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)

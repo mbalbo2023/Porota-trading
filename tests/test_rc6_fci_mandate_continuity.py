@@ -144,3 +144,90 @@ class MandateContinuityTest(unittest.TestCase):
         self.assertEqual(report["state"], "REDEEMED")
         advance.assert_called_once()
         self.assertEqual(self.calls, [])
+
+    def assert_mixed(self, result, attested_code, attested_state):
+        code, report = result
+        self.assertEqual(code, "FCI_MIXED_LIFECYCLE_CONTINUITY_HOLD")
+        self.assertEqual(report["state"], "HOLD")
+        self.assertEqual(report["native_entry_hold"], "FCI_MIXED_ACTIVE_LIFECYCLES")
+        self.assertNotIn("mandated_classes", report)
+        self.assertEqual(report["native_continuity_code"], "FCI_NATIVE_PAPER_REDEEMED")
+        self.assertEqual(report["attested_result"]["code"], attested_code)
+        self.assertEqual(report["attested_result"]["state"], attested_state)
+        self.assertEqual([r["symbol"] for r in report["instrument_results"]], [NATIVE])
+        self.assertEqual(report["instrument_results"][0]["state"], "REDEEMED")
+        self.assertEqual(self.calls, [("advance", EXISTING)])
+
+    def test_mixed_pending_attested_does_not_starve_native(self):
+        attested = runtime.PREFIX + "2026-12-29"
+        self.add(attested, "FUND_ATTESTED", "SETTLED", runtime.SCHEMA)
+        with patch.object(runtime, "_advance", return_value="SETTLED") as advance:
+            self.assert_mixed(self.tick({}), runtime.SETTLEMENT_RECEIPT_REQUIRED, "HOLD")
+            advance.assert_called_once()
+        self.assertEqual(self.calls, [("advance", EXISTING)])
+
+    def test_mixed_attested_success_and_native_success_still_aggregate_hold(self):
+        self.add(runtime.PREFIX + "2026-12-29", "FUND_ATTESTED", "SETTLED", runtime.SCHEMA)
+        with patch.object(runtime, "_advance", return_value="REDEEMED") as advance:
+            self.assert_mixed(self.tick({}), "FCI_ATTESTED_SETTLEMENT", "REDEEMED")
+            advance.assert_called_once()
+
+    def test_mixed_attested_error_keeps_typed_hold_and_native_exit(self):
+        self.add(runtime.PREFIX + "2026-12-29", "FUND_ATTESTED", "SETTLED", runtime.SCHEMA)
+        with patch.object(runtime, "_advance", side_effect=ValueError("FCI_BAD_SIGNER")):
+            self.assert_mixed(self.tick({}), "FCI_BAD_SIGNER", "HOLD")
+
+    def test_ambiguous_attested_never_advanced_native_still_independent(self):
+        self.add(runtime.PREFIX + "2026-12-28", "FUND_ATTESTED_X", "SETTLED", runtime.SCHEMA)
+        self.add(runtime.PREFIX + "2026-12-29", "FUND_ATTESTED_Y", "SETTLED", runtime.SCHEMA)
+        with patch.object(runtime, "_advance") as advance:
+            self.assert_mixed(self.tick({}), "FCI_AMBIGUOUS_ACTIVE_LIFECYCLE", "HOLD")
+            advance.assert_not_called()
+
+    def test_mixed_native_failure_does_not_mask_attested_settlement(self):
+        self.add(runtime.PREFIX + "2026-12-29", "FUND_ATTESTED", "SETTLED", runtime.SCHEMA)
+        with patch.object(runtime, "_advance", return_value="REDEEMED") as advance, \
+             patch.object(runtime, "_reference", side_effect=ValueError("FCI_NATIVE_REFERENCE_INVALID")):
+            code, report = self.tick({})
+        self.assertEqual(code, "FCI_MIXED_LIFECYCLE_CONTINUITY_HOLD")
+        self.assertEqual(report["state"], "HOLD")
+        self.assertEqual(report["attested_result"]["state"], "REDEEMED")
+        self.assertEqual(report["native_continuity_code"], "FCI_NATIVE_REFERENCE_INVALID")
+        self.assertEqual(self.calls, [])
+        advance.assert_called_once()
+
+    def lock_route(self, expected):
+        # Exercise the real SQLite lock-side gate. Stop before any debit or
+        # financial inputs at the next contract constructor (a boundary spy).
+        source={"schema":runtime.NATIVE_SCHEMA, "symbol":NEW, "dataset_id":"fixture",
+                "release":{"fixture":"exact"}, "paper_policy":runtime.NATIVE_PAPER_POLICY}
+        with self.store.connect() as db, \
+             patch.object(runtime, "identity_from_connection", return_value={"dataset_id":"fixture"}), \
+             patch.object(runtime, "release_coordinates", return_value={"fixture":"exact"}), \
+             patch.object(lifecycle, "PaperFundTerms", side_effect=ValueError("REACHED_CONTRACT_BOUNDARY")) as terms:
+            db.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(ValueError, expected):
+                runtime._native_locked_decision(None, db, source, AT)
+            if expected == "REACHED_CONTRACT_BOUNDARY":
+                terms.assert_called_once()
+            else:
+                terms.assert_not_called()
+
+    def test_locked_native_rejects_different_active_attested_symbol(self):
+        self.add(runtime.PREFIX + "2026-12-29", "FUND_ATTESTED", "SETTLED", runtime.SCHEMA)
+        self.lock_route("FCI_ATTESTED_OUTSTANDING_LIFECYCLE")
+
+    def test_locked_native_keeps_native_native_and_completed_attested(self):
+        self.add(runtime.PREFIX + "2026-12-29", "FUND_ATTESTED", "REDEEMED", runtime.SCHEMA)
+        self.lock_route("REACHED_CONTRACT_BOUNDARY")
+
+    def test_locked_native_denies_missing_opening_and_duplicate_opening(self):
+        with self.store.connect() as db:
+            db.execute("DELETE FROM paper_family_lifecycle_events WHERE lifecycle_id=?",(EXISTING,))
+        self.lock_route("FCI_ATTESTED_OUTSTANDING_LIFECYCLE")
+        with self.store.connect() as db:
+            for _ in range(2):
+                db.execute("INSERT INTO paper_family_lifecycle_events VALUES (?,?,?,?)",
+                    (EXISTING, "SUBSCRIBE_REQUESTED", json.dumps({"fci_entry_v1":{"schema":runtime.NATIVE_SCHEMA}}),
+                     "2026-12-29T12:00:00-03:00"))
+        self.lock_route("FCI_ATTESTED_OUTSTANDING_LIFECYCLE")
