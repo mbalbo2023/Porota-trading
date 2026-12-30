@@ -65,8 +65,7 @@ def test_closed_scanner_skips_repeated_full_catalog_but_preopen_refreshes(monkey
     monkeypatch.setattr(observer, "_reconcile_complementary_catalog",
                         lambda store: calls.append(store))
     monkeypatch.setattr(observer, "_release_idle_catalog_heap",
-                        lambda: heap_calls.append(True) or {"rss_before_kib": 100,
-                                                            "rss_after_kib": 80})
+                        lambda: heap_calls.append(True) or {"allocator_trim_available": True})
 
     class Store:
         def event(self, kind, detail):
@@ -77,7 +76,7 @@ def test_closed_scanner_skips_repeated_full_catalog_but_preopen_refreshes(monkey
     assert calls == [store]
     assert len(heap_calls) == 1
     assert events == [("CLOSED_CATALOG_HEAP_RELEASE",
-                       {"rss_before_kib": 100, "rss_after_kib": 80})]
+                       {"allocator_trim_available": True})]
     now[0] += 300
     assert observer._periodic_complementary_reconcile(store, "CLOSED", completed) == completed
     assert calls == [store]
@@ -93,8 +92,24 @@ def test_closed_scanner_skips_repeated_full_catalog_but_preopen_refreshes(monkey
     assert len(heap_calls) == 2
 
 
-def test_closed_catalog_heap_release_preserves_live_objects_and_reports_rss(monkeypatch):
-    monkeypatch.setattr("gc.collect", lambda: 0)
+def test_closed_catalog_heap_release_preserves_live_objects_without_sampling_rss(monkeypatch):
+    import gc
+    import weakref
+
+    class LiveReader:
+        def __init__(self):
+            self.catalog = {"GGAL": "ACTIVE"}
+
+    live = LiveReader()
+    reference = weakref.ref(live)
+    original_collect = gc.collect
+    calls = []
+
+    def collect():
+        calls.append("collect")
+        return original_collect()
+
+    monkeypatch.setattr(gc, "collect", collect)
     class Allocator:
         def __init__(self):
             self.argtypes = None
@@ -102,14 +117,22 @@ def test_closed_catalog_heap_release_preserves_live_objects_and_reports_rss(monk
 
         def __call__(self, pad):
             assert pad == 0
+            calls.append("trim")
             return 1
 
     allocator = Allocator()
     monkeypatch.setattr("ctypes.CDLL", lambda _: type("Lib", (), {"malloc_trim": allocator})())
+    def reject_rss(*args, **kwargs):
+        raise AssertionError("Heap release must not sample process resource utilization")
+    monkeypatch.setattr(observer, "open", reject_rss, raising=False)
     result = observer._release_idle_catalog_heap()
-    assert result["allocator_trim_available"] is True
-    assert isinstance(result["rss_before_kib"], int)
-    assert isinstance(result["rss_after_kib"], int)
+    assert result == {"allocator_trim_available": True}
+    assert calls == ["collect", "trim"]
+    assert reference() is live and live.catalog == {"GGAL": "ACTIVE"}
+    monkeypatch.setattr("ctypes.CDLL", lambda _: object())
+    assert observer._release_idle_catalog_heap() == {"allocator_trim_available": False}
+    assert calls == ["collect", "trim", "collect"]
+    assert reference() is live and live.catalog == {"GGAL": "ACTIVE"}
 
 
 def test_reconcile_matches_legacy_on_alias_without_discovery_marker(tmp_path, monkeypatch):

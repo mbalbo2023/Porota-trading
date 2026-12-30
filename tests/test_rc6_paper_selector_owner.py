@@ -93,13 +93,9 @@ def test_actual_paper_worker_owns_preopen_and_receipt_not_shadow(tmp_path,monkey
     assert not (paper/LIVE_SELECTION_FILE).exists()
     current=producer.tick(OPEN+timedelta(seconds=1))
     assert current["phase"]=="OPEN" and current["status"]==READY
-    from rc6_paper_selector_timing import PROFILE_STAGES, validated_phase_profile
-    profile=producer.last_live_selector_profile
-    assert profile["selector_digest"]==digest(current)
+    assert not hasattr(producer, "last_live_selector_profile")
+    assert not (paper / "operational-selector-timing.json").exists()
     assert "phase_profile" not in current
-    assert set(profile["profile"]["stages"])==PROFILE_STAGES
-    assert profile["profile"]["sql"]["stage_count"]>0
-    assert validated_phase_profile(profile["profile"],3600,3600)==profile["profile"]
     from rc6_paper_selection_reader import read_paper_operational_selection
     from rc6_paper_selection_contract import ledger_source_identity
     actual=read_paper_operational_selection(paper,as_of=OPEN+timedelta(seconds=2),
@@ -133,8 +129,7 @@ def test_paper_scheduling_closed_provisional_once_preopen_open_native_cadence(tm
     from types import SimpleNamespace
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
     monkeypatch.setattr(producer.os,"nice",lambda _:None)
-    def diagnostic_failure(*args,**kwargs):raise RuntimeError("fixture timing failure")
-    monkeypatch.setattr(producer,"publish_timing",diagnostic_failure)
+    assert not hasattr(producer, "publish_timing")
     closed=OPEN-timedelta(hours=6)
     times=[closed,closed+timedelta(seconds=30),PRE,OPEN+timedelta(seconds=1)]
     ticks=[];waits=[]
@@ -154,7 +149,7 @@ def test_paper_scheduling_closed_provisional_once_preopen_open_native_cadence(tm
     run_worker(store.path,stop,clock_fn=lambda:times[stop.index])
     assert ticks==[times[0],times[2],times[3]]
     assert len(waits)==4 and all(0 <= t <= 30 for t in waits)
-    assert "PAPER_SELECTOR_TIMING_UNAVAILABLE" in caplog.text
+    assert "PAPER_SELECTOR_TIMING_UNAVAILABLE" not in caplog.text
     assert "PAPER_OPERATIONAL_SELECTOR_FAIL_CLOSED" not in caplog.text
 
 
@@ -201,53 +196,7 @@ def test_host_offhours_gate_no_false_current_selection(session,phase):
 
 
 
-def test_paper_timing_independent_of_current_selector_and_clock(tmp_path,monkeypatch):
-    from rc6_paper_operational_selector import publish_timing,TIMING_FILE,TIMING_SCHEMA
-    from types import SimpleNamespace
-    from datetime import datetime,timezone
-    monkeypatch.setenv("POROTA_BUILD_SHA",SHA);monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
-    actual=datetime.now(timezone.utc)
-    report=operational_report({**core(),"as_of":(actual-timedelta(seconds=1)).isoformat()})
-    worker=SimpleNamespace(files=EvidenceFiles(tmp_path/"paper"))
-    started=(actual-timedelta(seconds=2)).isoformat()
-    publish_timing(worker,report,started=started,wall=.4,cpu=.3)
-    receipt=worker.files.read(TIMING_FILE)
-    assert receipt["schema"]==TIMING_SCHEMA and receipt["selector_digest"]==digest(report)
-    assert receipt["source_as_of"]==report["as_of"] and receipt["worker_started_at"]==started
-    assert receipt["selector_cpu_seconds"]==.3 and receipt["selector_wall_seconds"]==.4
-    assert worker.files.read(FILE) is None
-    publish_timing(worker,report,started=actual.isoformat(),wall=.2,cpu=.1)
-    assert worker.files.read(TIMING_FILE)==receipt
-
-
-def test_timing_upgrade_only_for_bound_complete_profile(tmp_path,monkeypatch):
-    from rc6_paper_operational_selector import publish_timing,TIMING_FILE,TIMING_SCHEMA
-    from rc6_paper_selector_timing import PROFILE_STAGES,PROFILE_TIMING_SCHEMA
-    from types import SimpleNamespace
-    from datetime import datetime,timezone
-    monkeypatch.setenv("POROTA_BUILD_SHA",SHA);monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
-    actual=datetime.now(timezone.utc)
-    report=operational_report({**core(),"as_of":(actual-timedelta(seconds=1)).isoformat()})
-    frozen=deepcopy(report)
-    profile={"stages":{name:{"wall_seconds":.03,"cpu_seconds":.02} for name in PROFILE_STAGES},
-             "sql":None,"trace_state":"FAILED"}
-    worker=SimpleNamespace(files=EvidenceFiles(tmp_path/"paper"),
-                           last_live_selector_profile={"selector_digest":digest(report),"profile":profile})
-    started=(actual-timedelta(seconds=2)).isoformat()
-    publish_timing(worker,report,started=started,wall=.4,cpu=.3)
-    receipt=worker.files.read(TIMING_FILE)
-    assert receipt["schema"]==PROFILE_TIMING_SCHEMA and receipt["phase_profile"]==profile
-    assert report==frozen and worker.files.read(FILE) is None
-    worker.last_live_selector_profile["selector_digest"]="0"*64
-    publish_timing(worker,report,started=started,wall=.4,cpu=.3)
-    assert worker.files.read(TIMING_FILE)["schema"]==TIMING_SCHEMA
-    worker.last_live_selector_profile["selector_digest"]=digest(report)
-    profile["stages"]["preopen"]["cpu_seconds"]=4000
-    publish_timing(worker,report,started=started,wall=.4,cpu=.3)
-    assert worker.files.read(TIMING_FILE)["schema"]==TIMING_SCHEMA
-
-
-def test_live_trace_failure_remains_observability_only(tmp_path,monkeypatch):
+def test_live_trace_failure_remains_observability_only(tmp_path,monkeypatch,caplog):
     import rc6_paper_selection_trace as selection_trace
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
     monkeypatch.setenv("POROTA_BUILD_SHA",SHA);monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
@@ -259,8 +208,9 @@ def test_live_trace_failure_remains_observability_only(tmp_path,monkeypatch):
     monkeypatch.setattr(selection_trace,"publish",fail)
     report=producer.tick(OPEN+timedelta(seconds=1))
     assert report["status"]==READY
-    assert producer.last_live_selector_profile["selector_digest"]==digest(report)
-    assert producer.last_live_selector_profile["profile"]["trace_state"]=="FAILED"
+    assert "PAPER_SELECTION_TRACE_UNAVAILABLE:RuntimeError" in caplog.text
+    assert not hasattr(producer, "last_live_selector_profile")
+    assert not (paper / "operational-selector-timing.json").exists()
     assert EvidenceFiles(paper,payload_limit=4*1024**2).read(FILE)["sha256"]==digest(report)
 
 

@@ -1235,7 +1235,6 @@
     "rc6_paper_selection_reader.py": "PAPER_ENGINE",
     "rc6_paper_selection_trace.py": "PAPER_ENGINE",
     "rc6_paper_selector_core.py": "PAPER_ENGINE",
-    "rc6_paper_selector_schedule.py": "PAPER_ENGINE",
-    "rc6_paper_selector_timing.py": "PAPER_ENGINE"
+    "rc6_paper_selector_schedule.py": "PAPER_ENGINE"
   }
 }

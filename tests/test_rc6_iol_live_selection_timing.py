@@ -7,7 +7,7 @@ from rc6_iol_trade_stream import IOLTradeStreamPool, _receive
 NOW = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
 
 
-def test_websocket_reception_clock_precedes_decode_and_includes_unmatched_trade(monkeypatch):
+def test_websocket_reception_clock_precedes_decode_without_telemetry(monkeypatch):
     from rc6_iol_trade_stream import json
 
     steps = []
@@ -27,18 +27,44 @@ def test_websocket_reception_clock_precedes_decode_and_includes_unmatched_trade(
         return loads(*args, **options)
 
     monkeypatch.setattr(json, "loads", decode)
-    frame, arrived, decoded_ms = _receive(Socket(), 1, clock=read_clock)
+    frame, arrived = _receive(Socket(), 1, clock=read_clock)
     assert steps == ["socket", "receive clock", "decode"]
     assert frame["type"] == "T" and arrived == NOW
     pool = IOLTradeStreamPool(lambda: None)
     key = ("YPFD", "BCBA", "T1")
-    pool.record_trade_activity(key, {"trade_at": (NOW - timedelta(seconds=107)).isoformat(),
-        "received_at": (NOW + timedelta(milliseconds=2)).isoformat(), "price": "1", "shares": "1"},
-        arrived, decoded_ms)
-    timing = pool.trade_latency()
-    assert timing["distinct_frames"] == 1
-    assert timing["event_to_socket_ms"]["p95"] == 107000
-    assert timing["socket_to_callback_ms"]["p95"] == 2
+    fact = {"trade_at": (NOW - timedelta(seconds=107)).isoformat(),
+            "received_at": (NOW + timedelta(milliseconds=2)).isoformat(),
+            "price": "1", "shares": "1"}
+    cursor, rows = pool.wait_trade_activity((key,), None, 0)
+    assert (cursor, rows) == (0, ())
+    pool.record_trade_activity(key, fact, NOW - timedelta(seconds=108))
+    pool.record_trade_activity(key, fact, NOW + timedelta(milliseconds=3))
+    assert pool.wait_trade_activity((key,), cursor, 0) == (0, [])
+    pool.record_trade_activity(key, fact, arrived)
+    assert pool.wait_trade_activity((key,), cursor, 0) == (
+        1, [(key, NOW - timedelta(seconds=107), NOW + timedelta(milliseconds=2))])
+    assert not hasattr(pool, "_trade_timings")
+    assert not hasattr(pool, "trade_latency")
+
+
+def test_gateway_pool_preserves_health_without_profile():
+    from types import SimpleNamespace
+    from rc6_iol_market_gateway import IOLMarketGateway
+
+    class Pool:
+        def coverage_metrics(self, *, include_keys):
+            assert include_keys is False
+            return {"catalog_transport_keys": 3, "continuous_desired": 2,
+                    "pool_state": "WAITING_FOR_SESSION"}
+
+        def trade_latency(self):
+            raise AssertionError("retired diagnostics called")
+
+    result = IOLMarketGateway._trade_pool_metrics(SimpleNamespace(trade_stream=Pool()))
+    assert result["catalog_transport_keys"] == 3
+    assert result["continuous_desired"] == 2
+    assert result["pool_state"] == "WAITING_FOR_SESSION"
+    assert "trade_latency" not in result
 
 
 def test_warm_hot_activity_is_scoped_and_deduplicates_a_repeated_frame():
@@ -48,13 +74,13 @@ def test_warm_hot_activity_is_scoped_and_deduplicates_a_repeated_frame():
     assert not rows
     fact = {"trade_at": NOW.isoformat(), "received_at": NOW.isoformat(),
             "price": "100", "shares": "12", "day_nominals": "40"}
-    pool.record_trade_activity(other, fact, NOW, 0)
-    pool.record_trade_activity(hot, fact, NOW, 0)
-    pool.record_trade_activity(hot, fact, NOW, 0)
+    pool.record_trade_activity(other, fact, NOW)
+    pool.record_trade_activity(hot, fact, NOW)
+    pool.record_trade_activity(hot, fact, NOW)
     cursor, rows = pool.wait_trade_activity((hot,), cursor, 0)
     assert cursor == 2 and rows == [(hot, NOW, NOW)]
     # Two distinct transactions may have the same second in IOL D.
-    pool.record_trade_activity(hot, dict(fact, day_nominals="52"), NOW, 0)
+    pool.record_trade_activity(hot, dict(fact, day_nominals="52"), NOW)
     assert pool.wait_trade_activity((hot,), cursor, 0)[0] == 3
 
 

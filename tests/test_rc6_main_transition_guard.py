@@ -722,7 +722,11 @@ class SourceBridgeControlTests(unittest.TestCase):
                 self.assertNotIn(authority.PRECLAIM_WORKFLOW_PATH, paths)
                 self.assertEqual(manifest[authority.ACCESS_REVISION]["workflow"],
                                  ".github/workflows/" + authority.ACCESS_NAME)
-            diagnostic = {authority.ACCESS_NAME} if access else set()
+            retired = authority.ACCESS_RETIREMENT in manifest
+            if access:
+                self.assertTrue(retired)
+                self.assertNotIn(authority.ACCESS_WORKFLOW_PATH, paths)
+            diagnostic = {authority.ACCESS_NAME} if access and not retired else set()
             self.assertEqual(receipt["catalog_size"], 15 + len(diagnostic))
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)

@@ -73,7 +73,7 @@ def run(folder):
     core = PaperSelectionCore(database, source_roots=[])
     cuts = []
     last_publication = None
-    # Deterministic fixture clock only; real elapsed/cpu and RSS measurements
+    # Deterministic fixture clock only; real monotonic elapsed and RSS measurements
     # cover actual native work, including preopen fixture freeze and publication.
     for at in (PRE, OPEN + timedelta(seconds=1), OPEN + timedelta(seconds=31)):
         started = time.monotonic()
@@ -95,12 +95,14 @@ def run(folder):
         assert observed['report'] == persisted['report'] == result
         assert result['checkpoint_reused'] is True
         assert set(result['engines']) == {'EQUITY_SPOT', 'SCALPING'}
-        stages = core.last_live_selector_profile['profile']['stages']
-        assert stages and all(set(timing) == {'wall_seconds', 'cpu_seconds'} for timing in stages.values())
+        # The in-process selector timing profile was retired. Bind the proof
+        # directly to the persisted cut and its independent native reader.
+        assert not hasattr(core, 'last_live_selector_profile')
         cut = {'as_of': result['as_of'], 'generation_id': persisted['sha256'],
                'catalog_ready_count': result['catalog_ready_count'],
                'engine_telemetry_count': {key: plan['telemetry_total'] for key, plan in result['engines'].items()},
-               'profile': core.last_live_selector_profile,
+               'reader_generation_id': observed['pointer']['generation_id'],
+               'reader_state': observed['state'],
                'tick_wall_seconds': publication - started,
                'previous_publication_age_seconds': None if last_publication is None else publication-last_publication}
         print('RC6_NATIVE_FULL_CATALOG_CUT=' + json.dumps(cut, sort_keys=True), flush=True)

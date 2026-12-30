@@ -52,3 +52,17 @@ manual, reactivación o rollback.
 Documento de alcance/guard y RCA tipificado anterior. Ejecución de la
 inspección distinta, RCA de objeto exacto, nuevos tests en CI y estado físico
 actual: NO_VERIFICADO hasta sus recibos verificables.
+# Retirement of the one-shot retired-history access authority
+
+- Workflow 473620639, run 52636295595 (run number 1, attempt 1), GitHub success 2026-12-29T23:24:30Z (20:24:30 ART); authenticated artifact 18191814536, 752 bytes, SHA256 `82fbb9ad5e4b3f682aea87f4a96920e94d5fa7dfec8fbaf4080f9a1f9a14a20d`.
+- Receipt 1118 bytes, SHA256 `f61b659500685a95746022b76e9a643236af56efa001e658ae13f22a82cb9317`; source commit 484eb1dcd1b4e36051e4c24c2c09ad6ab74d5d8e, tree ece541d9ee3fb58211833400f41073fc41f37b49.
+- Physical result BLOCKED, RETIRED_HISTORY_INVENTORY_UNVERIFIED: cold2, COLD2_ROOT, OPEN_DIRECTORY, EACCES, depth 0, TARGET UID:GID 0:0, mode octal 0700, no owner/group match. This is metadata observation only, not removal or payload custody. Claim absence, predecessor and persistent PAUSE verified; effective PAUSE, live DB/roles, PAPER zero and runtime remain NO_VERIFICADO.
+- GitHub workflow state disabled_manually verified at 2026-12-29T23:42:20Z (20:42:20 ART). Retire source workflow and both executable entry points. Preserve both exact source archives and immutable predecessor manifest rows; no reactivation.
+- No runtime admission, rearm, deletion or host authorization. Correct causal inventory issue separately, retain historical data unless custody and safety gates independently pass.
+
+## Fix-forward: retiro de la dependencia operativa COLD2
+
+- RCA: el inventario genérico de históricos equiparaba la disponibilidad de paquetes de recuperación fallida COLD2 con la integridad de los datos de la aplicación actual. El recibo observado demuestra EACCES al abrir una raíz COLD2 root:root 0700. Su lectura no es una condición de readiness PAPER.
+- Contrato vigente `rc6.retired-history.v3`: `DECOMMISSIONED_OUT_OF_SCOPE`. No escanear el directorio deploy para localizar COLD2 ni leer, abrir, transportar, cambiar permisos, borrar o calcular hashes de sus paquetes en la promoción. No declarar custodia íntegra COLD2; distinguir la comprobación no-COLD2. El histórico v1 sólo es evidencia pasada, no admisión de un nuevo runtime.
+- Se mantienen validación del artefacto exacto, identidad de host, mutex, PAUSE, PAPER-only, cero órdenes reales, protección y conciliación de DB, roles del predecesor, postflight e inventario no-COLD2. El retiro no autoriza activar Shadow o recuperar snapshots fallidos.
+- La eliminación física definitiva queda como mantenimiento independiente, estrictamente acotado al inventario verificable y posterior a la validación del runtime. No ampliar sudo ni restaurar un workflow histórico para obtener acceso. No se afirma eliminación física ni runtime #323 sin recibo.

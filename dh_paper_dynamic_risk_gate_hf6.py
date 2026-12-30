@@ -16,7 +16,6 @@ from zoneinfo import ZoneInfo
 import cd_spot_ledger as spot_ledger
 from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value, family_name
 from de_concurrent_risk_capacity_hf6 import capacity, full_trade_stop_risk
-from rc6_performance.writer_timing import WriterTiming
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 ZERO = Decimal("0")
@@ -183,10 +182,8 @@ def portfolio_capacity(broker, currency, at, *, candidate_risk=ZERO,
         # The preview owns this connection. SQLite's transaction context does
         # not close it; release its WAL/SHM resources independently of GC.
         # A caller-supplied connection below remains entirely caller-owned.
-        with WriterTiming("PORTFOLIO_CAPACITY_PREVIEW") as timing, closing(broker.store.connect()) as c, c:
-            timing.before_begin()
+        with closing(broker.store.connect()) as c, c:
             c.execute("BEGIN IMMEDIATE")
-            timing.acquired()
             try:
                 return _capacity_locked(
                     broker, currency, at, candidate_risk=candidate_risk,

@@ -1,7 +1,8 @@
-"""Read-only custody of retired analytical bytes; no engine or evidence replay.
+"""Read-only custody of remaining retired analytical bytes; no engine replay.
 
 An operator-authorized permanent retirement does not assert the old analysis
-completed. Hash the fenced historical byte inventory without changing it.
+completed. Hash the remaining fenced historical byte inventory without changing
+it. Former failed COLD2 archives are outside the operational inventory contract.
 """
 from hashlib import sha256
 import errno
@@ -81,18 +82,19 @@ def _safe_directory(path):
 
 def inventory(database, *, hash_bytes=True, clock=time.monotonic,
               max_bytes=MAX_BYTES, max_entries=MAX_ENTRIES):
-    """No SQLite connections: WAL, reports, packs and directories stay opaque.
+    """No SQLite connections: remaining historical files stay opaque.
 
     No paths, source values or raw bytes enter the public receipt. File/directory
     names participate in the aggregate, so rename/delete/inject cannot appear
-    to be preservation. Bounds fail closed; no silent omissions.
+    to be preservation of the inventory's scope. COLD2 archives are decommissioned
+    and excluded entirely, not inspected or attested. This is not a deletion receipt.
+    Bounds fail closed for all remaining in-scope entries.
     """
     database = Path(database).absolute()
     for parent in reversed(database.parents):
         if _safe_directory(parent) is None:
             raise ValueError("RETIRED_HISTORY_PARENT_MISSING")
     artifact = database.parent / "artifacts" / database.name
-    deploy = database.parent.parent / "deploy"
     def bounded_children(directory):
         with os.scandir(directory) as found:
             result = []
@@ -108,9 +110,6 @@ def inventory(database, *, hash_bytes=True, clock=time.monotonic,
             roots.append(artifact / name)
     roots.extend(path for path in bounded_children(database.parent)
                  if path.name.startswith(database.name + ".performance.sqlite"))
-    if _safe_directory(deploy) is not None:
-        roots.extend(path for path in bounded_children(deploy)
-                     if path.name.startswith("rc6-failed-cold-"))
     base = database.parent.parent
     aggregate = sha256()
     files = entries = total = 0
@@ -169,7 +168,8 @@ def inventory(database, *, hash_bytes=True, clock=time.monotonic,
     for path in sorted(roots):
         visit(path, optional=path.name in _ARTIFACT_NAMES)
     check_budget()
-    result = {"schema": "rc6.retired-history.v1", "files": files, "entries": entries, "bytes": total}
+    result = {"schema": "rc6.retired-history.v3", "files": files, "entries": entries, "bytes": total,
+              "cold2_archive_policy": "DECOMMISSIONED_OUT_OF_SCOPE"}
     if hash_bytes:
         result["inventory_sha256"] = aggregate.hexdigest()
     return result

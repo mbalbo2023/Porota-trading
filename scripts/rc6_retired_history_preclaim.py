@@ -1,16 +1,13 @@
-"""Protected-main, one-shot #322 access metadata inspection via existing SSH.
+"""Retired #322 metadata inspection: no execution authority.
 
-No release, staging, SCP, claim, or write-host operation is exposed. The
-existing production identity is a general login, not a server-enforced
-read-only account; exact workflow and reviewed source are the authority
-boundary. Do not call this as an interactive/admin SSH command.
+Both exact former sources are retained as inert custody. Helpers are retained
+for isolated receipt and synthetic tests only.
 """
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
-import re
 import stat
 import subprocess
 import sys
@@ -73,25 +70,9 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def checked_context(env):
-    sha, run_id = env.get("GITHUB_SHA", ""), env.get("GITHUB_RUN_ID", "")
-    require(all(env.get(key) == value for key, value in ENV_REQUIRED.items())
-        and env.get("GITHUB_WORKFLOW_REF") == WORKFLOW and env.get("GITHUB_WORKFLOW_SHA") == sha
-        and re.fullmatch("[a-f0-9]{40}", sha) is not None and re.fullmatch("[1-9][0-9]{0,19}", run_id) is not None
-        and run_id not in (FAILURE_RUN_ID, PRIOR_DIAGNOSTIC_RUN_ID)
-        and sha not in (FAILURE_SOURCE_SHA, PRIOR_DIAGNOSTIC_SOURCE_SHA)
-        and env.get("GITHUB_WORKSPACE") == str(REPO), "CONTEXT_DENIED")
-    # Exact reviewed checkout only; no mutable staging source or untracked code.
-    git = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-C", str(REPO)]
-    def command(*args):
-        proc = subprocess.run([*git, *args], capture_output=True, timeout=10,
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-                 "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0"})
-        require(proc.returncode == 0, "CHECKOUT_UNVERIFIED")
-        return proc.stdout
-    require(command("rev-parse", "HEAD").strip() == sha.encode() and
-        not command("status", "--porcelain", "--untracked-files=all"), "CHECKOUT_UNVERIFIED")
-    return sha, run_id
+def checked_context(_env):
+    """Retired: no runner identity may acquire REST or transport authority."""
+    raise ValueError("CONTEXT_DENIED")
 
 
 
@@ -234,8 +215,17 @@ def validate_receipt(raw, sha, run_id):
     if result.get("state") == "OBSERVED_METADATA_ONLY":
         keys.add("inventory")
         observed = result.get("inventory")
-        require(admitted and type(observed) is dict and observed.get("schema") == "rc6.retired-history.v1"
-                and count_record({k:v for k,v in observed.items() if k != "schema"}, "bytes"), "RECEIPT_INVALID")
+        # Historical V1 receipts remain verifiable. The dormant local probe
+        # calls the successor V3 metadata inventory; its explicit COLD2 policy
+        # is a scope label, not deployment or deletion authority.
+        fields = {"schema", "files", "entries", "bytes"}
+        require(admitted and type(observed) is dict and (
+                observed.get("schema") == "rc6.retired-history.v1" and set(observed) == fields
+                or observed.get("schema") == "rc6.retired-history.v3" and
+                set(observed) == fields | {"cold2_archive_policy"} and
+                observed.get("cold2_archive_policy") == "DECOMMISSIONED_OUT_OF_SCOPE")
+                and count_record({key: observed[key] for key in ("files", "entries", "bytes")}, "bytes"),
+                "RECEIPT_INVALID")
     else:
         keys.add("reason")
         require(result.get("state") == "BLOCKED" and result.get("reason") in BLOCK_REASONS, "RECEIPT_INVALID")
@@ -428,37 +418,8 @@ def execute(env):
 
 
 def main():
-    # Old CLI is retired. Two fixed new modes only; there are no host inputs.
-    if sys.argv[1:] == ["--verify-access-predecessors"]:
-        try:
-            proof = verify_access_predecessors(os.environ)
-            destination = Path(os.environ["RUNNER_TEMP"]) / ACCESS_PROOF_NAME
-            with destination.open("x", encoding="utf-8") as output:
-                json.dump(proof, output, sort_keys=True)
-                output.write("\n")
-        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile):
-            print("RC6_ACCESS_PREDECESSORS_PROOF=NO_VERIFICADO")
-            raise SystemExit(1) from None
-        print("RC6_ACCESS_PREDECESSORS_PROOF=VERIFIED")
-        return
-    if sys.argv[1:] != ["--access-inspection"]:
-        raise SystemExit(2)
-    destination = Path(os.environ["RUNNER_TEMP"]) / ACCESS_RECEIPT_NAME
-    try:
-        result = execute(os.environ)
-    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
-        # No arbitrary exception text or stdout/stderr. No raw credential or path.
-        result = {"schema": ACCESS_SCHEMA, "state": "NO_VERIFICADO", "reason": "TRANSPORT_OR_PROBE_UNVERIFIED",
-                  "runtime_validation": "NO_VERIFICADO", "deletion_authority": False,
-                  "claim_absence_verified": False, "failed_promote_receipt_verified": False,
-                  "prior_diagnostic_receipt_verified": False, "live_database_safety": "NO_VERIFICADO",
-                  "live_roles": "NO_VERIFICADO", "effective_pause_gate": "NO_VERIFICADO"}
-    with destination.open("x", encoding="utf-8") as output:
-        json.dump(result, output, sort_keys=True, allow_nan=False)
-        output.write("\n")
-    print("RC6_ACCESS_INSPECTION_RESULT=" + result["state"])
-    # Typed HOLD or metadata success is a diagnostic result, not release admission.
-    raise SystemExit(0 if result["state"] in ("OBSERVED_METADATA_ONLY", "BLOCKED") else 1)
+    """All former CLI modes are retired, including receipt retrieval."""
+    raise SystemExit(2)
 
 
 if __name__ == "__main__":

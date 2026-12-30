@@ -1,7 +1,9 @@
-"""Read-only manifest and size validation for retained performance evidence.
+"""Control-only parser for predecessor performance manifest custody.
 
-The retired capture writer and rollover implementation are not runtime APIs.
-Historical segment order, names and WAL bytes remain reader-compatible.
+One-shot disposition verification only. Never an operational report/archive
+reader. Membership alone is not deletion authorization: the caller must
+independently verify root/ancestor and file identity, regular single-link
+ownership, associated sidecars and exact membership, and fail closed.
 """
 import json
 import os
@@ -74,10 +76,3 @@ def evidence_paths(base):
             raise ValueError("EVIDENCE_SEGMENT_MISSING_OR_SYMLINK")
         result.append(file_path)
     return tuple(result)
-
-
-def evidence_bytes(path):
-    """Physical SQLite + WAL + SHM bytes, without changing journal state."""
-    return sum(p.stat().st_size for p in
-               (path, Path(str(path) + "-wal"), Path(str(path) + "-shm"))
-               if p.exists())

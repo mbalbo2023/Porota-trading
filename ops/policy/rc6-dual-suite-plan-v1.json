@@ -340,12 +340,12 @@
   "source_inventory": [
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 52,
-      "declared_selector_sha256": "493aa129f749f5887dbec733965bc4c030d7a47691a070030642b2d2d4dd8064",
+      "declared_selector_count": 53,
+      "declared_selector_sha256": "64021f15e11ecf8bb968efa53334618d9b80de3b174e5be9b2b7e81857508815",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_actions_host.py",
-      "source_blob": "cc6571c17d7de455d626214109be6b24612b5cf8",
-      "source_sha256": "037c8dc5faeb63f6cda6c424e4fdea8b71526762d4af49715865b8b67baaadc3",
+      "source_blob": "10bb530d5eb51279d0b2245fb64e0c9fa5345bc8",
+      "source_sha256": "392fe58b1014651d75e57229f079d57e45f0bef223c2f3f6db0233c0708f39aa",
       "whole_historical": true
     },
     {
@@ -471,12 +471,12 @@
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 6,
-      "declared_selector_sha256": "8c17a23a5d17b1672cec8b29687f5bbbfaad497768d618eaa1a16bc2d5a0e77a",
+      "declared_selector_count": 1,
+      "declared_selector_sha256": "b468fb62471210f4a95b13f797f5df88d872a340003f5249d83213ebb96e355f",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a375_perf_capacity_stat.py",
-      "source_blob": "63ad60f5258073b8cd18a4e3bdbe84e9a1b6fb1c",
-      "source_sha256": "c1a556a7d64e2d86c711075b58a71f9421f134679d8695c2ac8110eb76acb853",
+      "source_blob": "6bf9a6a90a8b2d4f193fe75d33d618b82ff66eb0",
+      "source_sha256": "2d3d577195f9b7c6cf18b37b9e7de451bf281f06173909f70a85e326297567ff",
       "whole_historical": false
     },
     {
@@ -1030,17 +1030,17 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 51,
-      "declared_selector_sha256": "9f8aba820bd6cf4af638f2c6b196e754d0aba4469b09b4686c6324eb3248722f",
+      "declared_selector_sha256": "d17b09c703243ad75719befd2d5bdb0707c0fe49658fac11c5f1e60a0d6899e1",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "6795099b82cd7f6d413ce48887d5063dee3e02b3",
-      "source_sha256": "d9e0d889427e21e3c32007a9655b0933cdd40ba08e7925398c37bf7aa67cc0c8",
+      "source_blob": "9b66499cddb6fef9dee333aab3f737516716209e",
+      "source_sha256": "025759c8997dcef0184f4f7246f3d5bda75f94b7c8cafd4772e63157367edb04",
       "whole_historical": false
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 144,
-      "declared_selector_sha256": "07f119e7fcfe2e850dd5f08f225bb3e20b596d16b22048dc5741d6003b16d374",
+      "declared_selector_count": 119,
+      "declared_selector_sha256": "99954549e5732ed179ad7e970a2d206c320a4752e2ae7223b973fea6c20cd555",
       "historical_exact_nodes": [
         "tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_actions_monitor_drops_sudo_and_push_is_non_delivering",
         "tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_closing_while_workflow_runs_preserves_evidence_and_keeps_delivery_pending",
@@ -1048,8 +1048,8 @@
         "tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_workflow_guards_all_eight_transports_and_requires_a_snapshot_for_consumers"
       ],
       "path": "tests/test_rc6_market_watch_readonly.py",
-      "source_blob": "896a1229b33e8bfeaa19339eb198ba47fbddaaaf",
-      "source_sha256": "2ae6bb7f4ab13f83e0a7be2de628bbddd49f34f461c0153054d032a8f9d9906a",
+      "source_blob": "0097e665f9c592af148f28c27627ac7efa4a7356",
+      "source_sha256": "527860bbf13acd92562d997c802b1a4143c34470cd7cc117237866f5a5c8d05a",
       "whole_historical": false
     },
     {
@@ -1351,11 +1351,11 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 97,
-      "declared_selector_sha256": "fb0141c99c76ca9bd1e18e04bedfdf49b7b02f25660ddf2748208b0569f76ebd",
+      "declared_selector_sha256": "3d1e10936bb9711c6a5c37bac0d29b650dad9d3412160e21824a7c1d815c3d50",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "809f4865c1aef76e1bacec80799651ad425f2472",
-      "source_sha256": "94a5bbd902c95320385ff9ae6ad6497fa32e9764cc8fcf5a491cbadbd29fc16d",
+      "source_blob": "d3d2707da8b3f0eaaa783ae5f613b45913c1c647",
+      "source_sha256": "3935e3c2b6e70e88893305bb0cc778eafefd2ccab9d5eb6c49970c7c10690d1c",
       "whole_historical": false
     },
     {

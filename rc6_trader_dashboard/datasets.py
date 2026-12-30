@@ -483,11 +483,6 @@ def selection_rows(p, kind):
                             code = detail.get("capacity_reason")
                             if isinstance(code, str) and re.fullmatch("[A-Z][A-Z0-9_]{1,95}", code):
                                 evidence["paper_worker"]["capacity_reason"] = CAPACITY_BLOCKER_TEXT.get(code, PAGE_REASONS.get(code, code))
-                timing = getattr(p, "paper_selector_timing", {"state": "NO_VERIFICADO"})
-                # Total selector tick timing, not per-engine REST or coverage latency.
-                # The current capacity rows never display historical timing.
-                evidence["selector_timing"] = (timing if timing.get("current_open_cut") is True
-                    else {"state": "NO_VERIFICADO", "reason": timing.get("reason") or "PAPER_TIMING_CURRENT_CUT_UNVERIFIED"})
                 rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "PAPER_OPERATIONAL_CAPACITY" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
                              "entry_authority": False, "mode": "PRODUCTION_PAPER",

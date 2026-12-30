@@ -1,0 +1,61 @@
+{
+  "schema": "RC6_SELECTOR_TIMING_READER_RETIREMENT_SOURCE_CUSTODY_V1",
+  "base_source_sha": "403a1dda0710ef0dda09158b44a934b1e632d255",
+  "base_source_tree": "308656493f15b0f2d25ca0771f5f534ba9bf0fc4",
+  "operator_intent": "Retire the unconsumed technical selector timing reader without a replacement capture or report. Keep functional PAPER selector evidence and custody of historical physical data.",
+  "retired_module": {
+    "path": "rc6_paper_selector_timing.py",
+    "git_blob_sha1": "6fa4e428081434c33931219e4ceb26e5f27fcfaf",
+    "sha256": "52c9d0dc01b9944b18eacafb888f3ceac2e4071c510bb847b66b0643366f4704",
+    "reason": "Reader only validates retired optional performance timing artifacts. No active consumer in the hydrated candidate; remaining legacy probe and test were removed or migrated."
+  },
+  "retired_tests": {
+    "path": "tests/test_rc6_paper_selector_timing.py",
+    "git_blob_sha1": "60b95a5d1ffb8792fbe803d8d6bd3fe9d5922253",
+    "sha256": "5025d1c971ccb84c9b913635caddf11d4904385cb9ffe30770eab34921d69fde",
+    "nodeids": [
+      "tests/test_rc6_paper_selector_timing.py::test_exact_current_and_ui_only_diagnostic",
+      "tests/test_rc6_paper_selector_timing.py::test_profile_v2_exact_current_and_historical",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[unknown_stage]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[boolean_cpu]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[over_total]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[unknown_sql]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[sql_over_phase]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[invalid_trace]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[schema]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[missing_stage]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_profile_is_not_a_measurement[unknown_key]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[worker_pid-43]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[selector_digest-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[source_sha-ffffffffffffffffffffffffffffffffffffffff]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[phase-CLOSED]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[selector_wall_seconds-True]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[selector_wall_seconds--1]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[poll_seconds-31]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[observed_at-2026-12-21T15:00:01+00:00]",
+      "tests/test_rc6_paper_selector_timing.py::test_invalid_timing_no_numeric_metrics[worker_started_at-2026-12-21T14:56:00+00:00]",
+      "tests/test_rc6_paper_selector_timing.py::test_historical_only_and_missing_current_cut",
+      "tests/test_rc6_paper_selector_timing.py::test_symlink_and_oversized_fail_closed"
+    ],
+    "node_count": 22,
+    "reason": "All 22 collected nodes concern retired timing only; no functional PAPER selector authority is delegated or excluded."
+  },
+  "architecture_pin_removed": {
+    "policy_path": "ops/policy/rc6-architecture-import-debt-v1.json",
+    "base_blob": "89b9b77c71cc394545ab87cfaba50257c9160389",
+    "path": "rc6_paper_selector_timing.py",
+    "owner": "PAPER_ENGINE"
+  },
+  "functional_regression": {
+    "path": "tests/test_rc6_paper_selection_readers.py",
+    "predecessor_blob": "1804a8ac0a5ae663aef88b5f5bb1f7220ec9d359",
+    "successor": "test_paper_functional_receipt_bound_to_current_pid_clock_and_ledger",
+    "guard": "test_retired_selector_timing_reader_has_source_custody_not_runtime_import_or_exclusions"
+  },
+  "scope_notes": [
+    "Immutable Git source preserves former reader/test; do not duplicate executable legacy code.",
+    "The retired performance probe remains non-executable. Functional observation uses canonical host observer and verifier with exact source/tree, current worker generation, read-only real-zero ledger identity and OPEN/CLOSED authority.",
+    "No physical archive disposition or change to production data is authorized by this record.",
+    "Full-tree CI must certify no missing active consumer."
+  ]
+}

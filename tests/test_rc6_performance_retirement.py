@@ -1,25 +1,20 @@
-"""Retired Performance writer is physically absent; historical readers remain."""
+"""Both retired Performance writer and operational archive reader are absent."""
 import ast
+import hashlib
 import importlib.util
 import json
 import re
 from pathlib import Path
-
-from rc6_performance import report, segments
-
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "docs/audit/RC6_PERFORMANCE_RETIREMENT_SOURCE_CUSTODY_20261227.json"
 
 
 def test_retired_performance_writer_cannot_be_imported_or_published():
-    assert not (ROOT / "rc6_performance/capture.py").exists()
-    assert importlib.util.find_spec("rc6_performance.capture") is None
-    assert not hasattr(report, "worker_report_bytes")
-    assert not hasattr(segments, "rollover_when_full")
-    assert not hasattr(segments, "capture_write_guard")
-    assert not hasattr(segments, "CREATE_TABLES")
-    assert not hasattr(segments, "SHADOW_DISK_RESERVE_BYTES")
+    for module in ("capture", "report", "segments"):
+        assert not (ROOT / f"rc6_performance/{module}.py").exists()
+        assert importlib.util.find_spec(f"rc6_performance.{module}") is None
+    assert not (ROOT / "scripts/rc6_performance_report.py").exists()
 
 
 def test_retired_test_source_receipts_are_exact_and_not_hidden_exclusions():
@@ -49,14 +44,43 @@ def test_retired_test_source_receipts_are_exact_and_not_hidden_exclusions():
     assert not seen & retired_release
 
 
-def test_legacy_monitor_cannot_present_archive_v2_as_current_publication(tmp_path):
-    from scripts.rc6_market_watch_readonly import read_performance_report
-    from tests.performance_archive_fixture import make_archive
-    from rc6_performance.common import canonical
-
-    archived = make_archive(tmp_path / "historical.db")
-    output = tmp_path / "historical-analysis.json"
-    output.write_text(canonical(report.evidence_report(archived)))
-    value, metadata = read_performance_report(output)
-    assert value is None and metadata["status"] == "HISTORICAL_ARCHIVE_ONLY"
-    assert metadata["read_only"] is True
+def test_second_retirement_source_and_declared_selectors_are_accounted_for():
+    from scripts.rc6_control_selector_identity import selectors
+    registry = json.loads((ROOT / "docs/audit/RC6_PERFORMANCE_READER_RETIREMENT_SOURCE_CUSTODY_20261229.json").read_text())
+    assert registry["schema"] == "RC6_PERFORMANCE_READER_RETIREMENT_SOURCE_CUSTODY_V1"
+    assert registry["base_commit"] == "403a1dda0710ef0dda09158b44a934b1e632d255"
+    assert registry["base_tree"] == "308656493f15b0f2d25ca0771f5f534ba9bf0fc4"
+    assert registry["data_mutated"] is False
+    assert registry["removed_sources"] == ["rc6_performance/report.py", "rc6_performance/segments.py",
+        "scripts/rc6_performance_report.py", "tests/performance_archive_fixture.py"]
+    assert all(not (ROOT / path).exists() for path in registry["removed_sources"])
+    for row in registry["base_source_files"]:
+        assert re.fullmatch(r"[a-f0-9]{40}", row["source_git_blob"])
+        assert re.fullmatch(r"[a-f0-9]{64}", row["source_sha256"])
+    moved = registry["moved_control_source"]
+    assert moved["source"] == "rc6_performance/segments.py"
+    assert moved["destination"] == "scripts/rc6_retired_performance_manifest.py"
+    raw = (ROOT / moved["destination"]).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == moved["destination_sha256"]
+    assert moved["purpose"] == "ONE_SHOT_DISPOSITION_MEMBERSHIP_ONLY"
+    lines = raw.splitlines(keepends=True)
+    current_functions = {
+        node.name: hashlib.sha256(b"".join(lines[node.lineno - 1:node.end_lineno])).hexdigest()
+        for node in ast.parse(raw).body if isinstance(node, ast.FunctionDef)
+    }
+    assert set(current_functions) == {"manifest_path", "evidence_paths"}
+    assert current_functions == moved["base_function_span_sha256"]
+    removed = set()
+    for row in registry["test_selector_accounting"]:
+        relative = row["path"]
+        current = selectors(relative, (ROOT / relative).read_bytes())
+        assert set(current) == set(row["retained_selectors"]) | set(row["new_selectors"])
+        assert set(row["base_selectors"]) == set(row["retired_selectors"]) | set(row["retained_selectors"])
+        assert not set(current) & set(row["retired_selectors"])
+        assert not removed & set(row["retired_selectors"])
+        assert all(current[name] == row["base_selectors"][name] for name in row["retained_selectors"]
+                   if name not in row["modified_retained_selectors"])
+        removed.update(row["retired_selectors"])
+    assert len(removed) == registry["retired_declared_selector_count"]
+    existing = {row["nodeid"] for row in json.loads((ROOT / "ops/policy/retired-release-tests.json").read_text())}
+    assert not removed & existing

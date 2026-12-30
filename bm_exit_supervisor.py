@@ -11,7 +11,6 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name, utc_microseconds
-from rc6_performance.controller_timing import ControllerTiming
 
 EXIT_SUPERVISOR_HEALTHY_RUNTIME_STATES = frozenset({"RUNNING"})
 EXIT_SCOPE_FIELDS = ("paper_id", "symbol", "asset_class", "market", "currency", "settlement")
@@ -631,54 +630,45 @@ class PositionExitSupervisor:
 
     def tick(self, quotes=None):
         at = aware_datetime(self.clock_fn()).isoformat()
-        timing = ControllerTiming()
-        # Keep only this round's allowlisted numeric timings. The runtime
-        # samples them at bounded cadence, separately from exit receipts.
-        self.last_cycle_timing = timing.stages
         settlement_error = ''
-        with timing.stage("caucion_settlement"):
+        try:
+            self.broker.settle_cauciones(at)
+        except Exception:
+            # Caución no conciliada: no acreditar ni admitir entradas,
+            # pero conservar la supervisión/venta de tenencias válidas.
+            settlement_error = 'CAUCION_SETTLEMENT_BLOCKED; requiere conciliación. '
+            self.heartbeat(at, state='DEGRADED', detail=settlement_error)
+        if self.broker.daily_risk:
             try:
-                self.broker.settle_cauciones(at)
-            except Exception:
-                # Caución no conciliada: no acreditar ni admitir entradas,
-                # pero conservar la supervisión/venta de tenencias válidas.
-                settlement_error = 'CAUCION_SETTLEMENT_BLOCKED; requiere conciliación. '
+                self.broker.daily_risk.evaluate(at, periodic=True)
+            except Exception as exc:
+                # A failed account-wide risk projection must not blind valid
+                # held-lot supervision. Publish a durable block on new entries
+                # *before* examining any exits, even with a prior READY risk
+                # receipt. If the health write itself fails, propagate it to
+                # the controller as before. Every actual fill retains its own
+                # ledger, clock, book and transaction-level risk validation.
+                settlement_error += 'DAILY_RISK_EVALUATION_BLOCKED:' + type(exc).__name__ + '; '
                 self.heartbeat(at, state='DEGRADED', detail=settlement_error)
-        with timing.stage("daily_risk"):
-            if self.broker.daily_risk:
-                try:
-                    self.broker.daily_risk.evaluate(at, periodic=True)
-                except Exception as exc:
-                    # A failed account-wide risk projection must not blind valid
-                    # held-lot supervision. Publish a durable block on new entries
-                    # *before* examining any exits, even with a prior READY risk
-                    # receipt. If the health write itself fails, propagate it to
-                    # the controller as before. Every actual fill retains its own
-                    # ledger, clock, book and transaction-level risk validation.
-                    settlement_error += 'DAILY_RISK_EVALUATION_BLOCKED:' + type(exc).__name__ + '; '
-                    self.heartbeat(at, state='DEGRADED', detail=settlement_error)
         verdicts = []
-        with timing.stage("exit_scope"):
-            positions, invalid = self.store.exit_positions()
-        with timing.stage("spot_exits"):
-            if invalid:
-                settlement_error += f'SPOT_LEDGER_BLOCKED; {len(invalid)} abiertas requieren conciliación. '
-            for p, error in invalid:
-                verdicts.append(self._persist(p,Verdict(p['paper_id'],'WATCH_INVALID_LEDGER',None,error),at))
-            for p in positions:
-                key = tuple(p[k] for k in ("symbol","asset_class","settlement","currency","market"))
-                try:
-                    q = None
-                    if not _issuer_maturity_only(p):
-                        q = quotes.get(key) if quotes is not None else self.store.latest_quote(p)
-                    # El lector puede publicar un libro mientras corre el ciclo.
-                    # La decisión usa un reloj tomado después de leer ese libro.
-                    evaluated_at = aware_datetime(self.clock_fn()).isoformat()
-                    verdicts.append(self.supervise(p, q, evaluated_at))
-                except Exception as exc:
-                    verdicts.append(self._persist(p,Verdict(p["paper_id"],"WATCH_ERROR",None,
-                                                            type(exc).__name__),at))
-        with timing.stage("exit_heartbeat"):
-            self.heartbeat(at,state='DEGRADED' if settlement_error else 'RUNNING',
-                           detail=settlement_error+f"{len(verdicts)} posiciones supervisadas; sin red ni IA")
+        positions, invalid = self.store.exit_positions()
+        if invalid:
+            settlement_error += f'SPOT_LEDGER_BLOCKED; {len(invalid)} abiertas requieren conciliación. '
+        for p, error in invalid:
+            verdicts.append(self._persist(p,Verdict(p['paper_id'],'WATCH_INVALID_LEDGER',None,error),at))
+        for p in positions:
+            key = tuple(p[k] for k in ("symbol","asset_class","settlement","currency","market"))
+            try:
+                q = None
+                if not _issuer_maturity_only(p):
+                    q = quotes.get(key) if quotes is not None else self.store.latest_quote(p)
+                # El lector puede publicar un libro mientras corre el ciclo.
+                # La decisión usa un reloj tomado después de leer ese libro.
+                evaluated_at = aware_datetime(self.clock_fn()).isoformat()
+                verdicts.append(self.supervise(p, q, evaluated_at))
+            except Exception as exc:
+                verdicts.append(self._persist(p,Verdict(p["paper_id"],"WATCH_ERROR",None,
+                                                        type(exc).__name__),at))
+        self.heartbeat(at,state='DEGRADED' if settlement_error else 'RUNNING',
+                       detail=settlement_error+f"{len(verdicts)} posiciones supervisadas; sin red ni IA")
         return verdicts

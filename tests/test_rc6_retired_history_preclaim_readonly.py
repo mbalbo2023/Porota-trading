@@ -95,10 +95,29 @@ def test_metadata_observation_never_opens_native_or_telemetry_payload(runtime):
         result = observe(runtime)
     assert result["state"] == "OBSERVED_METADATA_ONLY"
     assert result["inventory"]["bytes"] == len(b"telemetry-copy")
+    assert result["inventory"]["schema"] == "rc6.retired-history.v3"
+    assert result["inventory"]["cold2_archive_policy"] == "DECOMMISSIONED_OUT_OF_SCOPE"
     assert result["family_census"]["families"]["performance"]["logical_bytes"] == len(b"telemetry-copy")
     assert "inventory_sha256" not in result["inventory"]
     assert result["runtime_validation"] == "NO_VERIFICADO"
     assert launcher.validate_receipt(receipt_bytes(result), SHA, RUN) == result
+
+
+def test_metadata_receipt_validates_exact_historical_v1_and_v3_policy(runtime):
+    observed = observe(runtime)
+    current = observed["inventory"]
+    old = {key: current[key] for key in ("files", "entries", "bytes")}
+    old["schema"] = "rc6.retired-history.v1"
+    assert launcher.validate_receipt(receipt_bytes({**observed, "inventory": old}), SHA, RUN)["inventory"] == old
+    for forbidden in (
+            {**current, "cold2_archive_policy": "PRESERVED"},
+            {key: val for key, val in current.items() if key != "cold2_archive_policy"},
+            {**old, "cold2_archive_policy": "DECOMMISSIONED_OUT_OF_SCOPE"},
+            {**current, "schema": "rc6.retired-history.v2"},
+            {**current, "inventory_sha256": "0"*64},
+            {**current, "files": -1}):
+        with pytest.raises(ValueError, match="RECEIPT_INVALID"):
+            launcher.validate_receipt(receipt_bytes({**observed, "inventory": forbidden}), SHA, RUN)
 
 
 def test_budget_hold_typed_and_census_is_not_an_admission(runtime):
@@ -195,8 +214,10 @@ def test_context_denied_before_transport_credentials():
 
 def test_reviewed_catalog_has_exact_protected_readonly_extension():
     manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_text())
-    assert guard._preclaim_catalog_contract(ROOT,manifest,managed=True)=={guard.ACCESS_NAME}
+    assert guard._preclaim_catalog_contract(ROOT,manifest,managed=True)==set()
     assert not (ROOT/guard.WORKFLOWS/guard.PRECLAIM_NAME).exists()
+    assert not (ROOT/guard.WORKFLOWS/guard.ACCESS_NAME).exists()
+    assert (ROOT/guard.ACCESS_ARCHIVE).is_file()
     assert guard.PRECLAIM_NAME not in manifest["workflow_catalog"]
     assert guard.ACCESS_NAME not in manifest["workflow_catalog"]
     assert guard.ACCESS_NAME not in manifest["operating_workflows"]
@@ -206,7 +227,10 @@ def test_reviewed_catalog_has_exact_protected_readonly_extension():
 
 @pytest.mark.parametrize("defect",["input","actor","environment","step","secret","upload","command","permission"])
 def test_readonly_workflow_contract_denies_scope_drift(defect):
-    doc=guard._yaml(ROOT/guard.WORKFLOWS/guard.ACCESS_NAME)
+    manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_text())
+    raw=guard._access_archive_members(ROOT,manifest[guard.ACCESS_REVISION],
+        manifest[guard.ACCESS_RETIREMENT]["current_files_sha256"][guard.ACCESS_ARCHIVE])[guard.ACCESS_WORKFLOW_PATH]
+    doc=guard.yaml.load(raw.decode(),Loader=guard._UniqueLoader)
     observe=doc["jobs"]["inspect"]
     if defect=="input":doc["on"]["workflow_dispatch"]["inputs"]={"command":{}}
     elif defect=="actor":observe["if"]="always()"
@@ -220,15 +244,16 @@ def test_readonly_workflow_contract_denies_scope_drift(defect):
         guard._access_workflow_contract(doc)
 
 
-@pytest.mark.parametrize("defect",["missing","authority","previous_pin","workflow_bytes","source_bytes","old_reintroduced","archive"])
+@pytest.mark.parametrize("defect",["missing","authority","previous_pin","workflow_bytes","source_bytes","old_reintroduced","archive","access_archive","access_reintroduced","access_symlink","retirement_missing","retirement_lineage","retirement_admission"])
 def test_preclaim_manifest_successor_and_source_pins_fail_closed(tmp_path,defect):
     manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_text())
     import shutil
-    for rel in guard.ACCESS_SOURCE_FILES:
+    for rel in guard.ACCESS_RETIREMENT_FILES:
         destination=tmp_path/rel
         destination.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/rel,destination)
-    assert guard._preclaim_catalog_contract(tmp_path,manifest,managed=True)=={guard.ACCESS_NAME}
+    (tmp_path/guard.WORKFLOWS).mkdir(parents=True,exist_ok=True)
+    assert guard._preclaim_catalog_contract(tmp_path,manifest,managed=True)==set()
     if defect=="missing":
         del manifest[guard.ACCESS_REVISION]
     elif defect=="authority":
@@ -238,13 +263,23 @@ def test_preclaim_manifest_successor_and_source_pins_fail_closed(tmp_path,defect
     elif defect=="old_reintroduced":
         path=tmp_path/guard.WORKFLOWS/guard.PRECLAIM_NAME
         path.write_text("name: unauthorized\n")
-    elif defect=="archive":
-        path=tmp_path/guard.PRECLAIM_ARCHIVE
+    elif defect in ("archive","access_archive"):
+        path=tmp_path/(guard.PRECLAIM_ARCHIVE if defect=="archive" else guard.ACCESS_ARCHIVE)
         path.write_bytes(path.read_bytes()+b"\n# drift\n")
+    elif defect=="access_reintroduced":
+        (tmp_path/guard.ACCESS_WORKFLOW_PATH).write_text("name: unauthorized\n")
+    elif defect=="access_symlink":
+        (tmp_path/guard.ACCESS_WORKFLOW_PATH).symlink_to(tmp_path/"absent")
+    elif defect=="retirement_missing":
+        del manifest[guard.ACCESS_RETIREMENT]
+    elif defect=="retirement_lineage":
+        manifest[guard.ACCESS_RETIREMENT]["previous_access_revision_sha256"]="0"*64
+    elif defect=="retirement_admission":
+        manifest[guard.ACCESS_RETIREMENT]["runtime_authority"]=True
     else:
         path=tmp_path/(guard.ACCESS_NEW_FILES[0] if defect=="workflow_bytes" else guard.ACCESS_NEW_FILES[1])
-        path.write_bytes(path.read_bytes()+b"\n# drift\n")
-    with pytest.raises(guard.WorkflowAuthorityRed,match="(PRECLAIM|ACCESS)_(REVISION_INVALID|SOURCE_BYTES_DRIFT|WORKFLOW_REINTRODUCED|ARCHIVE_INVALID)"):
+        path.write_bytes((path.read_bytes() if path.exists() else b"")+b"\n# drift\n")
+    with pytest.raises(guard.WorkflowAuthorityRed,match="(PRECLAIM|ACCESS)_(REVISION_INVALID|RETIREMENT_REVISION_INVALID|SOURCE_BYTES_DRIFT|WORKFLOW_REINTRODUCED|ARCHIVE_INVALID)"):
         guard._preclaim_catalog_contract(tmp_path,manifest,managed=True)
 
 
@@ -746,3 +781,23 @@ def test_prior_or_repeat_authority_rejected_before_shell(k,v):
     with patch.object(launcher.subprocess,'run',side_effect=AssertionError('no subprocess')):
         with pytest.raises(ValueError,match='CONTEXT_DENIED'):
             launcher.checked_context(env)
+
+
+def test_consumed_authority_denies_even_exact_new_context_and_cli(monkeypatch):
+    env={**launcher.ENV_REQUIRED,'GITHUB_SHA':SHA,'GITHUB_RUN_ID':RUN,'GITHUB_WORKFLOW_SHA':SHA,
+         'GITHUB_WORKFLOW_REF':launcher.WORKFLOW,'GITHUB_WORKSPACE':str(launcher.REPO)}
+    with patch.object(launcher.subprocess,'run',side_effect=AssertionError('no subprocess')), \
+         patch.object(launcher.transport,'connection',side_effect=AssertionError('no transport')), \
+         patch.object(launcher,'GitHubReadOnlyREST',side_effect=AssertionError('no REST')):
+        with pytest.raises(ValueError,match='CONTEXT_DENIED'):
+            launcher.execute(env)
+        with pytest.raises(ValueError,match='CONTEXT_DENIED'):
+            launcher.verify_access_predecessors(env)
+        for mode in ('--verify-access-predecessors','--access-inspection','--verify-failure'):
+            monkeypatch.setattr(sys,'argv',['launcher',mode])
+            with pytest.raises(SystemExit) as exc:
+                launcher.main()
+            assert exc.value.code==2
+    monkeypatch.setattr(sys,'argv',['probe','--access-inspection',SHA,RUN])
+    with patch.object(probe,'access_observation',side_effect=AssertionError('no observation')):
+        assert probe.main()==2

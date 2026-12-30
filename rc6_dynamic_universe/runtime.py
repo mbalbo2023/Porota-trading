@@ -50,7 +50,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
             return 0
 
         def read_rows(stage, sql, parameters=()):
-            started = monotonic()
+            started = monotonic() if diagnostics is not None else None
             rows = []
             error = None
             try:

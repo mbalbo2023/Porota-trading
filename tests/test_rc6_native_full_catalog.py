@@ -68,8 +68,8 @@ def test_full_catalog_two_committed_generations_under_process_memory_budget(tmp_
     assert all(row['catalog_ready_count']==9902 for row in emitted)
     assert all(row['engine_telemetry_count'] == {'EQUITY_SPOT': 9902, 'SCALPING': 9902}
                for row in emitted)
-    assert all(row['profile']['selector_digest']==row['generation_id']
-               and row['profile']['profile']['trace_state']=='RETURNED' for row in emitted)
+    assert all(row['reader_generation_id']==row['generation_id']
+               and row['reader_state']=='PAPER_OPERATIONAL_SELECTION' for row in emitted)
     # The native reader's actual freshness contract is 120 seconds; enforce
     # it using elapsed monotonic publication time, not just fixture timestamps.
     assert emitted[1]['previous_publication_age_seconds'] <= 120, emitted

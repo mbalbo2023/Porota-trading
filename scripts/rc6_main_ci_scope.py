@@ -486,7 +486,7 @@ _MIXED_CONTROL_SOURCE_PINS = {
         'ac34e90f4788ea42e439c9ff83c09c3a12ac493f2a97821ceda362d1cd8fe9ee'),
     "tests/test_rc6_market_watch_readonly.py": (
         "eed8a957eee5ebe836fa14100ef32d6e4ddfa62f5dd986d6b1018ab0e2b1c8fe",
-        "2ae6bb7f4ab13f83e0a7be2de628bbddd49f34f461c0153054d032a8f9d9906a"),
+        "527860bbf13acd92562d997c802b1a4143c34470cd7cc117237866f5a5c8d05a"),
     'tests/test_rc6_a331_host_ppi_history_readonly.py': (
         '3e4aa6731ef4f7529692909aee5a981e545f5eaee83cbb21debea4a83bc42100',
         'edd1c9d1f479d92e9dba50a81ffcdbddacfe84114f8a9110abe35517b0d70251'),

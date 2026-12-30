@@ -8,7 +8,6 @@ import pytest
 from be_paper_engine import PaperBroker
 from cg_paper_workspace import runtime_store
 from rc6_performance.snapshot_writer import ProjectionWriter, SnapshotUnavailable
-from rc6_performance.writer_timing import WriterTiming
 from test_daily_risk_outbox_v17 import seed_closed
 
 START = '2026-08-28T11:00:00-03:00'
@@ -31,8 +30,8 @@ def prove_writer_free(store, c):
 def test_no_row_upgrade_really_owns_writer_and_cannot_publish_stale_cut(tmp_path):
     b = broker(tmp_path)
     b.daily_risk.evaluate(START)
-    with closing(b.store.connect()) as c, c, WriterTiming("DAILY_RISK") as timing:
-        writer = ProjectionWriter(c, timing, "DAILY_RISK")
+    with closing(b.store.connect()) as c, c:
+        writer = ProjectionWriter(c, "DAILY_RISK")
         prove_writer_free(b.store, c)
         writer.acquire()
         assert c.total_changes == 0
@@ -41,8 +40,8 @@ def test_no_row_upgrade_really_owns_writer_and_cannot_publish_stale_cut(tmp_path
             with pytest.raises(sqlite3.OperationalError) as busy:
                 competitor.execute("BEGIN IMMEDIATE")
             assert busy.value.sqlite_errorcode & 0xff == sqlite3.SQLITE_BUSY
-    with closing(b.store.connect()) as c, c, WriterTiming("DAILY_RISK") as timing:
-        writer = ProjectionWriter(c, timing, "DAILY_RISK")
+    with closing(b.store.connect()) as c, c:
+        writer = ProjectionWriter(c, "DAILY_RISK")
         seed_closed(b.store, net='-120')
         with pytest.raises(SnapshotUnavailable, match="PAPER_PROJECTION_SNAPSHOT_BUSY"):
             writer.acquire()

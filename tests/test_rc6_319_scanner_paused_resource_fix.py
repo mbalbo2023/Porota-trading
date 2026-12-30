@@ -110,14 +110,24 @@ def test_paused_quote_still_runs_exit_first(tmp_path, monkeypatch):
     assert receipt == {"decision_state": "EXIT_HANDLED"}
 
 
-def test_gateway_ipc_receipt_preserves_only_fixed_numeric_counters():
-    counters = {"calls": 1, "wall_ms": 4, "thread_cpu_ms": 2, "max_wall_ms": 4}
-    metrics = {"local_ipc": {"scope": "IPC_DISPATCH_THREAD_NOT_NATIVE_ROUTER_CPU",
-                             "dispatch_cost": {"owner_status": {**counters, "private": "not copied"},
-                                               "untrusted label": counters,
-                                               "other": {**counters, "calls": True}}}}
-    assert scanner._scanner_gateway_dispatch_cost(metrics) == {"owner_status": counters}
-    assert scanner._scanner_gateway_dispatch_cost({"local_ipc": {}}) is None
+def test_scanner_and_gateway_have_no_optional_stage_profiler():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    gateway = (root / "rc6_iol_market_gateway.py").read_text()
+    observer = (root / "bf_production_paper_observer.py").read_text()
+    for token in ("self._ipc_cost", "time.thread_time_ns()", '"dispatch_cost"'):
+        assert token not in gateway, token
+    for token in ("_scanner_gateway_dispatch_cost", "iol_gateway_dispatch_cost_cumulative",
+                  "symbol_timings", "contract_lookup_ms", "rest_confirmation_ms",
+                  "receipt_and_persistence_ms", "entry_policy_ms", "broker_cpu_ms",
+                  "iol_catalog_timings_ms", "ws_priority_read", "process_time()", "VmRSS:"):
+        assert token not in observer, token
+    # Keep actual service-window sizing and safety/health, not an optional profile.
+    for token in ("entry_work_ms", "position_work_ms", "dispatched_key_ms",
+                  "dispatch_setup", "readiness", "cycle_evidence", "broker.on_quote",
+                  "_scanner_trade_temporal_rejection", "BEGIN IMMEDIATE"):
+        assert token in observer, token
 
 
 def test_duplicate_flat_valuation_requires_recent_complete_cut_and_no_go(tmp_path, monkeypatch):

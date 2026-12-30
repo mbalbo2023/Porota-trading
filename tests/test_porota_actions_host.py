@@ -53,10 +53,13 @@ class HostTransportTests(unittest.TestCase):
         resources = {name: {'cpu_max': 'max 100000', 'cpu_weight': weight, 'memory_max': 'max'}
                      for name, weight in (('observer', 200), ('dashboard', 100))}
         return {**self.receipt, 'runtime_topology': 'PAPER_ONLY_V1', 'market_provider': 'IOL_REST',
-                'health': {**self.receipt['health'], 'resources': resources, 'retired_history_unchanged': True},
-                'retired_runtime_history': {'state': 'RETIRED_HISTORY_PRESERVED',
+                'health': {**self.receipt['health'], 'resources': resources, 'retired_history_unchanged': False,
+                           'retired_non_cold2_history_unchanged': True,
+                           'cold2_archive_policy': 'DECOMMISSIONED_OUT_OF_SCOPE'},
+                'retired_runtime_history': {'state': 'RETIRED_NON_COLD2_HISTORY_PRESERVED',
                     'analytical_completion': 'NO_VERIFICADO', 'historical_files_modified': False,
-                    'inventory': {'schema': 'rc6.retired-history.v1', 'inventory_sha256': 'a'*64,
+                    'inventory': {'schema': 'rc6.retired-history.v3', 'inventory_sha256': 'a'*64,
+                                  'cold2_archive_policy': 'DECOMMISSIONED_OUT_OF_SCOPE',
                                   'files': 1, 'entries': 1, 'bytes': 1}}}
 
     def test_current_paper_receipt_requires_explicit_native_market_provider(self):
@@ -69,6 +72,37 @@ class HostTransportTests(unittest.TestCase):
                     wrong.pop("market_provider")
                 with self.assertRaisesRegex(ValueError, "PAPER_ONLY_PROVIDER_REQUIRED"):
                     host.validate_runtime_receipt(wrong, self.release, 0, require_paper_only=True)
+
+    def test_live_v3_history_excludes_cold2_and_old_v1_is_historical_only(self):
+        value = self.paper_runtime_fixture()
+        host.validate_runtime_receipt(value, self.release, 0, require_paper_only=True,
+                                      require_current_history=True)
+        for bad in ("cold2_custody", "cold2_pending"):
+            with self.assertRaisesRegex(ValueError, "RETIRED_HISTORY_CUSTODY_UNVERIFIED"):
+                host.validate_runtime_receipt({**value, bad: {}}, self.release, 0, require_paper_only=True,
+                                              require_current_history=True)
+        for field, replacement in (("cold2_archive_policy", "PRESERVED"), ("retired_history_unchanged", True),
+                                   ("retired_non_cold2_history_unchanged", False)):
+            wrong = copy.deepcopy(value)
+            wrong["health"][field] = replacement
+            with self.assertRaisesRegex(ValueError, "RETIRED_HISTORY_CUSTODY_UNVERIFIED"):
+                host.validate_runtime_receipt(wrong, self.release, 0, require_current_history=True)
+        for field, replacement in (("cold2_archive_policy", "PRESERVED"), ("schema", "rc6.retired-history.v2"),
+                                   ("opaque_cold2_roots", 2)):
+            wrong = copy.deepcopy(value)
+            wrong["retired_runtime_history"]["inventory"][field] = replacement
+            with self.assertRaisesRegex(ValueError, "RETIRED_HISTORY_CUSTODY_UNVERIFIED"):
+                host.validate_runtime_receipt(wrong, self.release, 0, require_current_history=True)
+        historical = copy.deepcopy(value)
+        historical["retired_runtime_history"]["state"] = "RETIRED_HISTORY_PRESERVED"
+        historical["retired_runtime_history"]["inventory"]["schema"] = "rc6.retired-history.v1"
+        historical["retired_runtime_history"]["inventory"].pop("cold2_archive_policy")
+        historical["health"].pop("cold2_archive_policy")
+        historical["health"].pop("retired_non_cold2_history_unchanged")
+        historical["health"]["retired_history_unchanged"] = True
+        host.validate_runtime_receipt(historical, self.release, 0, require_paper_only=True)
+        with self.assertRaisesRegex(ValueError, "RETIRED_HISTORY_CUSTODY_UNVERIFIED"):
+            host.validate_runtime_receipt(historical, self.release, 0, require_current_history=True)
 
     def test_only_complete_exact_paper_runtime_is_accepted(self):
         host.validate_runtime_receipt(self.receipt, self.release, 0)
@@ -359,23 +393,21 @@ class HostTransportTests(unittest.TestCase):
                        'scheduler': {'state': 'OBSERVED', 'requested_units': 5,
                        'observed_units': 5, 'operational_ppi_units': {}, 'scheduled_t10': {'state': 'NOT_DUE'},
                        'critical_bindings': {'state': 'VALIDADO_RUNTIME'}},
-                       'runtime_metrics': {**coordinates, 'state': 'OBSERVED', 'real_orders_sent': 0,
-                           'scope': 'BOUNDED_ROLE_RESOURCE_SNAPSHOT',
-                           'containers': {
-                               role: {'state': 'OBSERVED', 'role': role, 'container_id': cid,
-                                      'source_sha': coordinates['source_sha'],
-                                      'source_tree': coordinates['source_tree'],
-                                      'cgroup': {'state': 'OBSERVED', 'memory_current': 1024},
-                                      'sample_window': {'state': 'OBSERVED', 'duration_s': 1.0,
-                                                        'cpu_cores_mean': 0.0}}
-                               for role, cid in self.receipt['roles'].items()
-                           }}},
+                       'read_only': True, 'real_orders_sent': 0},
                    'synthetic_replay': {**coordinates, 'status': 'PASS', 'multi_instrument_replay': {'status': 'PASS'},
                        'network': 'NONE', 'operational_mounts': 0, 'real_orders_sent': 0,
                        'execution_location': 'GITHUB_ACTIONS_RUNNER',
                        'fixture_storage': {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}}}
-        from tests.test_rc6_installed_runtime_metrics import synthetic_worker_metrics
-        runtime['installed_inventory']['runtime_metrics']['containers']['observer'].update(synthetic_worker_metrics())
+        from tests.test_rc6_runtime_functional_postflight import functional_case, NOW
+        from scripts import rc6_installed_runtime_metrics as functional
+        manager, live, inventory, _ = functional_case(Path('/fixture'))
+        for key in ('runtime_topology', 'database', 'iol_read_rate_mode', 'iol_reads_per_minute',
+                    'operator_pause', 'deployment_phases'):
+            runtime[key] = live[key]
+        runtime['installed_inventory']['dashboard'] = inventory['dashboard']
+        with patch.object(functional, 'database_snapshot', return_value=live['database']):
+            runtime['installed_inventory']['runtime_functional_health'] = functional.observe_runtime_functional_health(
+                manager, runtime, installed_inventory=runtime['installed_inventory'], now=NOW)
         timer = 'porota-iol-observation-rc6.timer'
         service = 'porota-iol-observation-rc6.service'
         transition = {'timer': timer, 'archive_sha256': 'a' * 64, 'old_masked': True,
@@ -505,6 +537,8 @@ class HostTransportTests(unittest.TestCase):
         self.assertEqual(phases['integral_audit']['state'], 'NO_VERIFICADO')
         self.assertEqual(phases['integral_audit']['reason'], 'UNIVERSAL_TRADER_SQL_RECONCILIATION_UNVERIFIED')
         self.assertEqual(phases['integral_audit']['bounded_postflight_state'], 'VALIDADO_RUNTIME')
+        self.assertEqual(phases['integral_audit']['performance_measurement'],
+                         {'state': 'NO_VERIFICADO', 'reason': 'OPERATOR_PERFORMANCE_MEASUREMENT_RETIRED'})
         self.assertEqual(phases['physical_installation']['state'], 'DESPLEGADO')
         self.assertEqual(phases['initial_health']['state'], 'VALIDADO_RUNTIME')
         self.assertTrue(all(phases['integral_audit']['checks'].values()))
@@ -514,7 +548,8 @@ class HostTransportTests(unittest.TestCase):
 
     def test_missing_worker_resource_metrics_blocks_integral_audit_even_closed(self):
         runtime, dashboard = self.promotion_evidence()
-        runtime['installed_inventory']['runtime_metrics']['containers']['observer'].pop('worker_resources')
+        # Node preserved for CI continuity: missing functional identity, not CPU/RSS, now blocks.
+        runtime['installed_inventory']['runtime_functional_health']['worker_identities'].pop('scanner')
         self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
                                               dashboard_succeeded=True))
         self.assertFalse(runtime['deployment_phases']['integral_audit']['checks']['installed_inventory'])
@@ -610,18 +645,18 @@ class HostTransportTests(unittest.TestCase):
         for altered in ('missing_role', 'no_verified', 'wrong_cid', 'window_not_observed', 'old_aggregate_only'):
             with self.subTest(altered=altered):
                 runtime, dashboard = self.promotion_evidence()
-                metrics = runtime['installed_inventory']['runtime_metrics']
-                proof = metrics['containers']['dashboard']
+                # The historical metric gate is superseded by exact functional identities.
+                functional = runtime['installed_inventory']['runtime_functional_health']
                 if altered == 'missing_role':
-                    metrics['containers'].pop('dashboard')
+                    functional['roles'].pop('dashboard')
                 elif altered == 'no_verified':
-                    proof['state'] = 'NO_VERIFICADO'
+                    functional['state'] = 'NO_VERIFICADO'
                 elif altered == 'wrong_cid':
-                    proof['container_id'] = runtime['roles']['observer']
+                    functional['roles']['dashboard'] = runtime['roles']['observer']
                 elif altered == 'window_not_observed':
-                    proof['sample_window']['state'] = 'NO_VERIFICADO'
+                    functional['worker_identities'].pop('scanner')
                 elif altered == 'old_aggregate_only':
-                    metrics.pop('containers')
+                    functional.pop('worker_identities')
                 self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
                                  host_succeeded=True, dashboard_succeeded=True))
                 phases = runtime['deployment_phases']
