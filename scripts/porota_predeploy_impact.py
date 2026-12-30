@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 from pathlib import Path, PurePosixPath
 import posixpath
@@ -99,13 +100,102 @@ def classify(repository, base_sha, head_sha):
 
 
 # Early-failure prioritization only; a domain label is not proof of independence.
-# Shared trading/risk/ledger/provider code, dependency changes, policies, test
-# fixtures, unknown paths and deletions must take the full path first.
+# Shared trading/risk/ledger/provider code, dependency changes, policies,
+# tests (including fixtures), unknown paths and deletions take the full path first.
 _FOCAL_DOMAINS = {
     "FCI": (("rc6_fund_paper_", "rc6_fund_treasury.py"), ("fund", "fci", "risk", "ledger", "exit")),
     "SCALPING": (("cf_intraday_scalping.py", "rc6_scalping_"), ("scalping", "risk", "ledger", "exit")),
     "DASHBOARD": (("rc6_trader_dashboard/",), ("dashboard", "chromium", "paper", "ledger")),
 }
+# Exact, manually reviewed family module -> static consumer chain(s).
+# These hints prioritize tests only; cross-family/shared risk/provider changes
+# still require FULL_FIRST. Never extrapolate from a filename prefix.
+_FAMILY_PRIVATE = {
+    "am_us_equity_calendar_rc6.py": ("CEDEARS", (
+        ("tests/test_rc6_cedear_underlying_calendar.py",),
+        ("tests/test_rc6_us_equity_calendar_years.py",),
+    )),
+    "rc6_etf_native_paper_model.py": ("ETFS", (("tests/test_rc6_etf_native_paper_model.py",),)),
+    "rc6_option_expiry_review.py": ("OPCIONES", (("tests/test_rc6_option_expiry_review.py",),)),
+    "rc6_a3_book_contract.py": ("FUTUROS", (
+        ("rc6_futures_visor.py", "tests/test_rc6_visor_futures.py"),
+    )),
+    "rc6_caucion_fee_model.py": ("CAUCIONES", (("tests/test_rc6_a150_caucion_public_model.py",),)),
+    "rc6_fund_paper_strategy.py": ("FCI", (("tests/test_rc6_fund_paper_strategy.py",),)),
+}
+_FAMILY_IMPORT_MODULES = {
+    "am_us_equity_calendar_rc6.py": {"__future__", "datetime", "types", "zoneinfo"},
+    "rc6_etf_native_paper_model.py": {"__future__", "decimal", "hashlib", "json",
+                                     "bs_instrument_contracts", "rc6_performance.costs"},
+    "rc6_option_expiry_review.py": {"__future__", "dataclasses", "datetime", "decimal",
+                                     "hashlib", "json", "re", "typing", "zoneinfo",
+                                     "bs_instrument_contracts"},
+    "rc6_a3_book_contract.py": {"__future__", "decimal", "re", "bs_instrument_contracts",
+                                "rc6_a3_future_contract_policy"},
+    "rc6_caucion_fee_model.py": {"decimal"},
+    "rc6_fund_paper_strategy.py": {"__future__", "hashlib", "json", "re", "dataclasses",
+                                    "decimal", "bs_instrument_contracts", "rc6_fund_paper_allocator"},
+}
+_FAMILY_SHARED = {
+    "rc6_iol_public_equity_cost_model.py": ("ACCIONES", "CEDEARS"),
+    "fe_fixed_income_nominal_contract_rc6.py": ("BONOS", "LETRAS", "OBLIGACIONES"),
+    "rc6_fixed_income_terms_contract.py": ("BONOS", "LETRAS", "OBLIGACIONES"),
+}
+
+
+def _static_imports(repository, sha, path):
+    """Parse—not import or execute—the exact tracked source object."""
+    tree = ast.parse(_git(repository, "show", f"{sha}:{path}"), filename=path)
+    imports = set()
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(("import", alias.name, alias.asname or ""))
+                modules.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level or not node.module:
+                raise ValueError("UNVERIFIED_RELATIVE_IMPORT")
+            for alias in node.names:
+                if alias.name == "*":
+                    raise ValueError("UNVERIFIED_STAR_IMPORT")
+                imports.add(("from", node.module, alias.name, alias.asname or ""))
+            modules.add(node.module)
+        elif isinstance(node, ast.Call) and (
+                isinstance(node.func, ast.Name) and node.func.id in
+                {"__import__", "import_module", "exec", "eval", "compile"}
+                or isinstance(node.func, ast.Attribute) and node.func.attr in
+                {"__import__", "import_module", "exec", "eval"}):
+            raise ValueError("UNVERIFIED_DYNAMIC_DEPENDENCY")
+    return imports, modules
+
+
+def _family_hints(repository, base_sha, head_sha, path, regular):
+    """Fail closed if source imports change or a pinned consumer chain breaks."""
+    family, chains = _FAMILY_PRIVATE[path]
+    try:
+        before, before_modules = _static_imports(repository, base_sha, path)
+        after, after_modules = _static_imports(repository, head_sha, path)
+        if (before != after or not before_modules <= _FAMILY_IMPORT_MODULES[path]
+                or not after_modules <= _FAMILY_IMPORT_MODULES[path]):
+            return None
+        hints = set()
+        for chain in chains:
+            producer = path
+            for consumer in chain:
+                if consumer not in regular:
+                    return None
+                _, imports = _static_imports(repository, head_sha, consumer)
+                module = producer.removesuffix(".py").replace("/", ".")
+                if module not in imports:
+                    return None
+                producer = consumer
+            hints.add(chain[-1])
+        return family, hints
+    except (ValueError, SyntaxError, UnicodeError):
+        return None
+
+
 _TEST_PATH = re.compile(r"tests/test_[A-Za-z0-9_]+\.py\Z")
 
 
@@ -125,9 +215,9 @@ def regression_advice(repository, base_sha, head_sha):
         # The existing documentation contract still decides release behavior.
         return result
     changed = report["changed_paths"]
-    removed = _git(repository, "diff", "--name-only", "--no-renames", "--diff-filter=D",
-                   "-z", base_sha, head_sha, "--")
-    if removed:
+    structural = _git(repository, "diff", "--name-only", "--no-renames", "--diff-filter=ADT",
+                      "-z", base_sha, head_sha, "--")
+    if structural:
         return result
     entries = {}
     for item in _git(repository, "ls-tree", "-r", "-z", head_sha).split(b"\0"):
@@ -136,23 +226,42 @@ def regression_advice(repository, base_sha, head_sha):
             mode, kind, _ = metadata.decode().split()
             entries[name.decode()] = (mode, kind)
     regular = {p for p, value in entries.items() if value in {("100644", "blob"), ("100755", "blob")}}
-    direct = set()
     domains = set()
+    hints = set()
+    legacy_domains = set()
+    # Identified multi-family scopes are informational; no focal execution
+    # recommendation for shared economics or contract modules.
+    if all(path in regular and path in _FAMILY_SHARED for path in changed):
+        result["domains"] = sorted({family for path in changed for family in _FAMILY_SHARED[path]})
+        return result
     for path in changed:
         if path not in regular:
             return result
-        if _TEST_PATH.fullmatch(path):
-            direct.add(path)
+        if path.startswith("tests/"):
+            # Changed tests may alter assertions, fixtures, or test collection.
+            # A domain-like filename is not evidence of an isolated edit.
+            return result
+        if path in _FAMILY_PRIVATE:
+            qualified = _family_hints(repository, base_sha, head_sha, path, regular)
+            if qualified is None:
+                return result
+            family, tests = qualified
+            domains.add(family)
+            hints.update(tests)
             continue
+        # FCI retains only exact, reviewed family paths above. Other
+        # historical FCI runtime/allocator/ledger files are full-first.
         matched = {domain for domain, (prefixes, _) in _FOCAL_DOMAINS.items()
+                   if domain != "FCI"
                    if any(path == prefix if prefix.endswith(".py") else path.startswith(prefix)
                           for prefix in prefixes)}
         if len(matched) != 1:
             return result  # Includes governance/docs mixed with source, dependencies and shared code.
         domains.update(matched)
+        legacy_domains.update(matched)
     tests = {p for p in regular if _TEST_PATH.fullmatch(p)}
-    hinted = set(direct)
-    for domain in domains:
+    hinted = set(hints)
+    for domain in legacy_domains:
         words = _FOCAL_DOMAINS[domain][1]
         relevant = {p for p in tests if any(word in PurePosixPath(p).name for word in words)}
         if not relevant:
