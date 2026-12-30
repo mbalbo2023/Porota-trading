@@ -270,3 +270,107 @@ def test_managed_receipt_cannot_make_legacy_release_authoritative(tmp_path):
     repo, output, identity = write_release_fixture(tmp_path, policy=HOLD)
     with pytest.raises(ValueError, match="MANAGED"):
         create(repo, output, identity)
+
+
+def private_parallel_proof(proof):
+    proof.update(execution_workers=2, worker_isolation="PRIVATE_CHECKOUT_PER_WORKER",
+                 phase_elapsed_ms={"collect": 12, "parallel_test": 34, "quorum": 5})
+    return proof
+
+
+def test_managed_two_worker_exact_quorum_attaches_private_evidence(governed, monkeypatch):
+    root, _, path, output, proof = governed
+    monkeypatch.setattr(ci, "_image_worker_count", lambda *_: 2)
+    def run(*args, **kwargs):
+        assert kwargs["max_workers"] == 2 and kwargs["governed_concurrent"] is True
+        assert kwargs["shard_count"] == 16 and kwargs["sdk_profiles"] is True
+        kwargs["progress"]("SHARD_RUNNING", 0, 0)
+        assert json.loads(output.read_text())["status"] == "FAIL"
+        return private_parallel_proof(proof)
+    monkeypatch.setattr(shard_runner, "run", run)
+    result = ci.run_code_tests(root, output, IDENTITY, managed_ci_receipt=path)
+    assert result["status"] == "PASS"
+    assert result["runner_mode"] == "GOVERNED_EXACT_PRIVATE_SHARDS"
+    assert result["execution_workers"] == 2 and result["cgroup_oom_kill_delta"] == 0
+    assert result["managed_ci"] == managed()
+    assert release._exact_governed_worker_receipt(result) is True
+
+
+@pytest.mark.parametrize("defect", ["oom", "oom_missing", "shared", "workers", "phase", "incomplete"])
+def test_parallel_managed_image_gate_rejects_incomplete_evidence(governed, monkeypatch, defect):
+    root, _, path, output, proof = governed
+    monkeypatch.setattr(ci, "_image_worker_count", lambda *_: 2)
+    private_parallel_proof(proof)
+    if defect == "oom":
+        values = iter([0, 1])
+        monkeypatch.setattr(ci, "_cgroup_oom_kills", lambda: next(values))
+    elif defect == "oom_missing":
+        values = iter([0, None])
+        monkeypatch.setattr(ci, "_cgroup_oom_kills", lambda: next(values))
+    elif defect == "shared":
+        proof["worker_isolation"] = "SHARED"
+    elif defect == "workers":
+        proof["execution_workers"] = 1
+    elif defect == "phase":
+        proof["phase_elapsed_ms"]["parallel_test"] = -1
+    else:
+        proof["executed"] = 15
+    monkeypatch.setattr(shard_runner, "run", lambda *args, **kwargs: proof)
+    result = ci.run_code_tests(root, output, IDENTITY, managed_ci_receipt=path)
+    assert result["status"] == "FAIL"
+    assert "managed_ci" not in result
+
+
+def test_private_parallel_release_receipt_is_verified_end_to_end(tmp_path):
+    repo, output, identity = write_release_fixture(tmp_path)
+    code_path = output/"code-tests.json"
+    code = json.loads(code_path.read_text())
+    code.update(runner_mode="GOVERNED_EXACT_PRIVATE_SHARDS", execution_workers=2,
+                worker_isolation="PRIVATE_CHECKOUT_PER_WORKER", cgroup_oom_kill_delta=0,
+                cgroup_oom_status="NO_OOM_KILL_EVENT_OBSERVED",
+                phase_elapsed_ms={"collect": 12, "parallel_test": 34, "quorum": 5})
+    write_json(code_path, code)
+    doc = create(repo, output, identity)
+    assert release.verify_release(output, expected_sha=identity["source_sha"],
+                 expected_tree=identity["source_tree"], expected_image_id=identity["image_id"]) == doc
+    code["cgroup_oom_kill_delta"] = 1
+    write_json(code_path, code)
+    raw = code_path.read_bytes()
+    doc["members"]["code-tests.json"] = {"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)}
+    write_json(output/"release.json", doc)
+    with pytest.raises(ValueError, match="MANAGED_CI_PRODUCT_QUORUM"):
+        release.verify_release(output, expected_sha=identity["source_sha"],
+                 expected_tree=identity["source_tree"], expected_image_id=identity["image_id"])
+
+
+@pytest.mark.parametrize("field,wrong", [
+    ("execution_workers", 4), ("execution_workers", True), ("runner_mode", "GOVERNED_EXACT_SERIAL_SHARDS"),
+    ("worker_isolation", "SHARED"), ("cgroup_oom_kill_delta", False),
+    ("cgroup_oom_status", "NO_VERIFICADO"), ("phase_elapsed_ms", {}),
+])
+def test_private_parallel_release_validator_denies_mismatched_mode_or_proof(field, wrong):
+    proof = {"runner_mode":"GOVERNED_EXACT_PRIVATE_SHARDS","execution_workers":2,
+             "worker_isolation":"PRIVATE_CHECKOUT_PER_WORKER","cgroup_oom_kill_delta":0,
+             "cgroup_oom_status":"NO_OOM_KILL_EVENT_OBSERVED",
+             "phase_elapsed_ms":{"collect":12,"parallel_test":34,"quorum":5}}
+    assert release._exact_governed_worker_receipt(proof)
+    proof[field] = wrong
+    assert not release._exact_governed_worker_receipt(proof)
+
+
+def test_image_worker_count_requires_real_image_capacity(monkeypatch, tmp_path):
+    from scripts import rc6_ci_source_product as source
+    original = Path.read_text
+    def read(path, *args, **kwargs):
+        if str(path) == "/sys/fs/cgroup/memory.max":
+            return str(6*1024**3)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(source, "observed_source_capacity", lambda: (4, 5*1024**3))
+    assert ci._image_worker_count(tmp_path, 0) == 1
+    assert ci._image_worker_count(Path("/app"), None) == 1
+    assert ci._image_worker_count(Path("/app"), 0) == 2
+    monkeypatch.setattr(source, "observed_source_capacity", lambda: (4, 5*1024**3 - 1))
+    assert ci._image_worker_count(Path("/app"), 0) == 1
+    monkeypatch.setattr(source, "observed_source_capacity", lambda: (1, 6*1024**3))
+    assert ci._image_worker_count(Path("/app"), 0) == 1

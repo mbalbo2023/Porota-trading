@@ -295,6 +295,23 @@ def _verify_image(directory, release):
                  observed.get("POROTA_CANDIDATE_TREE_SHA") == release["source_tree"], "IMAGE_SOURCE_MISMATCH")
 
 
+def _exact_governed_worker_receipt(receipt):
+    """Accept only a serial or private bounded parallel exact-image receipt."""
+    workers = receipt.get("execution_workers")
+    if type(workers) is not int:
+        return False
+    if workers == 1:
+        return receipt.get("runner_mode") == "GOVERNED_EXACT_SERIAL_SHARDS"
+    phases = receipt.get("phase_elapsed_ms")
+    return (workers == 2 and receipt.get("runner_mode") == "GOVERNED_EXACT_PRIVATE_SHARDS"
+            and receipt.get("worker_isolation") == "PRIVATE_CHECKOUT_PER_WORKER"
+            and type(receipt.get("cgroup_oom_kill_delta")) is int
+            and receipt["cgroup_oom_kill_delta"] == 0
+            and receipt.get("cgroup_oom_status") == "NO_OOM_KILL_EVENT_OBSERVED"
+            and type(phases) is dict and set(phases) == {"collect", "parallel_test", "quorum"}
+            and all(type(value) is int and 0 <= value <= 3600000 for value in phases.values()))
+
+
 def _verify_receipts(directory, release, *, sdk_policy_sha=None, managed_selected=False):
     for name, schema in (("code-tests.json", "porota.code-tests.v1"), ("functional.json", "porota.functional.v1")):
         receipt = _read_json(directory / name)
@@ -308,9 +325,8 @@ def _verify_receipts(directory, release, *, sdk_policy_sha=None, managed_selecte
                      "CODE_TESTS_INCOMPLETE")
             if managed_selected:
                 _require(sdk_policy_sha is not None
-                         and receipt.get("runner_mode") == "GOVERNED_EXACT_SERIAL_SHARDS"
+                         and _exact_governed_worker_receipt(receipt)
                          and type(receipt.get("shards")) is int and receipt["shards"] == 16
-                         and type(receipt.get("execution_workers")) is int and receipt["execution_workers"] == 1
                          and receipt.get("automatic_deploy") is False
                          and type(receipt.get("collection_sha256")) is str
                          and DIGEST.fullmatch(receipt["collection_sha256"])

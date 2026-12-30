@@ -8,6 +8,9 @@ import importlib.metadata
 import importlib.util
 from importlib.machinery import PathFinder
 import json
+import os
+import stat
+import time
 import pathlib
 import platform
 import re
@@ -176,6 +179,63 @@ def acquire(r, root):
             dest.write(data); h.update(data)
     assert total == r["size"] and h.hexdigest() == r["sha256"]
 
+def acquire_input(record, downloads, cache=None):
+    """Restore only exact manifest-pinned input bytes into fresh scratch.
+
+    The optional restored cache is untrusted and read-only. Never execute cached
+    content, reuse a venv, or treat a cache hit as a release receipt. Generated
+    wheels are still built offline by build(), which rechecks every input hash.
+    The caller supplies a private downloads directory and a separate cache root.
+    """
+    filename = record["file"]
+    if (not isinstance(filename, str) or not FILE.fullmatch(filename)
+            or not isinstance(record["sha256"], str) or not SHA.fullmatch(record["sha256"])
+            or type(record["size"]) is not int or not 0 < record["size"] <= 320 * 1024**2):
+        raise ValueError("DEPENDENCY_CACHE_INPUT_INVALID")
+    target = pathlib.Path(downloads) / filename
+    # Never overwrite a previous download (even if its name is valid).
+    if os.path.lexists(target):
+        raise FileExistsError(target)
+    if cache is not None:
+        directory_fd = source_fd = None
+        created = False
+        verified = False
+        try:
+            directory_fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            source_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                dir_fd=directory_fd)
+            meta = os.fstat(source_fd)
+            if (stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                    and meta.st_size == record["size"]):
+                digest = hashlib.sha256()
+                size = 0
+                with target.open("xb") as out:
+                    created = True
+                    while data := os.read(source_fd, 1024 * 1024):
+                        size += len(data)
+                        if size > record["size"]:
+                            break
+                        digest.update(data)
+                        out.write(data)
+                verified = size == record["size"] and digest.hexdigest() == record["sha256"]
+        except FileExistsError:
+            raise
+        except OSError:
+            # A broken cache is a miss, not authority to accept other bytes.
+            pass
+        finally:
+            if source_fd is not None:
+                os.close(source_fd)
+            if directory_fd is not None:
+                os.close(directory_fd)
+            if created and not verified:
+                target.unlink()
+        if verified:
+            return "HIT"
+    acquire(record, downloads)
+    return "MISS"
+
+
 def check_tar(path, kind):
     with tarfile.open(path, "r:gz") as archive:
         total=0; roots=set()
@@ -295,7 +355,10 @@ def main():
     a.add_argument("--manifest",type=pathlib.Path)
     a.add_argument("--root",type=pathlib.Path)
     a.add_argument("--overlay",type=pathlib.Path,help="isolate archive verification to this pip --target directory")
+    a.add_argument("--input-cache",type=pathlib.Path,help="untrusted restored manifest-pinned downloads, read-only; only for download")
     args=a.parse_args()
+    if args.input_cache is not None and args.stage != "download":
+        a.error("--input-cache is only valid during download")
     assert platform.machine()=="x86_64" and platform.system()=="Linux"
     assert platform.python_version()==TARGET
     if args.profile=="runtime":
@@ -317,8 +380,14 @@ def main():
     d=manifest(lock,record,args.profile)
     if args.stage=="download":
         downloads=root/"downloads"; downloads.mkdir(parents=True)
+        started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(lambda r:acquire(r,downloads),_input_records(d,args.profile)))
+            results = list(pool.map(lambda r:acquire_input(r,downloads,args.input_cache),
+                                    _input_records(d,args.profile)))
+        print("DEPENDENCY_INPUT_CACHE|" + json.dumps({
+            "profile": args.profile, "hits": results.count("HIT"),
+            "misses": results.count("MISS"), "elapsed_ms": round((time.monotonic()-started)*1000),
+            "automatic_go": False}, sort_keys=True))
     else: build(d,root,args.profile)
 
 if __name__=="__main__": main()

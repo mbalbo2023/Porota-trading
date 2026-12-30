@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import stat
@@ -34,6 +35,8 @@ from scripts.rc6_ci_pytest_identity import PROPERTY, nodeid_digest
 
 
 FAILED_TEST_BASE_LIMIT = 32
+SOURCE_ENGINEERING_WORKERS = 2  # conservative fallback
+SOURCE_ENGINEERING_WORKER_OPTIONS = (2, 4)
 
 
 def _safe_test_base(value):
@@ -98,7 +101,7 @@ class ParallelRunnerRed(ValueError):
         "SHARD_PYTEST_INTERNAL_ERROR",
         "SHARD_PROCESS_SIGNAL",
         "JUNIT_QUORUM_INVALID",
-        "SCRATCH_ROOT_INVALID", "SDK_SCOPE_INVALID",
+        "SCRATCH_ROOT_INVALID", "SDK_SCOPE_INVALID", "SOURCE_WORKER_COPY_INVALID",
     })
 
     def __init__(self, reason="UNVERIFIED", *, failure_module=None,
@@ -916,11 +919,42 @@ def _disk_backed_temp_parent(repo: Path) -> Path:
     return parent
 
 
+def _private_worker_checkout(repo, target, candidate_sha, tree):
+    """Copy the already-admitted offhost Git workspace without hardlinks.
+
+    Source-engineering preflight has verified detached HEAD, no credential
+    config/remotes/alternates and the compiled native codec. Do not invoke
+    git fetch or share a mutable worktree. Both copies have their own source,
+    Git index, native codec and per-worker home. No host or deployment access.
+    """
+    try:
+        if (target.exists() or target.is_symlink()
+                or (repo / ".git").is_symlink() or not (repo / ".git").is_dir()):
+            _red("SOURCE_WORKER_COPY_INVALID")
+        for alias in ("alternates", "http-alternates"):
+            path = repo / ".git/objects/info" / alias
+            if path.exists() or path.is_symlink():
+                _red("SOURCE_WORKER_COPY_INVALID")
+        _verify_checkout(repo, candidate_sha, tree)
+        shutil.copytree(repo, target, symlinks=True)
+        target.chmod(0o700)
+        _verify_checkout(target, candidate_sha, tree)
+        native = repo / "_rc6_json_bound.so"
+        if native.exists():
+            with native.open("rb") as source, (target / native.name).open("rb") as copied:
+                if hashlib.file_digest(source, "sha256").digest() != hashlib.file_digest(copied, "sha256").digest():
+                    _red("SOURCE_WORKER_COPY_INVALID")
+        _verify_checkout(repo, candidate_sha, tree)
+        return target
+    except (OSError, shutil.Error):
+        _red("SOURCE_WORKER_COPY_INVALID")
+
+
 def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         shard_count: int, output_junit: Path,
         max_workers: int | None = None,
         retired_nodeids: list[str] | tuple[str, ...] = (),
-        progress=None, sdk_profiles=False, diagnostic_progress=None) -> dict:
+        progress=None, sdk_profiles=False, diagnostic_progress=None, governed_concurrent=False) -> dict:
     """Discover globally, execute exact IDs concurrently, attest actual XML."""
     repo = Path(repo).resolve(strict=True)
     output_junit = Path(output_junit)
@@ -929,6 +963,8 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
     if (type(max_workers) is not int or type(shard_count) is not int
             or not 1 <= max_workers <= shard_count <= 16):
         _red()
+    if type(governed_concurrent) is not bool or (governed_concurrent and not 2 <= max_workers <= 4):
+        _red("SOURCE_WORKER_COPY_INVALID")
     if not isinstance(retired_nodeids, (tuple, list)):
         _red()
     retired = list(retired_nodeids)
@@ -1031,7 +1067,8 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         progress_lock = threading.Lock()
         finished_shards = 0
 
-        def run_subset(i: int, runner_dir: Path, ids: list[str], scope=None) -> dict:
+        def run_subset(i: int, runner_dir: Path, ids: list[str], scope=None,
+                       worker_repo=repo, worker_env=None) -> dict:
             runner_dir.mkdir(mode=0o700)
             executed = runner_dir / "executed.json"
             xml_path = runner_dir / "junit.xml"
@@ -1046,7 +1083,7 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             test_failure_file = runner_dir / "first-failure.json"
             test_failures_dir = runner_dir / "failure-details"
             test_failures_dir.mkdir(mode=0o700)
-            env = {**env_base, "RC6_CI_MANIFEST_PATH": str(executed),
+            env = {**env_base, **(worker_env or {}), "RC6_CI_MANIFEST_PATH": str(executed),
                    "RC6_CI_MODULE_TRACE": "1",
                    "RC6_CI_INTERNAL_ERROR_PATH": str(internal_error_file),
                    "RC6_CI_FAILURE_PATH": str(test_failure_file),
@@ -1054,23 +1091,23 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             scope_receipt = runner_dir / "sdk-scope.json"
             if scope is not None:
                 try:
-                    env = sdk.scope_environment(env, repo, scope, scope_receipt)
+                    env = sdk.scope_environment(env, worker_repo, scope, scope_receipt)
                 except (ValueError, OSError):
                     _red("SDK_SCOPE_INVALID")
             result = _invoke([python, "-m", "pytest", *plugin, "-q",
                               "-o", "xfail_strict=true",
                               f"--junitxml={xml_path}", f"--basetemp={isolated_base}",
-                              "--", *ids], cwd=repo, env=env)
+                              "--", *ids], cwd=worker_repo, env=env)
             # Inspect the actual process outcome FIRST. A missing collection
             # receipt after SIGKILL or pytest failure must not hide the signal
             # or nonzero exit behind SHARD_REPORT_INVALID.
             if result.returncode != 0:
-                missing_module = (_missing_selected_nodeid_module(result, repo)
+                missing_module = (_missing_selected_nodeid_module(result, worker_repo)
                                   if result.returncode == 4 else None)
                 failure_module = (missing_module or
-                    _failed_module_from_junit(xml_path, repo)
-                    or _failed_module_from_pytest_summary(result, repo))
-                detail = (_verified_internalerror_sidecar(internal_error_file, repo)
+                    _failed_module_from_junit(xml_path, worker_repo)
+                    or _failed_module_from_pytest_summary(result, worker_repo))
+                detail = (_verified_internalerror_sidecar(internal_error_file, worker_repo)
                           if result.returncode in (1, 3) else None)
                 # A sessionfinish failure may unwind pytest with code 1
                 # after every test passed; accept only its typed private
@@ -1083,21 +1120,21 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                           else "SHARD_PYTEST_INTERNAL_ERROR" if result.returncode == 3 or detail
                           else "SHARD_PYTEST_NONZERO")
                 test_failure = (_verified_test_failure_sidecar(
-                    test_failure_file, repo) if result.returncode > 0 else None)
+                    test_failure_file, worker_repo) if result.returncode > 0 else None)
                 failure_bases, failure_bases_truncated = _failed_test_bases_from_junit(
-                    xml_path, repo, selected_nodeids=ids)
+                    xml_path, worker_repo, selected_nodeids=ids)
                 failure_details = (_verified_test_failure_details(
-                    test_failures_dir, repo, failure_bases)
+                    test_failures_dir, worker_repo, failure_bases)
                     if result.returncode > 0 else [])
                 completed_red = (
-                    max_workers == 1 and result.returncode == 1
+                    (max_workers == 1 or governed_concurrent) and result.returncode == 1
                     and reason == "SHARD_PYTEST_NONZERO"
                     and _verified_completed_failed_subset(
                         executed, xml_path,
                         shards.manifest(candidate_sha, source_tree_sha, ids),
                         scope, scope_receipt))
                 _red(reason, failure_module=failure_module,
-                     last_active_module=_last_active_module_from_output(result, repo),
+                     last_active_module=_last_active_module_from_output(result, worker_repo),
                      process_exit_code=result.returncode, internal_error=detail,
                      failed_test_bases=failure_bases,
                      failed_test_bases_truncated=failure_bases_truncated,
@@ -1105,13 +1142,13 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                      completed_failed_subset=completed_red)
             if not executed.is_file() or executed.is_symlink():
                 _red("SHARD_REPORT_INVALID",
-                     last_active_module=_last_active_module_from_output(result, repo),
+                     last_active_module=_last_active_module_from_output(result, worker_repo),
                      process_exit_code=result.returncode)
             try:
                 actual = json.loads(executed.read_text(encoding="utf-8"))
             except (OSError, ValueError, TypeError):
                 _red("SHARD_REPORT_INVALID",
-                     last_active_module=_last_active_module_from_output(result, repo),
+                     last_active_module=_last_active_module_from_output(result, worker_repo),
                      process_exit_code=result.returncode)
             if scope is not None:
                 try:
@@ -1127,21 +1164,22 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
 
         diagnostic_rows = []
         ordinary_failures = []
+        diagnostic_lock = threading.RLock()
 
         def diagnostic_scan(complete):
             return {"schema": "rc6.ci.red-diagnostic-scan.v1",
                     "status": "RED", "complete": complete,
                     "shard_count": shard_count,
                     "attempted_shards": len({row["index"] for row in diagnostic_rows}),
-                    "subsets": list(diagnostic_rows)}
+                    "subsets": sorted(diagnostic_rows, key=lambda r: (r["index"], r["scope"]))}
 
         def publish_red_progress():
             if ordinary_failures and diagnostic_progress is not None:
                 diagnostic_progress(diagnostic_scan(False))
 
-        def serial_subset(i, runner_dir, ids, scope=None):
+        def serial_subset(i, runner_dir, ids, scope=None, worker_repo=repo, worker_env=None):
             try:
-                result = run_subset(i, runner_dir, ids, scope)
+                result = run_subset(i, runner_dir, ids, scope, worker_repo, worker_env)
                 # Check a successful subset before starting the next one.
                 # A RED elsewhere must not conceal corrupt SUCCESS evidence.
                 try:
@@ -1156,35 +1194,39 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                        "failed_test_bases": error.failed_test_bases,
                        "failed_test_bases_truncated": error.failed_test_bases_truncated,
                        "test_failure_details": error.test_failure_details}
-                diagnostic_rows.append(row)
-                if not error.completed_failed_subset:
+                with diagnostic_lock:
+                    diagnostic_rows.append(row)
+                    if not error.completed_failed_subset:
+                        publish_red_progress()
+                        raise
+                    # Retain bounded diagnostics, not traceback frames holding
+                    # subprocess output or private execution buffers.
+                    ordinary_failures.append(error.with_traceback(None))
                     publish_red_progress()
-                    raise
-                # Retain bounded diagnostics, not traceback frames holding
-                # subprocess output or private execution buffers.
-                ordinary_failures.append(error.with_traceback(None))
-                publish_red_progress()
                 # Never continue from a mutated checkout even if test XML
                 # looked complete. New subset always runs a fresh pytest.
-                _verify_checkout(repo, candidate_sha, source_tree_sha)
+                _verify_checkout(worker_repo, candidate_sha, source_tree_sha)
                 return None
-            diagnostic_rows.append({"index": i, "scope": scope or "ALL", "status": "PASS"})
-            publish_red_progress()
+            if governed_concurrent:
+                _verify_checkout(worker_repo, candidate_sha, source_tree_sha)
+            with diagnostic_lock:
+                diagnostic_rows.append({"index": i, "scope": scope or "ALL", "status": "PASS"})
+                publish_red_progress()
             return result
 
-        def run_one(i: int) -> dict | None:
+        def run_one(i: int, worker_repo=repo, worker_env=None) -> dict | None:
             nonlocal finished_shards
             with progress_lock:
                 notify("SHARD_RUNNING", i, finished_shards)
             runner_dir = temp_dir / f"shard-{i}"
-            execute = serial_subset if max_workers == 1 else run_subset
+            execute = serial_subset if max_workers == 1 or governed_concurrent else run_subset
             if sdk_profiles:
                 runner_dir.mkdir(mode=0o700)
                 pieces = []
                 for scope, allowed in (("ACTIVE", active_ids), ("ARCHIVE_FIXTURES", archive_ids)):
                     ids = [n for n in groups[i] if n in allowed]
                     if ids:
-                        pieces.append(execute(i, runner_dir / scope.lower(), ids, scope))
+                        pieces.append(execute(i, runner_dir / scope.lower(), ids, scope, worker_repo, worker_env))
                 if any(piece is None for piece in pieces):
                     return None  # RED shard: no combined XML or success receipt.
                 xml_path = runner_dir / "junit-combined.xml"
@@ -1194,7 +1236,7 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                     _red("JUNIT_QUORUM_INVALID")
                 out = {"shard_index": i, "manifest": actual, "junit_file": xml_path, "pytest_exit_code": 0}
             else:
-                out = execute(i, runner_dir, groups[i])
+                out = execute(i, runner_dir, groups[i], None, worker_repo, worker_env)
                 if out is None:
                     return None
             with progress_lock:
@@ -1221,6 +1263,60 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 error = ordinary_failures[0]
                 error.diagnostic_scan = diagnostic_scan(True)
                 raise error
+        elif governed_concurrent:
+            # Fixed worker lanes use non-aliased Git copies and private home/
+            # caches. A lane never runs two pytest processes concurrently.
+            # Ordinary fully-accounted REDs continue diagnostic coverage;
+            # infrastructure/identity errors stop scheduling new work.
+            stop = threading.Event()
+            contexts = []
+            for lane in range(max_workers):
+                worker = temp_dir / f"w{lane}"
+                worker.mkdir(mode=0o700)
+                worker_repo = _private_worker_checkout(repo, worker / "repo", candidate_sha, source_tree_sha)
+                private = {}
+                for key, name in (("HOME", "home"), ("TMPDIR", "tmp"),
+                                  ("XDG_CACHE_HOME", "cache"), ("XDG_CONFIG_HOME", "config"),
+                                  ("XDG_RUNTIME_DIR", "runtime"), ("MPLCONFIGDIR", "mpl")):
+                    folder = worker / name
+                    folder.mkdir(mode=0o700)
+                    private[key] = str(folder)
+                contexts.append((worker_repo, private))
+            def lane_work(lane):
+                obtained = []
+                worker_repo, private = contexts[lane]
+                try:
+                    for i in range(lane, shard_count, max_workers):
+                        if stop.is_set():
+                            break
+                        _verify_checkout(worker_repo, candidate_sha, source_tree_sha)
+                        item = run_one(i, worker_repo, private)
+                        if item is not None:
+                            obtained.append(item)
+                    _verify_checkout(worker_repo, candidate_sha, source_tree_sha)
+                    return obtained
+                except (ParallelRunnerRed, OSError, ValueError):
+                    stop.set()
+                    raise
+            hard_error = None
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [executor.submit(lane_work, lane) for lane in range(max_workers)]
+                for future in as_completed(futures):
+                    try:
+                        receipts.extend(future.result())
+                    except (ParallelRunnerRed, OSError, ValueError) as error:
+                        stop.set()
+                        if hard_error is None:
+                            hard_error = error if isinstance(error, ParallelRunnerRed) else ParallelRunnerRed("SUBPROCESS_INVALID")
+            _verify_checkout(repo, candidate_sha, source_tree_sha)
+            if hard_error is not None:
+                if any(row["status"] == "RED" for row in diagnostic_rows):
+                    hard_error.diagnostic_scan = diagnostic_scan(False)
+                raise hard_error
+            if ordinary_failures:
+                error = ordinary_failures[0]
+                error.diagnostic_scan = diagnostic_scan(True)
+                raise error
         else:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [executor.submit(run_one, i) for i in range(shard_count)]
@@ -1242,6 +1338,8 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         receipt["retired"] = sorted(retired)
         receipt["retired_testcases"] = retired_testcases
         receipt["execution_workers"] = max_workers
+        if governed_concurrent:
+            receipt["worker_isolation"] = "PRIVATE_CHECKOUT_PER_WORKER"
         if sdk_profiles:
             from scripts.rc6_iol_offhost import _fixture_selection
             focused_archive = {n for n in archive_ids if any(sdk.selector_matches(n, selector)
@@ -1273,7 +1371,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-junit", required=True, type=Path)
     parser.add_argument("--source-engineering", action="store_true",
                         help="source-only exact product regression; never a release receipt")
+    parser.add_argument("--source-workers", type=int, choices=SOURCE_ENGINEERING_WORKER_OPTIONS,
+                        default=None, help="bounded source-only worker count")
     args = parser.parse_args(argv)
+    if args.source_workers is not None and not args.source_engineering:
+        parser.error("--source-workers requires --source-engineering")
     try:
         if args.source_engineering:
             from scripts import rc6_dual_suite_plan as dual
@@ -1282,8 +1384,9 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, OSError):
                 raise _red("TEST_POLICY_INVALID") from None
             proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
-                        shard_count=args.shards, max_workers=1, output_junit=args.output_junit,
-                        retired_nodeids=retired, sdk_profiles=True)
+                        shard_count=args.shards, max_workers=args.source_workers or SOURCE_ENGINEERING_WORKERS,
+                        output_junit=args.output_junit,
+                        retired_nodeids=retired, sdk_profiles=True, governed_concurrent=True)
             proof["status"] = "SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN"
             proof["artifact_admission"] = False
             proof["automatic_go"] = False

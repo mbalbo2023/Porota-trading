@@ -111,6 +111,175 @@ class PredeployImpactTests(unittest.TestCase):
             self.classify()
 
 
+    def test_impact_advice_for_test_addition_requires_full_first(self):
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_fci.py").write_text("def test_fci(): pass\n")
+        self.commit()
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        report = module.regression_advice(self.root, self.base, self.git("rev-parse", "HEAD"))
+        self.assertEqual(report["mode"], "FULL_FIRST")
+        self.assertEqual(report["domains"], [])
+        self.assertEqual(report["focal_test_paths"], [])
+        self.assertTrue(report["full_release_quorum_required"])
+        self.assertFalse(report["automatic_go"])
+
+    def test_impact_advice_test_edit_mixed_with_mapped_code_is_full_first(self):
+        (self.root / "tests").mkdir()
+        test_file = self.root / "tests/test_fci.py"
+        test_file.write_text("def test_fci(): assert True\n")
+        module_file = self.root / "rc6_fund_paper_runtime.py"
+        module_file.write_text("x=1\n")
+        before = self.commit()
+        test_file.write_text("def test_fci(): pass\n")
+        module_file.write_text("x=2\n")
+        head = self.commit()
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        report = module.regression_advice(self.root, before, head)
+        self.assertEqual(report["mode"], "FULL_FIRST")
+        self.assertEqual(report["domains"], [])
+        self.assertEqual(report["focal_test_paths"], [])
+        self.assertTrue(report["full_release_quorum_required"])
+        self.assertFalse(report["automatic_go"])
+
+    def test_impact_advice_existing_test_only_edit_is_full_first(self):
+        (self.root / "tests").mkdir()
+        test_file = self.root / "tests/test_rc6_risk.py"
+        test_file.write_text("def test_risk(): assert True\n")
+        before = self.commit()
+        test_file.write_text("def test_risk(): pass\n")
+        head = self.commit()
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        report = module.regression_advice(self.root, before, head)
+        self.assertEqual(report["mode"], "FULL_FIRST")
+        self.assertEqual(report["focal_test_paths"], [])
+        self.assertTrue(report["full_release_quorum_required"])
+        self.assertFalse(report["automatic_go"])
+
+    def test_impact_advice_unmapped_or_security_change_is_full(self):
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        for path in ("app.py", "Dockerfile", "requirements.lock.txt", "tests/conftest.py"):
+            with self.subTest(path=path):
+                dest = self.root / path
+                dest.parent.mkdir(exist_ok=True)
+                dest.write_text("changed\n")
+                head = self.commit()
+                report = module.regression_advice(self.root, self.base, head)
+                self.assertEqual(report["mode"], "FULL_FIRST")
+                self.assertTrue(report["full_release_quorum_required"])
+                self.assertFalse(report["automatic_go"])
+
+    def test_impact_advice_removed_test_does_not_qualify_focal(self):
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_fci.py").write_text("def test_fci(): pass\n")
+        before = self.commit()
+        (self.root / "tests/test_fci.py").unlink()
+        head = self.commit()
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        self.assertEqual(module.regression_advice(self.root, before, head)["mode"], "FULL_FIRST")
+
+    def test_family_private_reviewed_consumer_chains(self):
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        cases = {
+            "am_us_equity_calendar_rc6.py": ("CEDEARS", [
+                ["tests/test_rc6_cedear_underlying_calendar.py"], ["tests/test_rc6_us_equity_calendar_years.py"]]),
+            "rc6_etf_native_paper_model.py": ("ETFS", [["tests/test_rc6_etf_native_paper_model.py"]]),
+            "rc6_option_expiry_review.py": ("OPCIONES", [["tests/test_rc6_option_expiry_review.py"]]),
+            "rc6_a3_book_contract.py": ("FUTUROS", [["rc6_futures_visor.py", "tests/test_rc6_visor_futures.py"]]),
+            "rc6_caucion_fee_model.py": ("CAUCIONES", [["tests/test_rc6_a150_caucion_public_model.py"]]),
+            "rc6_fund_paper_strategy.py": ("FCI", [["tests/test_rc6_fund_paper_strategy.py"]]),
+        }
+        for path, (family, chains) in cases.items():
+            with self.subTest(family=family):
+                target = self.root / path
+                target.write_text("x=1\n")
+                for chain in chains:
+                    producer = path
+                    for consumer in chain:
+                        dest = self.root / consumer
+                        dest.parent.mkdir(exist_ok=True)
+                        dest.write_text("import " + Path(producer).stem + "\n")
+                        producer = consumer
+                before = self.commit()
+                target.write_text("x=2\n")
+                report = module.regression_advice(self.root, before, self.commit())
+                self.assertEqual(report["mode"], "FOCAL_FIRST")
+                self.assertEqual(report["domains"], [family])
+                self.assertEqual(report["focal_test_paths"], sorted(c[-1] for c in chains))
+                self.assertTrue(report["full_release_quorum_required"])
+                self.assertFalse(report["automatic_go"])
+
+    def test_shared_contracts_report_family_scope_but_force_full(self):
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        for path, families in (
+                ("rc6_iol_public_equity_cost_model.py", ["ACCIONES", "CEDEARS"]),
+                ("rc6_fixed_income_terms_contract.py", ["BONOS", "LETRAS", "OBLIGACIONES"])):
+            with self.subTest(path=path):
+                target = self.root / path
+                target.write_text("x=1\n")
+                before = self.commit()
+                target.write_text("x=2\n")
+                report = module.regression_advice(self.root, before, self.commit())
+                self.assertEqual(report["mode"], "FULL_FIRST")
+                self.assertEqual(report["domains"], families)
+                self.assertEqual(report["focal_test_paths"], [])
+                self.assertTrue(report["full_release_quorum_required"])
+                self.assertFalse(report["automatic_go"])
+
+    def test_added_private_and_shared_symlink_change_are_unqualified(self):
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_rc6_a150_caucion_public_model.py").write_text(
+            "import rc6_caucion_fee_model\n")
+        before = self.commit()
+        (self.root / "rc6_caucion_fee_model.py").write_text("x=1\n")
+        report = module.regression_advice(self.root, before, self.commit())
+        self.assertEqual(report["mode"], "FULL_FIRST")
+        self.assertEqual(report["domains"], [])
+        target = self.root / "rc6_iol_public_equity_cost_model.py"
+        target.write_text("x=1\n")
+        before = self.commit()
+        target.unlink()
+        target.symlink_to("app.py")
+        report = module.regression_advice(self.root, before, self.commit())
+        self.assertEqual(report["mode"], "FULL_FIRST")
+        self.assertEqual(report["domains"], [])
+        self.assertFalse(report["automatic_go"])
+
+    def test_preexisting_unknown_dependency_still_requires_full(self):
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_rc6_a150_caucion_public_model.py").write_text(
+            "import rc6_caucion_fee_model\n")
+        target = self.root / "rc6_caucion_fee_model.py"
+        target.write_text("import unknown_dependency\nx=1\n")
+        before = self.commit()
+        target.write_text("import unknown_dependency\nx=2\n")
+        report = module.regression_advice(self.root, before, self.commit())
+        self.assertEqual(report["mode"], "FULL_FIRST")
+        self.assertEqual(report["focal_test_paths"], [])
+        self.assertFalse(report["automatic_go"])
+
+    def test_family_private_unknown_import_or_missing_consumer_is_full(self):
+        module = importlib.import_module("scripts.porota_predeploy_impact")
+        target = self.root / "rc6_caucion_fee_model.py"
+        (self.root / "tests").mkdir()
+        anchor = self.root / "tests/test_rc6_a150_caucion_public_model.py"
+        anchor.write_text("import rc6_caucion_fee_model\n")
+        for source in ("import unknown_dependency\nx=2\n",
+                       'x=__import__("provider")\n', "x=2\n"):
+            with self.subTest(source=source):
+                target.write_text("x=1\n")
+                before = self.commit()
+                # The last case removes the actual static importing test.
+                if source == "x=2\n":
+                    anchor.unlink()
+                target.write_text(source)
+                report = module.regression_advice(self.root, before, self.commit())
+                self.assertEqual(report["mode"], "FULL_FIRST")
+                self.assertEqual(report["focal_test_paths"], [])
+                self.assertFalse(report["automatic_go"])
+
+
 class RequiredEvidenceBranchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -420,6 +420,94 @@ class TestParallelProofRunner(unittest.TestCase):
         self.assertTrue(all(not snapshot["complete"] for snapshot in snapshots))
         self.assertEqual(len(snapshots[0]["subsets"]), 1)  # immutable snapshot
 
+    def test_governed_parallel_complete_red_scan_and_private_worker_copies(self):
+        names, invoked, fake = self._ordinary_red_pytest()
+        snapshots = []
+        copies = []
+        # Actual application checkout copy is separately tested below; use small
+        # isolated fixture roots here to test scheduler and RED geometry.
+        def copy_worker(repo, target, sha, tree):
+            target.mkdir()
+            copies.append(target)
+            return target
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", fake), \
+                    patch.object(runner, "_private_worker_checkout", side_effect=copy_worker), \
+                    patch.object(runner, "verify_parallel") as quorum:
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=3, max_workers=2,
+                               output_junit=output, governed_concurrent=True,
+                               diagnostic_progress=snapshots.append)
+            quorum.assert_not_called()
+            self.assertFalse(output.exists())
+        self.assertEqual(len(copies), 2)
+        self.assertEqual(len(set(copies)), 2)
+        self.assertEqual(sorted(sum(invoked, [])), sorted(names))
+        scan = caught.exception.diagnostic_scan
+        self.assertTrue(scan["complete"])
+        self.assertEqual(scan["attempted_shards"], 3)
+        self.assertEqual([row["status"] for row in scan["subsets"]], ["RED", "PASS", "RED"])
+        self.assertNotIn("PRIVATE", json.dumps(scan))
+
+    def test_private_checkout_is_independent_and_exact(self):
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(source), *args], text=True).strip()
+            git("init", "-q")
+            (source / "tracked.txt").write_text("clean")
+            git("add", ".")
+            git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
+            sha, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            target = runner._private_worker_checkout(source, root / "copy", sha, tree)
+            runner._verify_checkout(target, sha, tree)
+            self.assertNotEqual((source / "tracked.txt").stat().st_ino, (target / "tracked.txt").stat().st_ino)
+            (target / "tracked.txt").write_text("different")
+            self.assertEqual((source / "tracked.txt").read_text(), "clean")
+            with self.assertRaises(runner.ParallelRunnerRed):
+                runner._verify_checkout(target, sha, tree)
+
+    def test_governed_concurrent_green_is_exact_and_reports_workers(self):
+        fake = FakePytest(require_parallel=True)
+        copies = []
+        def copy_worker(repo, target, sha, tree):
+            target.mkdir()
+            copies.append(target)
+            return target
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", fake), \
+                    patch.object(runner, "_private_worker_checkout", side_effect=copy_worker):
+                result = runner.run(SHA, TREE, repo=REPO, shard_count=2, max_workers=2,
+                                    output_junit=output, governed_concurrent=True)
+            self.assertTrue(output.exists())
+        self.assertEqual(result["executed"], len(NODES))
+        self.assertEqual(result["execution_workers"], 2)
+        self.assertEqual(result["worker_isolation"], "PRIVATE_CHECKOUT_PER_WORKER")
+        self.assertFalse(result["automatic_go"])
+        self.assertEqual(len(copies), 2)
+
+    def test_governed_parallel_rejects_infra_error_and_incomplete_scan(self):
+        names, invoked, fake = self._ordinary_red_pytest(stop=True)
+        def copy_worker(repo, target, sha, tree):
+            target.mkdir()
+            return target
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", fake), \
+                    patch.object(runner, "_private_worker_checkout", side_effect=copy_worker), \
+                    patch.object(runner, "verify_parallel") as quorum:
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=3, max_workers=2,
+                               output_junit=output, governed_concurrent=True)
+            quorum.assert_not_called()
+            self.assertFalse(output.exists())
+        self.assertEqual(caught.exception.reason, "SHARD_PROCESS_SIGNAL")
+        self.assertFalse(caught.exception.diagnostic_scan["complete"])
+
     def test_completed_red_cannot_continue_after_infrastructure_signal(self):
         _, invoked, fake = self._ordinary_red_pytest(stop=True)
         with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
