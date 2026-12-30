@@ -61,7 +61,7 @@ class PaperSessionPolicy:
             try:
                 features = json.loads(instrument.get("features_json") or "{}")
                 value = (features.get("financial_contract") or {}).get("expires_at")
-            except (TypeError, ValueError, json.JSONDecodeError):
+            except (TypeError, ValueError, AttributeError, json.JSONDecodeError):
                 value = None
         try:
             return aware_datetime(value, "vencimiento opción").astimezone(TZ) if value else None
@@ -90,18 +90,24 @@ class PaperSessionPolicy:
         return (datetime.combine(local.date(), self.open_time, TZ),
                 datetime.combine(local.date(), end_time, TZ))
 
+    def option_expiry_error(self, instrument, at):
+        """Exact contract clock only; safe independently of optional session policy."""
+        if self._family(instrument) != "OPCIONES":
+            return ""
+        expiry = self._option_expiry(instrument)
+        if expiry is None:
+            return "OPTION_EXPIRY_UNAVAILABLE"
+        return "OPTION_EXPIRED" if aware_datetime(at).astimezone(TZ) >= expiry else ""
+
     def execution_error(self, instrument, at):
         if not self.supports(instrument):
             return "SESSION_NOT_SUPPORTED"
         local = aware_datetime(at).astimezone(TZ)
         if not calendar.es_dia_habil_operativo(local.date()):
             return "MARKET_CLOSED_OR_CALENDAR_UNKNOWN"
-        expiry = self._option_expiry(instrument)
-        if self._family(instrument) == "OPCIONES":
-            if expiry is None:
-                return "OPTION_EXPIRY_UNAVAILABLE"
-            if local >= expiry:
-                return "OPTION_EXPIRED"
+        error = self.option_expiry_error(instrument, at)
+        if error:
+            return error
         start, end = self.bounds(at, instrument)
         return "" if start <= local < end else "OUTSIDE_PAPER_EXECUTION_WINDOW"
 

@@ -367,6 +367,116 @@ def _published_file_identity(path: Path) -> tuple[int, ...] | None:
             metadata.st_mtime_ns, metadata.st_ctime_ns)
 
 
+# Only the fixed child protocol crosses the dispatcher/journal boundary. The
+# two independent file observations prove publication, not fresh NAV or prices.
+_COLLECTION_ERRORS = {
+    name: frozenset(f"ERROR:{name.upper()}_COLLECTION_{suffix}"
+                    for suffix in ("SQLITE_ERROR", "VALUE_ERROR", "IO_ERROR", "FAILED"))
+    for name in ("quote", "family")
+}
+_LEGACY_FAMILY_ERRORS = {
+    "ERROR:ValueError": "ERROR:FAMILY_COLLECTION_VALUE_ERROR",
+    "ERROR:OSError": "ERROR:FAMILY_COLLECTION_IO_ERROR",
+    "ERROR:OperationalError": "ERROR:FAMILY_COLLECTION_SQLITE_ERROR",
+}
+
+
+def _marker_field(marker, key):
+    prefix = key + "="
+    values = [word[len(prefix):] for word in marker.split() if word.startswith(prefix)]
+    return values[0] if len(values) == 1 else None
+
+
+def _publication_observation(path, before):
+    try:
+        after = _published_file_identity(path)
+    except (OSError, ValueError):
+        return "UNVERIFIED"
+    if after is None:
+        return "MISSING" if before is None else "DISAPPEARED"
+    return "UNCHANGED" if after == before else "REPUBLISHED"
+
+
+def _iol_publication_receipt(result, marker, *, quote_path, before_quote,
+                             family_path, before_family, exact_t1, checked):
+    """Validate child scope and independent file identities, without retries."""
+    status = _marker_field(marker, "IOL_OBSERVATION_COLLECTION")
+    reported = {name: _marker_field(marker, name.upper() + "_REFERENCE")
+                for name in ("quote", "family")}
+    # The predecessor's COMPLETE marker itself declared quote publication;
+    # the family outcome was separate even then. Missing family is not proof.
+    if status == "COMPLETE" and reported["quote"] is None and not any(
+            word.startswith("QUOTE_REFERENCE=") for word in marker.split()):
+        reported["quote"] = "UPDATED"
+    if status == "FAMILY_REFERENCE_ONLY" and reported["quote"] is None and not any(
+            word.startswith("QUOTE_REFERENCE=") for word in marker.split()):
+        reported["quote"] = "NOT_DUE_FAMILY_ONLY"
+    reported["family"] = _LEGACY_FAMILY_ERRORS.get(reported["family"], reported["family"])
+    allowed = {"quote": {"UPDATED", "NOT_DUE_FAMILY_ONLY"},
+               "family": {"UPDATED", "NOT_DUE_LATE_T1_SCOPE", "NOT_ATTEMPTED"}}
+    for name in reported:
+        if reported[name] not in allowed[name] | _COLLECTION_ERRORS[name]:
+            reported[name] = "NO_VERIFICADO"
+    late_allowed = bool(exact_t1 or exact_t1_observation_phase(checked))
+    late = bool(exact_t1 or (late_allowed and reported["family"] == "NOT_DUE_LATE_T1_SCOPE"))
+    family_only = status == "FAMILY_REFERENCE_ONLY" and not late
+    skipped = None
+    if result.returncode == 0:
+        if status == "NOT_DUE_LATE_NO_VERIFIED_T1" and late_allowed:
+            skipped = "NOT_DUE_LATE_EXACT_CONTRACT"
+        if (status == "NOT_DUE_OUTSIDE_MARKET" and not phase_status(checked, "open")[0]
+                and not exact_t1_observation_phase(checked)):
+            skipped = "NOT_DUE_PHASE"
+    required = {"quote": not family_only and not skipped, "family": not late and not skipped}
+    paths = {"quote": (quote_path, before_quote), "family": (family_path, before_family)}
+    evidence = {}
+    for name, (path, before) in paths.items():
+        observed = _publication_observation(path, before)
+        evidence[name] = {"scope": "REQUIRED" if required[name] else "NOT_DUE",
+                          "publication": observed, "collector": reported[name]}
+    # A failed child still carries diagnostics; no malformed/unknown marker can
+    # promote a new publication into a successful stage.
+    if skipped:
+        if any(row["publication"] not in {"UNCHANGED", "MISSING"} for row in evidence.values()):
+            return "OUTPUT_UNVERIFIED", evidence
+        return skipped, evidence
+    if status not in {"COMPLETE", "PARTIAL", "FAILED", "FAMILY_REFERENCE_ONLY"}:
+        if status == "BLOCKED":
+            from scripts.rc6_fund_release_failure import WRITER_REASONS
+            reason = _marker_field(marker, "REASON")
+            if reason in set(WRITER_REASONS.values()) | {"WRITER_ROOT_UNVERIFIED"}:
+                evidence["blocked_reason"] = reason
+        return ("FAILED" if result.returncode else "COLLECTOR_NOT_COMPLETED"), evidence
+    # Bind NOT_DUE to an independently known allowed scope. A fresh-looking
+    # file or a claim from the wrong scope is never proof.
+    for name, row in evidence.items():
+        if not required[name]:
+            if row["publication"] not in {"UNCHANGED", "MISSING"}:
+                return "OUTPUT_UNVERIFIED", evidence
+            expected = "NOT_DUE_FAMILY_ONLY" if name == "quote" else "NOT_DUE_LATE_T1_SCOPE"
+            if reported[name] != expected:
+                return "COLLECTOR_NOT_COMPLETED", evidence
+    confirmed = []
+    for name in ("quote", "family"):
+        if required[name] and reported[name] == "UPDATED" and evidence[name]["publication"] == "REPUBLISHED":
+            try:
+                _chmod_owned(paths[name][0])
+            except (OSError, ValueError):
+                evidence[name]["publication"] = "UNVERIFIED"
+            else:
+                confirmed.append(name)
+    if result.returncode or status in {"FAILED", "PARTIAL"} or any(
+            reported[name] in _COLLECTION_ERRORS[name] for name in reported):
+        return "FAILED", evidence
+    if any(required[name] and reported[name] != "UPDATED" for name in reported):
+        return "COLLECTOR_NOT_COMPLETED", evidence
+    if any(row["publication"] == "UNVERIFIED" for row in evidence.values()):
+        return "OUTPUT_UNVERIFIED", evidence
+    if any(required[name] and name not in confirmed for name in reported):
+        return "OUTPUT_NOT_REPUBLISHED", evidence
+    return "OK", evidence
+
+
 def _child_environment(market_root: Path, db: Path, environment=None) -> dict[str, str]:
     """One canonical output/DB identity for all three already-existing jobs.
 
@@ -489,6 +599,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
         due = {"iol": True, "public": public_due, "evidence": evidence_due}
         results = {}
         effects = _iol_effects("")
+        iol_publications = {}
         changed = False
         # After 17:00 only the exact T+1/regular-options BYMA IOL subset may
         # be observed. Public-source sweeping and global projections keep the
@@ -504,7 +615,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
             output_path = market_root / output
             before_publication = _published_file_identity(output_path)
             family_path = market_root / "iol_family_reference_latest.json"
-            before_family = _published_file_identity(family_path) if name == "iol" and not exact_t1 else None
+            before_family = _published_file_identity(family_path) if name == "iol" else None
             try:
                 if name == "iol" and iol_runner is not None:
                     result = iol_runner(timeout=timeout)
@@ -515,34 +626,27 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
                                     timeout=timeout, check=False)
             except (OSError, subprocess.TimeoutExpired):
                 results[name] = "EXECUTION_UNVERIFIED"
+                if name == "iol":
+                    iol_publications = {
+                        "quote": {"scope": "REQUIRED", "publication": _publication_observation(output_path, before_publication),
+                                  "collector": "NO_VERIFICADO"},
+                        "family": {"scope": "NOT_DUE" if exact_t1 else "REQUIRED",
+                                   "publication": _publication_observation(family_path, before_family),
+                                   "collector": "NO_VERIFICADO"}}
+                continue
+            if name == "iol":
+                markers = [line for line in (result.stdout or "").splitlines()
+                           if line.startswith("IOL_OBSERVATION_COLLECTION=")]
+                marker = markers[0] if len(markers) == 1 and len(markers[0]) <= 2048 else ""
+                effects = _iol_effects(marker)
+                results[name], iol_publications = _iol_publication_receipt(
+                    result, marker, quote_path=output_path, before_quote=before_publication,
+                    family_path=family_path, before_family=before_family, exact_t1=exact_t1,
+                    checked=clock())
                 continue
             if result.returncode:
                 results[name] = "FAILED"
                 continue
-            # The legacy collector returns zero even when it declines a cycle.
-            # A successful Python process is not proof of an IOL observation.
-            if name == "iol":
-                markers = [line for line in (result.stdout or "").splitlines()
-                           if line.startswith("IOL_OBSERVATION_COLLECTION=")]
-                marker = markers[0] if len(markers) == 1 else ""
-                checked = clock()
-                skipped = None
-                if ((exact_t1 or exact_t1_observation_phase(checked))
-                        and marker.startswith("IOL_OBSERVATION_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 ")):
-                    skipped = "NOT_DUE_LATE_EXACT_CONTRACT"
-                if (marker.partition(" ")[0] == "IOL_OBSERVATION_COLLECTION=NOT_DUE_OUTSIDE_MARKET"
-                        and not phase_status(checked, "open")[0] and not exact_t1_observation_phase(checked)):
-                    skipped = "NOT_DUE_PHASE"
-                if skipped:
-                    effects = _iol_effects(marker)
-                    results[name] = skipped if _published_file_identity(output_path) == before_publication else "UNEXPECTED_PUBLICATION"
-                    continue
-                if not exact_t1 and marker.startswith("IOL_OBSERVATION_COLLECTION=FAMILY_REFERENCE_ONLY "):
-                    output_path, before_publication = family_path, before_family
-                elif not marker.startswith("IOL_OBSERVATION_COLLECTION=COMPLETE "):
-                    results[name] = "COLLECTOR_NOT_COMPLETED"
-                    continue
-                effects = _iol_effects(marker)
             try:
                 after_publication = _published_file_identity(output_path)
                 if (name == "public" and (result.stdout or "").strip() == "PUBLIC_SOURCE_CAPTURE=NOT_DUE_PHASE"
@@ -572,7 +676,8 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
     return {"status": status,
             "reason": {"LATE_T1": "COM19031_EXACT_LATE_T1_OBSERVE_ONLY",
                        "LIMITED_T1": "BYMA_T1_WITHOUT_SETTLEMENT_OBSERVE_ONLY"}.get(exact_t1, "PAPER_OBSERVE_ONLY"),
-            "stages": results, "iol_effects": effects, "real_orders_sent": 0}
+            "stages": results, "iol_effects": effects, "iol_publications": iol_publications,
+            "real_orders_sent": 0}
 
 
 def main(argv=None) -> int:

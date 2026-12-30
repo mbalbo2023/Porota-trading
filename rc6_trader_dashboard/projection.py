@@ -149,6 +149,38 @@ def freshness(value, now, budget=180):
     return UNKNOWN if seconds is None else "FRESH" if seconds <= budget else "STALE"
 
 
+def iol_reference_phase(now):
+    """Reuse the collector calendar/scope, never infer a closed day from unknown authority."""
+    import ak_byma_calendar as calendar
+    from iol_market_collector_rc6 import (MARKET_TZ, MARKET_OPEN, MARKET_CLOSE,
+        exact_t1_observation_phase, is_operational_market_window)
+    from ak_byma_t1_source_clock import BYMA_T1_SOURCE_ONLY_LIMITED_DAYS
+    from co_market_sessions_hf6 import byma_source_session_for
+
+    try:
+        if now.tzinfo is None or now.utcoffset() is None:
+            return "CALENDAR_UNVERIFIED"
+        local = now.astimezone(MARKET_TZ)
+        day = local.date()
+        if day.year not in calendar.ANIOS_AUDITADOS:
+            return "CALENDAR_UNVERIFIED"
+        business = calendar.es_dia_habil_operativo(day)
+        exact = exact_t1_observation_phase(now)
+        if exact:
+            return exact
+        if is_operational_market_window(now):
+            return "REGULAR"
+        if business and MARKET_OPEN <= local.time() < MARKET_CLOSE:
+            return "CALENDAR_UNVERIFIED"
+        if not business and day in BYMA_T1_SOURCE_ONLY_LIMITED_DAYS:
+            session = byma_source_session_for(day, market="BYMA", family="ACCIONES", settlement="A-24HS")
+            if session is None or session.regular_open <= local.time() < session.regular_close:
+                return "CALENDAR_UNVERIFIED"
+        return "NOT_DUE"
+    except (ValueError, TypeError, KeyError, OSError, AttributeError, OverflowError):
+        return "CALENDAR_UNVERIFIED"
+
+
 def validated_metrics(payload, now):
     """Keep derived metrics only when their own authority and clock validate."""
     result = dict(payload)
@@ -1620,17 +1652,37 @@ class Projection:
             quotes, families = iol["quotes"], iol["families"]
             quote_states = quotes.get("states") or {}
             sections = families.get("sections") or {}
-            quote_clock, family_clock = quotes.get("as_of"), families.get("as_of")
-            current = (freshness(quote_clock, self.now, 180) == "FRESH"
-                       and freshness(family_clock, self.now, 180) == "FRESH")
+            quote_clock, family_clock = quotes.get("as_of"), families.get("publication_at")
+            quote_grade = freshness(quote_clock, self.now, 180)
+            family_grade = freshness(family_clock, self.now, 180)
+            # The two caches have different due scopes during a verified late
+            # T+1 tick. Never extend TTLs or turn an out-of-window LKG into LIVE.
+            phase = iol_reference_phase(self.now) if iol_profile else "UNSCOPED_REFERENCE"
+            late = phase in {"LATE_T1", "LIMITED_T1"}
+            current = quote_grade == "FRESH" and family_grade == "FRESH"
+            if phase == "NOT_DUE":
+                check_grade = "PARKED_NOT_DUE"
+            elif phase == "CALENDAR_UNVERIFIED":
+                check_grade = UNKNOWN
+            elif late:
+                check_grade = quote_grade
+            else:
+                check_grade = (UNKNOWN if UNKNOWN in {quote_grade, family_grade} else
+                               "FRESH" if current else "STALE")
             live = quote_states.get("LIVE", 0)
             missing_sections = [key for key, section in sections.items()
                                 if section.get("state") == "SOURCE_UNAVAILABLE"]
             unavailable = len(missing_sections)
-            if not quotes.get("total") and not sections:
+            if phase == "NOT_DUE":
+                state = "PARKED_NOT_DUE"
+            elif not quotes.get("total") and not sections:
                 state = "SOURCE_UNAVAILABLE"
-            elif not current:
-                state = "STALE"
+            elif check_grade != "FRESH":
+                state = check_grade
+            elif late:
+                # Receipt current for the quote reader only. Aggregate section
+                # or provider-wide live status is not established in this scope.
+                state = "REFERENCE_ONLY" if quotes.get("total") else "SOURCE_UNAVAILABLE"
             else:
                 section_live = sum(v["state"] == "LIVE" for v in sections.values())
                 if live + section_live == 0:
@@ -1647,7 +1699,9 @@ class Projection:
             breakdown = ", ".join(f"{key}={value}" for key, value in sorted(quote_states.items()))
             # Preserve the short diagnostic (including source_sync) for existing
             # readers. Large lists already have a complete, structured rendering.
-            diagnostic = (f"Familias {families.get('state') or UNKNOWN} · "
+            diagnostic = (f"Fase del colector: {phase} · Cotizaciones: {quote_grade} · "
+                          f"Familias: {family_grade}" + (" (no corresponde renovar en esta fase)" if late or phase == "NOT_DUE" else "") +
+                          f" · Familias {families.get('state') or UNKNOWN} · "
                           f"reloj {family_clock or 'sin fecha publicada'} · "
                           f"source_sync IOL: {observed.get('status') or 'SIN_FILAS'}")
             if unavailable:
@@ -1663,8 +1717,10 @@ class Projection:
             page.rows.insert(0, {"component": "IOL · caché de referencia" if native_scope else "IOL · caché complementario",
                                  "role": "REFERENCE / OBSERVE_ONLY" if native_scope else "COMPLEMENT / OBSERVE_ONLY",
                                  "state": state, "observed_state": quotes.get("state") or UNKNOWN,
-                                 "freshness": "FRESH" if current else "STALE" if quote_clock or family_clock else UNKNOWN,
-                                 "check_freshness": ("FRESH" if current else "STALE" if quote_clock and family_clock else UNKNOWN),
+                                 "freshness": check_grade, "check_freshness": check_grade,
+                                 "quote_publication_freshness": quote_grade,
+                                 "family_publication_freshness": family_grade,
+                                 "family_publication_at": family_clock, "reference_phase": phase,
                                  "data_freshness": freshness(quotes.get("provider_at"), self.now, 120),
                                  "data_freshness_reason": "El caché de cotizaciones carece de un reloj nativo IOL conciliado.",
                                  "data_quality": f"{quotes.get('total', 0)} cotizaciones al publicarse ({breakdown}). {unavailable}/{len(sections)} secciones no disponibles.",

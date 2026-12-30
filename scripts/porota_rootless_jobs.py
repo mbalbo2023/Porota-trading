@@ -999,7 +999,11 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
         except SourceCycleBlocked as exc:
             reason = "OWNER_BUSY" if str(exc) == "SOURCE_CYCLE_LOCK_BUSY" else "LOCK_UNSAFE"
             raise Hold(reason) from exc
-        require(child.returncode == 0, "FCI_RELEASE_SOURCE_REFRESH_FAILED")
+        if child.returncode != 0:
+            from scripts.rc6_fund_release_failure import failure_signature
+            # Existing Hold/host relay carries only a fixed public signature.
+            # A failed child still stops before any later source producer.
+            raise Hold(failure_signature(child))
         funds = fund_collection_receipt(child.stdout)
         native = manager.docker.command_result("container", "exec", current["roles"]["observer"],
                      "python", "-B", "/app/rc6_iol_daily_eod.py", timeout=30)

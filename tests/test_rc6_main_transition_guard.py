@@ -741,6 +741,13 @@ class SourceBridgeControlTests(unittest.TestCase):
                 diagnostic.add(authority.FCI_NAMESPACE_V2_WORKFLOW)
             else:
                 self.assertNotIn(".github/workflows/rc6-fci-namespace-diagnostic-v2.yml", paths)
+            broad = authority.CURRENT_METADATA_BROAD_REVISION in manifest
+            if broad:
+                self.assertTrue(managed and fci_v2)
+                self.assertEqual(authority.CURRENT_METADATA_BROAD_WORKFLOW, "rc6-current-metadata-broad-diagnostic.yml")
+                diagnostic.add(authority.CURRENT_METADATA_BROAD_WORKFLOW)
+            else:
+                self.assertNotIn(".github/workflows/rc6-current-metadata-broad-diagnostic.yml", paths)
             self.assertEqual(receipt["catalog_size"], 15 + len(diagnostic))
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)

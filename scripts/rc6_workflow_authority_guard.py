@@ -433,13 +433,18 @@ FCI_NAMESPACE_WORKFLOW = "rc6-fci-namespace-diagnostic.yml"
 from scripts import rc6_fci_namespace_authority as fci_namespace_authority
 from scripts import rc6_fci_namespace_authority_v2 as fci_namespace_authority_v2
 FCI_NAMESPACE_V2_REVISION = "github_managed_exact_fci_namespace_diagnostic_v2_successor_20261230"
-FCI_NAMESPACE_V2_REVISION_SHA256 = "6d9cc0d8cf8f0829d44c163d5f08d6a4514f56d701ef8d302dca5bd00448bf51"
+FCI_NAMESPACE_V2_REVISION_SHA256 = "085e723c05967d43f862a2ddb6eb8a32881a32526f68804e147fb8e3566d048a"
 FCI_NAMESPACE_V2_WORKFLOW = "rc6-fci-namespace-diagnostic-v2.yml"
+from scripts import rc6_current_metadata_broad_authority as current_metadata_broad_authority
+CURRENT_METADATA_BROAD_REVISION = "github_managed_exact_broad_current_metadata_diagnostic_20261230"
+CURRENT_METADATA_BROAD_REVISION_SHA256 = "ab4744a8b4877fa3621187649c4fe1380422026cc87984e57f25464705265a5b"
+CURRENT_METADATA_BROAD_WORKFLOW = "rc6-current-metadata-broad-diagnostic.yml"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)
     | set(fci_namespace_authority_v2.NEW_PATHS)
     | set(fci_namespace_authority_v2.PRIOR_FIXTURES)
+    | set(current_metadata_broad_authority.NEW_PATHS)
     | {fci_namespace_authority_v2.PLAN}))
 
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
@@ -2143,7 +2148,13 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 expected_revision_sha256=None,managed_stage=managed,yaml_load=_yaml)
     except (fci_namespace_authority.Hold,OSError,ValueError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names,
+    try:
+        broad_names = current_metadata_broad_authority.catalog_extension(
+            root,manifest,expected_revision_sha256=CURRENT_METADATA_BROAD_REVISION_SHA256,
+            expected_v2_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
+    except (ValueError,OSError,TypeError,KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_CURRENT_METADATA_BROAD_DENIED") from None
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names | broad_names,
             "CATALOG_EXACT_MISMATCH")
     _attested_key_workflow_contract(root)
     attested_pins = dict(attested["files_sha256"])

@@ -36,8 +36,13 @@ class Collector:
             temporary = target.with_suffix(target.suffix + ".new")
             temporary.write_text('{"same":"bytes"}', encoding="utf-8")
             os.replace(temporary, target)
+            if name == "rc6_iol_observation_collect.py":
+                family = self.root / "iol_family_reference_latest.json"
+                temporary = family.with_suffix(".new")
+                temporary.write_text('{"same":"bytes"}', encoding="utf-8")
+                os.replace(temporary, family)
         return SimpleNamespace(returncode=0,
-                               stdout="IOL_OBSERVATION_COLLECTION=COMPLETE READY=1 OBSERVED=1\n")
+                               stdout="IOL_OBSERVATION_COLLECTION=COMPLETE QUOTE_REFERENCE=UPDATED FAMILY_REFERENCE=UPDATED READY=1 OBSERVED=1\n")
 
 
 class SourceCyclePublicationTest(unittest.TestCase):

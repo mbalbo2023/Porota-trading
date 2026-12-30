@@ -17,7 +17,7 @@ def test_exact_current_and_two_immutable_predecessor_rows():
     assert r["prior_fixture_sha256"]==a.PRIOR_FIXTURES
     assert r["prior_failed_diagnostic"]==a.PREVIOUS_FAILURE
     a.verify_sources(ROOT,m,r,yaml_load=guard._yaml)
-    assert guard.verify(ROOT)["catalog_size"]==17
+    assert guard.verify(ROOT)["catalog_size"]==18
 
 @pytest.mark.parametrize("key,value",[
     ("role","RELEASE"),("source_stage","SOURCE_BRIDGE_HOLD"),("workflow",a.previous.WORKFLOW),

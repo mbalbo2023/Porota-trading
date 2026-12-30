@@ -1322,6 +1322,23 @@ class PaperBroker:
             error = self.session_policy.admission_error(q, at)
             if error:
                 return error
+        # The observer/scalper US window is an entry prerequisite, not just
+        # a scanner prefilter. Re-evaluate the exact same audited policy at
+        # this admission instant (including under BEGIN IMMEDIATE), even
+        # when an isolated or direct caller supplies no session policy. The
+        # exit path uses execution_error, not this entry-only check.
+        if family == "CEDEARS":
+            from am_us_equity_calendar_rc6 import cedear_opening_gate
+            allowed, error = cedear_opening_gate(family, aware_datetime(at))
+            if not allowed:
+                return error
+        if family == "OPCIONES":
+            # Expiry of the exact option cannot depend on an optional caller
+            # session policy. This is a fill veto, never settlement authority.
+            from bq_exit_policy import PaperSessionPolicy
+            error = PaperSessionPolicy().option_expiry_error(q, at)
+            if error:
+                return error
         if exit_error:
             return exit_error
         if self.daily_risk:
@@ -2197,7 +2214,7 @@ class PaperBroker:
         try:
             from rc6_option_paper_strategy import evaluate_option_entry
             currency, _ = q.monetary_identity()
-            capital, _ = self._risk_capital(currency)
+            capital, _ = self._risk_capital(currency, as_of=at)
             receipt = {}
             result = evaluate_option_entry(
                 q, decision_at=at,
@@ -3092,12 +3109,17 @@ class PaperBroker:
                                   for row in future_open)
             if same_underlying >= int(os.getenv("PAPER_MAX_POSITIONS_PER_SECTOR", "2")):
                 return "FUTURES_UNDERLYING_CONCENTRATION_CAP"
-        equity_row = connection.execute("""SELECT equity FROM paper_equity_by_currency
-          WHERE currency=? ORDER BY id DESC LIMIT 1""", (q.currency,)).fetchone()
-        capital = self.initial_balances[q.currency]
-        if equity_row:
-            capital = min(capital, max(ZERO, decimal_value(
-                equity_row[0], "equity", nonnegative=True)))
+        from rc6_risk_capital_at import locked_limits
+        capital, capital_source = self._risk_capital(q.currency, as_of=at,
+            connection=connection, require_locked=True)
+        if features is not None:
+            features["risk_capital_locked"] = str(capital)
+            features["risk_capital_locked_source"] = capital_source
+        limit_error = locked_limits(capital, candidate_risk=candidate_risk,
+            candidate_notional=candidate_notional, risk_pct=self.risk_pct,
+            max_position_pct=self.max_position_pct)
+        if limit_error:
+            return limit_error
         spot_exposure = sum((
             D(p["entry_price"]) * D(p["quantity"]) * self._position_multiplier(p)
             for p in spot_open if p["currency"] == q.currency), ZERO)
@@ -3241,7 +3263,10 @@ class PaperBroker:
         stop = entry * (1 - self.stop_loss_pct)
         target = entry * (1 + self.target_gain_pct)
         modeled_stop = contract.executable_fill(stop * (1 - self.slippage), side="SELL")
-        capital, capital_source = self._risk_capital(currency)
+        capital, capital_source = self._risk_capital(currency, as_of=at)
+        if capital <= ZERO:
+            features["risk_capital_source"] = capital_source
+            return False, "RISK_CAPITAL_PREVIEW_UNAVAILABLE", None
         step = contract.quantity_step
         if step < 1 or step != step.to_integral_value():
             return False, "FUTURES_INTEGER_CONTRACT_STEP_REQUIRED", None
@@ -3840,7 +3865,10 @@ class PaperBroker:
             features["policy_error"] = f"{type(exc).__name__}:{str(exc)[:240]}"
             return False, "POLICY_CONTEXT_UNAVAILABLE_BINDING", None
 
-        capital, capital_source = self._risk_capital(currency)
+        capital, capital_source = self._risk_capital(currency, as_of=at)
+        if capital <= ZERO:
+            features["risk_capital_source"] = capital_source
+            return False, "RISK_CAPITAL_PREVIEW_UNAVAILABLE", None
         factor, step = D(1), D(1)
         if q.contract is not None:
             spec = q.contract
@@ -4246,6 +4274,16 @@ class PaperBroker:
             if not concurrent_locked.admitted:
                 return False, concurrent_locked.reason, None
             features["concurrent_risk_locked"] = snapshot_dict(concurrent_locked)
+            from rc6_risk_capital_at import locked_limits
+            locked_capital, locked_capital_source = self._risk_capital(currency,
+                as_of=at, connection=c, require_locked=True)
+            features["risk_capital_locked"] = str(locked_capital)
+            features["risk_capital_locked_source"] = locked_capital_source
+            limit_error = locked_limits(locked_capital,
+                candidate_risk=candidate_risk_value, candidate_notional=entry * qty * factor,
+                risk_pct=self.risk_pct, max_position_pct=self.max_position_pct)
+            if limit_error:
+                return False, limit_error, None
             exposure_now = ZERO
             for p in opened:
                 if p['currency'] != currency:
@@ -4256,7 +4294,7 @@ class PaperBroker:
             exposure_now += fund_exposure + self._future_exposure(currency, connection=c, as_of=at)
             if (any(p["symbol"] == q.symbol for p in opened)
                     or entry * qty * factor + cost > self._cash(as_of=at, currency=currency, connection=c, for_execution=True)
-                    or exposure_now + entry * qty * factor > capital * self.max_total_exposure_pct):
+                    or exposure_now + entry * qty * factor > locked_capital * self.max_total_exposure_pct):
                 return False, "Caja, identidad o exposición cambiaron antes de registrar la compra", None
             receipt_error = self._runtime_preopen_error(q, connection=c)
             if receipt_error:
@@ -4332,16 +4370,23 @@ class PaperBroker:
         mark_lineage(features, "entry_fill_committed", self)
         return True, "Todos los portones aprobaron; compra simulada registrada", paper_id
 
-    def _risk_capital(self, currency):
-        """No aumenta riesgo por ganancias; sí reduce tamaño tras drawdown."""
+    def _risk_capital(self, currency, *, as_of=None, connection=None, require_locked=False):
+        """Causal risk cap; a final locked cut never uses a preview receipt."""
+        from rc6_risk_capital_at import capital_at
+        if as_of is None:
+            if require_locked:
+                return ZERO, "RISK_CAPITAL_CLOCK_REQUIRED"
+            as_of = self.clock_fn() if self.clock_fn else datetime.now(timezone.utc)
         initial = self.initial_balances[currency]
+        if connection is not None:
+            return capital_at(connection, currency, initial, as_of,
+                              daily_configured=self.daily_risk is not None, locked=require_locked)
+        if require_locked:
+            return ZERO, "RISK_CAPITAL_LOCKED_DAILY_REQUIRED"
         with closing(self.store.connect()) as c, c:
-            row = c.execute("""SELECT equity FROM paper_equity_by_currency
-              WHERE currency=? ORDER BY id DESC LIMIT 1""", (currency,)).fetchone()
-        if not row:
-            return initial, "INITIAL_NO_EQUITY_SNAPSHOT"
-        equity = max(ZERO, decimal_value(row[0], "equity", nonnegative=True))
-        return min(initial, equity), "LATEST_EQUITY_CAPPED_AT_INITIAL"
+            c.execute("BEGIN")
+            return capital_at(c, currency, initial, as_of,
+                              daily_configured=self.daily_risk is not None)
 
     def _maybe_close(self, q: Quote):
         p = self.store.open_position(q.symbol)
@@ -4362,6 +4407,12 @@ class PaperBroker:
         """
         at = as_of or self.execution_time(q)
         if q.time_error(at, max_age_seconds=self.quote_max_age_seconds):
+            return False
+        # Explicitly retain the bought contract's expiry, not a later quote's
+        # possibly changed terms. A valid pre-expiry exit remains executable.
+        from bq_exit_policy import PaperSessionPolicy
+        expiry_guard = PaperSessionPolicy().option_expiry_error
+        if expiry_guard(p, at):
             return False
         if D(q.bid) <= 0 or D(q.ask) < D(q.bid) or D(q.bid_size) <= 0:
             return False
@@ -4399,6 +4450,8 @@ class PaperBroker:
                 return False
             root = dict(root)
             if any(root[k]!=p[k] for k in ('symbol','asset_class','settlement','currency','market','features_json')):
+                return False
+            if expiry_guard(root, at):
                 return False
             # BONOS/LETRAS/OBLIGACIONES require a separately certified atomic
             # native FI sale ledger. The generic spot writer is not an FI

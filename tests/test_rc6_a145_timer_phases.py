@@ -32,7 +32,7 @@ class StubRunner:
     def __init__(self, market):
         self.market = market
         self.calls = []
-        self.response = "IOL_OBSERVATION_COLLECTION=COMPLETE READY=1 OBSERVED=1\n"
+        self.response = "IOL_OBSERVATION_COLLECTION=COMPLETE QUOTE_REFERENCE=UPDATED FAMILY_REFERENCE=UPDATED READY=1 OBSERVED=1\n"
 
     def __call__(self, command, **kwargs):
         self.calls.append(Path(command[1]).name)
@@ -43,6 +43,8 @@ class StubRunner:
                    "rc6_public_source_capture.py": "rc6_public_sources_latest.json",
                    "rc6_full_universe_evidence.py": "rc6_instrument_evidence_latest.json"}
         (self.market / outputs[self.calls[-1]]).write_text("{}")
+        if self.calls[-1] == "rc6_iol_observation_collect.py" and self.response.startswith("IOL_OBSERVATION_COLLECTION=COMPLETE"):
+            (self.market / "iol_family_reference_latest.json").write_text("{}")
         return SimpleNamespace(returncode=0, stdout=self.response)
 
 

@@ -310,8 +310,9 @@ def test_slow_iol_completion_does_not_start_a_new_public_sweep(tmp_path, monkeyp
         started.append(name)
         if name == "rc6_iol_observation_collect.py":
             (tmp_path / "iol_observation_latest.json").write_text("{}")
+            (tmp_path / "iol_family_reference_latest.json").write_text("{}")
             now[0] = at(day, 17)
-            return SimpleNamespace(returncode=0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE CALLS=NO_VERIFICADO")
+            return SimpleNamespace(returncode=0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE QUOTE_REFERENCE=UPDATED FAMILY_REFERENCE=UPDATED CALLS=NO_VERIFICADO")
         assert name == "rc6_full_universe_evidence.py"  # local projection from available files
         (tmp_path / "rc6_instrument_evidence_latest.json").write_text("{}")
         return SimpleNamespace(returncode=0, stdout="")

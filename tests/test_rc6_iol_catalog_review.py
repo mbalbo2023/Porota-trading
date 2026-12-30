@@ -229,7 +229,7 @@ def test_installed_rotation_preserves_exit_cash_and_batch_limit(
     monkeypatch.setattr(collector, "IOLGatewayReferenceClient", lambda *a, **k: client)
     monkeypatch.setattr(collector, "_evidence_universe_with_source", lambda: (keys, "ALL_AUDITABLE_CATALOG"))
     monkeypatch.setattr(collector, "_rotation", lambda *a: (keys, 0, state))
-    monkeypatch.setattr(collector, "_collect_family_references", lambda *a, **k: calls.append("family"))
+    monkeypatch.setattr(collector, "_collect_family_references", lambda *a, **k: calls.append("family") or "UPDATED")
     monkeypatch.setattr(collector.family_reference, "cash_reference_priority", lambda **k: cash_priority)
     monkeypatch.setattr(collector, "run_batch", lambda batch, *a, **k: calls.extend(batch))
     monkeypatch.setattr(collector, "_publish_progress", lambda *a: {})
