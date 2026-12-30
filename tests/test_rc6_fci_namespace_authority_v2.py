@@ -16,8 +16,15 @@ def test_exact_current_and_two_immutable_predecessor_rows():
     assert a.digest_row(f)==a.FCI_PIN and a.digest_row(s)==a.SCHEDULE_PIN
     assert r["prior_fixture_sha256"]==a.PRIOR_FIXTURES
     assert r["prior_failed_diagnostic"]==a.PREVIOUS_FAILURE
-    a.verify_sources(ROOT,m,r,yaml_load=guard._yaml)
-    assert guard.verify(ROOT)["catalog_size"]==18
+    # The old row remains authoritative for spent-source bytes only; the new
+    # source carries an explicit transition, verified independently below.
+    with pytest.raises(a.Hold):a.verify_sources(ROOT,m,r,yaml_load=guard._yaml)
+    names,_=guard.a386_custody.catalog_extensions(ROOT,m,expected_revision_sha256=guard.A386_CUSTODY_REVISION_SHA256,
+        expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,
+        expected_broad_revision_sha256=guard.CURRENT_METADATA_BROAD_REVISION_SHA256,
+        managed_stage=True,yaml_load=guard._yaml)
+    assert names=={a.previous.FILENAME,a.FILENAME}
+    assert guard.verify(ROOT)["catalog_size"]==19
 
 @pytest.mark.parametrize("key,value",[
     ("role","RELEASE"),("source_stage","SOURCE_BRIDGE_HOLD"),("workflow",a.previous.WORKFLOW),

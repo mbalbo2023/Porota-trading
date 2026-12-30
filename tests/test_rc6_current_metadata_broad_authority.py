@@ -1,5 +1,8 @@
 """Exact distinct broader metadata authority with immutable original evidence."""
 from copy import deepcopy
+import base64
+import hashlib
+import zlib
 import json
 from pathlib import Path
 from unittest.mock import Mock
@@ -14,6 +17,31 @@ def validate(m,pin=None):
     return a.validate_row(m,expected_revision_sha256=pin or a.digest_row(m[a.REVISION]),
         expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,managed_stage=True)
 
+def restore_exact_spent_source(root,directory,manifest):
+    """Recover the original reviewed source bytes; keep spent-role tests real."""
+    pins=guard.a386_custody.predecessor_pins(manifest,expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,
+        expected_broad_revision_sha256=guard.CURRENT_METADATA_BROAD_REVISION_SHA256,managed_stage=True)
+    path=root/"tests/fixtures/rc6_fci_promote6_exact_predecessor.json"
+    packed=path.read_bytes();assert len(packed)<=128*1024
+    fixture=json.loads(packed)
+    assert set(fixture)=={"schema","source_sha","files"} and fixture["schema"]=="rc6.fci-promote6-exact-predecessor.v1"
+    assert fixture["source_sha"]=="59b30ab6082572754882f93b1752a8ae1652e94d"
+    assert set(fixture["files"])==guard.a386_custody.TRANSITION
+    for name,digest in pins.items():
+        if name in fixture["files"]:
+            row=fixture["files"][name]
+            assert set(row)=={"bytes","sha256","zlib_base64"} and row["sha256"]==digest
+            assert type(row["bytes"]) is int and 0<row["bytes"]<=256*1024
+            inflater=zlib.decompressobj()
+            raw=inflater.decompress(base64.b64decode(row["zlib_base64"],validate=True),row["bytes"]+1)
+            assert inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail and len(raw)==row["bytes"]
+        else:
+            raw=(root/name).read_bytes()
+        assert hashlib.sha256(raw).hexdigest()==digest
+        dest=directory/name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(raw)
+    return directory
+
+
 def test_exact_broad_scope_both_unmerged_successors_preserve_prior_rows_and_18_catalog():
     m=manifest();r=validate(m,guard.CURRENT_METADATA_BROAD_REVISION_SHA256)
     assert r["historical_retired_declaration"]==a.HISTORY
@@ -21,9 +49,14 @@ def test_exact_broad_scope_both_unmerged_successors_preserve_prior_rows_and_18_c
     assert a.v2.digest_row(m[a.v2.REVISION])==guard.FCI_NAMESPACE_V2_REVISION_SHA256
     old,schedule=a.v2.predecessor_rows(m)
     assert a.digest_row(old)==a.v2.FCI_PIN and a.digest_row(schedule)==a.v2.SCHEDULE_PIN
-    a.verify_sources(ROOT,m,r,expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,yaml_load=guard._yaml)
+    with pytest.raises(a.Hold):a.verify_sources(ROOT,m,r,expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,yaml_load=guard._yaml)
+    _,names=guard.a386_custody.catalog_extensions(ROOT,m,expected_revision_sha256=guard.A386_CUSTODY_REVISION_SHA256,
+        expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,
+        expected_broad_revision_sha256=guard.CURRENT_METADATA_BROAD_REVISION_SHA256,
+        managed_stage=True,yaml_load=guard._yaml)
+    assert names=={a.FILENAME}
     result=guard.verify(ROOT)
-    assert result["catalog_size"]==18 and result["release_admission"] is False and result["runtime"]=="NO_VERIFICADO"
+    assert result["catalog_size"]==19 and result["release_admission"] is False and result["runtime"]=="NO_VERIFICADO"
 
 def test_re_pinned_broad_row_cannot_widen_or_rewrite_predecessors():
     for mutate in (
@@ -87,7 +120,7 @@ def test_distinct_new_workflow_identity_does_not_accept_fci_or_replay():
     ("2026-12-30T15:00:00.1Z","2026-12-30T15:00:00.123456Z",
      "2026-12-30T15:00:00.100000Z","2026-12-30T15:00:00.123456Z"),
 ])
-def test_broad_rest_lease_proof_roundtrip_to_real_host_context(monkeypatch,created,started,canonical_created,canonical_started):
+def test_broad_rest_lease_proof_roundtrip_to_real_host_context(monkeypatch,tmp_path,created,started,canonical_created,canonical_started):
     source,tree,run,wid="a"*40,"b"*40,123,456
     row={"id":run,"workflow_id":wid,"run_number":1,"run_attempt":1,"head_sha":source,
          "head_branch":"main","event":"workflow_dispatch","name":a.NAME,"path":a.WORKFLOW,
@@ -102,7 +135,8 @@ def test_broad_rest_lease_proof_roundtrip_to_real_host_context(monkeypatch,creat
     client=Mock();client.get_json.side_effect=lambda path:deepcopy(rows[path])
     # Synthetic REST and historical binding only. Lease producer, proof builder,
     # source verification, strict timestamp parser and host-context consumer are real.
-    monkeypatch.setattr(a,"context",lambda repo,phase:(ROOT,source,tree,run))
+    # The spent authority may validate only the immutable predecessor source, never current successor bytes.
+    monkeypatch.setattr(a,"context",lambda repo,phase:(repo,source,tree,run))
     monkeypatch.setattr(a.managed,"_main",lambda *args:None)
     monkeypatch.setattr(a.managed,"_workflow",lambda *args:wid)
     monkeypatch.setattr(a.v2,"authenticate_previous_failure",lambda *args:deepcopy(a.v2.PREVIOUS_FAILURE))
@@ -112,7 +146,8 @@ def test_broad_rest_lease_proof_roundtrip_to_real_host_context(monkeypatch,creat
         monkeypatch.delenv(name,raising=False);monkeypatch.delenv(pair,raising=False)
     monkeypatch.delenv("GITHUB_TOKEN",raising=False)
     m=manifest();authority_row=validate(m,guard.CURRENT_METADATA_BROAD_REVISION_SHA256)
-    kwargs=dict(client=client,control_repository=ROOT,historical_repository=ROOT,manifest=m,
+    spent=restore_exact_spent_source(ROOT,tmp_path,m)
+    kwargs=dict(client=client,control_repository=spent,historical_repository=spent,manifest=m,
                 expected_revision_sha256=guard.CURRENT_METADATA_BROAD_REVISION_SHA256,
                 expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,yaml_load=guard._yaml)
     admitted,got=a.authenticate(phase="admit",**kwargs)
@@ -121,7 +156,7 @@ def test_broad_rest_lease_proof_roundtrip_to_real_host_context(monkeypatch,creat
     assert a.digest_row(admitted)==a.digest_row(refreshed)
     proof=json.loads(json.dumps(refreshed,sort_keys=True,separators=(",",":")))
     # The pre-fix producer fails here before actual SSH/credentials are acquired.
-    a.verify_host_context(ROOT,authority_row,expected,proof)
+    a.verify_host_context(spent,authority_row,expected,proof)
     assert proof["lease"]["created_at"]==canonical_created
     assert proof["lease"]["run_started_at"]==canonical_started
     for mutate in (
@@ -135,7 +170,7 @@ def test_broad_rest_lease_proof_roundtrip_to_real_host_context(monkeypatch,creat
         lambda p:p.update(mutation_authority=True),
     ):
         bad=deepcopy(proof);mutate(bad)
-        with pytest.raises(ValueError):a.verify_host_context(ROOT,authority_row,expected,bad)
+        with pytest.raises(ValueError):a.verify_host_context(spent,authority_row,expected,bad)
     # Producer still rejects malformed and reversed source timestamps.
     for key,val in (("created_at","2026-12-30T15:00:00+00:00"),
                     ("run_started_at","2026-12-29T15:00:00Z")):

@@ -491,14 +491,14 @@
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 8,
-      "declared_selector_sha256": "403c35e015497cf8ca32c18de6174afa65954a050776008a514cf4a296b87710",
+      "declared_selector_count": 15,
+      "declared_selector_sha256": "ee826f82696081c6d2905c0e2804e909588560fb6772115632eb71879b484784",
       "historical_exact_nodes": [
         "tests/test_rc6_a386_schedule_canary.py::ScheduleCanaryTest::test_workflow_is_isolated_and_safe"
       ],
       "path": "tests/test_rc6_a386_schedule_canary.py",
-      "source_blob": "d5d1ccb853db82cd5c5b34ac4a82770b3a60ece2",
-      "source_sha256": "203824b4d62b3c014fbc287a96f1b95308cc802a8e7c0f5da090e5047d5c4151",
+      "source_blob": "8e271a2579d2434f55b2632685b87b3c361a927e",
+      "source_sha256": "88352ea4a7e663f99c21f4928de63f9119cab85b5e5ced8ffd8d705aeea2da15",
       "whole_historical": false
     },
     {
@@ -1030,11 +1030,11 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 51,
-      "declared_selector_sha256": "988ce8a5489fd34fbffa048fbe6e748d33dacb43523cb61fd79b982d50168e2c",
+      "declared_selector_sha256": "d96b4aee8b3d0c9ebfb71d6ba81315cd1d9e5bd3a72dd36dec351b5060016450",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "e964688ec977229a040e63390dd5e53ae3228229",
-      "source_sha256": "bc110add99d584d4bbb294b22989522903ed97e1c93f846642773ebaf262f11b",
+      "source_blob": "80b76182a70e9872cb20e64ffa00f8343f1f81a7",
+      "source_sha256": "cb4d3edd4d817f99f4c33e641e3727d7eb0f0476aad01e46cb1288eb23a4b579",
       "whole_historical": false
     },
     {
@@ -1351,11 +1351,11 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 97,
-      "declared_selector_sha256": "30d157c5b912846f0d3b8d4c7c1613db451628dd972858d8d109b414317afd02",
+      "declared_selector_sha256": "d09c6e15b048e8a3b4c48e6a9814533ce635a0737c62e14f0732236c116849f6",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "83f034502f497a7558c4490ecadfef8ce3382c78",
-      "source_sha256": "d828eb4ce7020c40ee13b332134a3d15b6ac194136745c205a1bcfdf32f67541",
+      "source_blob": "fa297bb945566c24ac41a887408a93739b8e5301",
+      "source_sha256": "c4321284e222082743628820e5305b88bb6625f66ddb1e72cee2fd6637e0c435",
       "whole_historical": false
     },
     {

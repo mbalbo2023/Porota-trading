@@ -439,12 +439,21 @@ from scripts import rc6_current_metadata_broad_authority as current_metadata_bro
 CURRENT_METADATA_BROAD_REVISION = "github_managed_exact_broad_current_metadata_diagnostic_20261230"
 CURRENT_METADATA_BROAD_REVISION_SHA256 = "9aa4b406e9b069150c9615f6f34a1ddaf75ad51e6587747dc84a41efd2ae0979"
 CURRENT_METADATA_BROAD_WORKFLOW = "rc6-current-metadata-broad-diagnostic.yml"
+from scripts import rc6_fci_promote6_namespace_authority as fci_promote6_namespace_authority
+FCI_PROMOTE6_NAMESPACE_REVISION = 'github_managed_exact_fci_promote6_namespace_diagnostic_20261230'
+FCI_PROMOTE6_NAMESPACE_REVISION_SHA256 = 'edd1155149226b11d5fd142c6125a25087b95f72d4af6e51ded704be7d71773b'
+FCI_PROMOTE6_NAMESPACE_WORKFLOW = 'rc6-fci-promote6-namespace-diagnostic.yml'
+from scripts import rc6_a386_source_custody_successor as a386_custody
+A386_CUSTODY_REVISION = a386_custody.REVISION
+A386_CUSTODY_REVISION_SHA256 = "0e142d4b65900de20aabc12dacba2ff5abcfb1696f67c6947e0448ebefcb59c9"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)
     | set(fci_namespace_authority_v2.NEW_PATHS)
     | set(fci_namespace_authority_v2.PRIOR_FIXTURES)
     | set(current_metadata_broad_authority.NEW_PATHS)
+    | set(fci_promote6_namespace_authority.NEW_PATHS)
+    | set(a386_custody.NEW_PINS)
     | {fci_namespace_authority_v2.PLAN}))
 
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
@@ -1518,7 +1527,15 @@ def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
     row=_fci_namespace_v2_row(manifest,managed=managed)
     if row is None:return pins
     try:
-        return fci_namespace_authority_v2.effective_fixture_pins(pins,row)
+        pins = fci_namespace_authority_v2.effective_fixture_pins(pins,row)
+        if A386_CUSTODY_REVISION in manifest:
+            successor, _ = a386_custody.validate_row(
+                manifest, expected_revision_sha256=A386_CUSTODY_REVISION_SHA256,
+                expected_v2_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,
+                expected_broad_revision_sha256=CURRENT_METADATA_BROAD_REVISION_SHA256,
+                managed_stage=managed)
+            pins = a386_custody.effective_pins(pins, successor)
+        return pins
     except (ValueError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
 
@@ -2132,29 +2149,46 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
     require(not set(ATTESTED_KEY_CATALOG) & (set(current) | set(catalog) | set(manifest["operating_workflows"])),
             "ATTESTED_KEY_SUCCESSOR_INVALID")
     preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed)
+    if A386_CUSTODY_REVISION in manifest:
+        try:
+            fci_names, broad_names = a386_custody.catalog_extensions(
+                root, manifest, expected_revision_sha256=A386_CUSTODY_REVISION_SHA256,
+                expected_v2_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,
+                expected_broad_revision_sha256=CURRENT_METADATA_BROAD_REVISION_SHA256,
+                managed_stage=managed, yaml_load=_yaml)
+        except (ValueError,OSError,TypeError,KeyError):
+            raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_A386_CUSTODY_DENIED") from None
+    else:
+        try:
+            v2_row=_fci_namespace_v2_row(manifest,managed=managed)
+            if v2_row is not None:
+                # Both immutable predecessor rows and both exact source workflows
+                # are checked by the successor; only four enumerated fixture pins
+                # transition. Historical FCI source bytes remain pinned.
+                fci_names={FCI_NAMESPACE_WORKFLOW} | fci_namespace_authority_v2.catalog_extension(
+                    root,manifest,expected_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,
+                    managed_stage=managed,yaml_load=_yaml)
+            else:
+                fci_names = fci_namespace_authority.catalog_extension(root,manifest,
+                    expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
+                fci_names |= fci_namespace_authority_v2.catalog_extension(root,manifest,
+                    expected_revision_sha256=None,managed_stage=managed,yaml_load=_yaml)
+        except (fci_namespace_authority.Hold,OSError,ValueError,TypeError,KeyError):
+            raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
+        try:
+            broad_names = current_metadata_broad_authority.catalog_extension(
+                root,manifest,expected_revision_sha256=CURRENT_METADATA_BROAD_REVISION_SHA256,
+                expected_v2_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
+        except (ValueError,OSError,TypeError,KeyError):
+            raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_CURRENT_METADATA_BROAD_DENIED") from None
     try:
-        v2_row=_fci_namespace_v2_row(manifest,managed=managed)
-        if v2_row is not None:
-            # Both immutable predecessor rows and both exact source workflows
-            # are checked by the successor; only four enumerated fixture pins
-            # transition. Historical FCI source bytes remain pinned.
-            fci_names={FCI_NAMESPACE_WORKFLOW} | fci_namespace_authority_v2.catalog_extension(
-                root,manifest,expected_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,
-                managed_stage=managed,yaml_load=_yaml)
-        else:
-            fci_names = fci_namespace_authority.catalog_extension(root,manifest,
-                expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
-            fci_names |= fci_namespace_authority_v2.catalog_extension(root,manifest,
-                expected_revision_sha256=None,managed_stage=managed,yaml_load=_yaml)
-    except (fci_namespace_authority.Hold,OSError,ValueError,TypeError,KeyError):
-        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
-    try:
-        broad_names = current_metadata_broad_authority.catalog_extension(
-            root,manifest,expected_revision_sha256=CURRENT_METADATA_BROAD_REVISION_SHA256,
+        promote6_names=fci_promote6_namespace_authority.catalog_extension(
+            root,manifest,expected_revision_sha256=FCI_PROMOTE6_NAMESPACE_REVISION_SHA256,
+            expected_broad_revision_sha256=CURRENT_METADATA_BROAD_REVISION_SHA256,
             expected_v2_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
     except (ValueError,OSError,TypeError,KeyError):
-        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_CURRENT_METADATA_BROAD_DENIED") from None
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names | broad_names,
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_PROMOTE6_NAMESPACE_DENIED") from None
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names | broad_names | promote6_names,
             "CATALOG_EXACT_MISMATCH")
     _attested_key_workflow_contract(root)
     attested_pins = dict(attested["files_sha256"])

@@ -395,7 +395,12 @@ def main():
     print(json.dumps(result,sort_keys=True))
     # BACKLOG means a committed bounded batch with durable cursor. The existing
     # timer drains the next batch; blocked/deferred/corrupt remain failures.
-    return 0 if result['state'] in {'NOT_DUE','LOCAL_EOD_READY','BACKLOG'} else 2
+    # A completed local copy cannot certify a failed independent native IOL
+    # retrieval. Preserve its exact reason in the receipt and exit nonzero;
+    # scheduled deferrals and a genuinely empty operating cohort are not
+    # inferred to be errors. The same timer owns the next bounded attempt.
+    native_failed = result.get('iol_native_eod', {}).get('reason') == 'IOL_EOD_COLLECTION_FAILED'
+    return 0 if result['state'] in {'NOT_DUE','LOCAL_EOD_READY','BACKLOG'} and not native_failed else 2
 
 
 if __name__=='__main__':

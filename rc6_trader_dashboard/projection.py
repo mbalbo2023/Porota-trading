@@ -769,35 +769,48 @@ class Projection:
                 return Page("financial_instrument_catalog", reason="EXACT_IDENTITY_REQUIRED")
             where.extend(f"c.{column}=?" for column in CATALOG_KEY)
             params.extend(values)
-        readiness = {"RUNTIME_READY": "CATALOG_ELIGIBLE", "NO_READY": "CATALOG_BLOCKED"}.get(
+        readiness = {"RUNTIME_READY": "CATALOG_ELIGIBLE"}.get(
             self.filters.get("state"), self.filters.get("state"))
         exact_join = " AND ".join(f"r.{c}=c.{c}" for c in CATALOG_KEY)
-        ready_expression = "r.can_simulate=1 AND upper(r.status)='AVAILABLE'"
-        if readiness in {"CATALOG_ELIGIBLE", "CATALOG_BLOCKED"}:
-            where.append(("" if readiness == "CATALOG_ELIGIBLE" else "NOT ") +
-                         f"EXISTS(SELECT 1 FROM candidate_identity_v2 r WHERE {exact_join} AND {ready_expression})"
-                         if has_ready else "0" if readiness == "CATALOG_ELIGIBLE" else "1")
+        # Both the count/filter and the visible row must use the same
+        # classification. One ready row among duplicate identities is not
+        # eligible; missing candidates are pending, not a recorded impediment.
+        ready_expression = ("typeof(r.can_simulate) IN ('integer','real') "
+                            "AND r.can_simulate=1 AND upper(r.status)='AVAILABLE'")
+        state_expression = (
+            "CASE WHEN COUNT(*)=0 THEN 'CATALOG_PENDING' "
+            "WHEN COUNT(*)>1 THEN 'CATALOG_AMBIGUOUS' "
+            f"WHEN MAX(CASE WHEN {ready_expression} THEN 1 ELSE 0 END)=1 "
+            "THEN 'CATALOG_ELIGIBLE' ELSE 'CATALOG_BLOCKED' END"
+        )
+        if readiness in {"CATALOG_ELIGIBLE", "CATALOG_BLOCKED", "CATALOG_PENDING",
+                         "CATALOG_AMBIGUOUS", "NO_READY"}:
+            state_sql = (f"(SELECT {state_expression} FROM candidate_identity_v2 r WHERE {exact_join})"
+                         if has_ready else "'CATALOG_PENDING'")
+            where.append(state_sql + ("<>?" if readiness == "NO_READY" else "=?"))
+            params.append("CATALOG_ELIGIBLE" if readiness == "NO_READY" else readiness)
         clause = " WHERE " + " AND ".join(where) if where else ""
         errors = len(s.errors)
         count = s.query("SELECT COUNT(*) n FROM financial_instrument_catalog c" + clause, params)
         page_sql = f"SELECT {s.select('financial_instrument_catalog','c')} FROM financial_instrument_catalog c{clause} ORDER BY c.ticker,c.instrument_type,c.market,c.currency,c.settlement LIMIT ? OFFSET ?"
         rows = s.query(page_sql, (*params, min(10, limit), self.offset))
-        # At most ten exact keys are joined in one query, never ticker alone.
-        duplicates = set()
+        # Aggregate the at-most-ten exact identities in SQLite. A row LIMIT
+        # on raw candidates can hide duplicate identities or starve a valid
+        # key later in the page. Grouping bounds returned rows without
+        # truncating evidence. Do not expose an arbitrary duplicate's detail.
         predicate = " OR ".join("(" + " AND ".join(f"{c}=?" for c in CATALOG_KEY) + ")" for _ in rows)
         args = tuple(r[c] for r in rows for c in CATALOG_KEY)
+        mapping = {}
         if rows and has_ready:
-            candidates = s.query(f"SELECT {s.select('candidate_identity_v2')} FROM candidate_identity_v2 WHERE {predicate} LIMIT 20", args)
-            mapping = {}
-            for candidate in candidates:
-                exact_key = tuple(candidate[c] for c in CATALOG_KEY)
-                if exact_key in mapping:
-                    duplicates.add(exact_key)
-                mapping[exact_key] = candidate
-            for ambiguous in duplicates:
-                mapping.pop(ambiguous)
-        else:
-            mapping = {}
+            keys = ",".join(CATALOG_KEY)
+            candidates = s.query(
+                f"SELECT {keys},{state_expression} catalog_state,"
+                f"CASE WHEN COUNT(*)=1 THEN MAX(CASE WHEN length(CAST(detail AS BLOB))<={JSON_LIMIT} "
+                "THEN detail END) END detail,"
+                "CASE WHEN COUNT(*)=1 THEN MAX(status) END status,"
+                "CASE WHEN COUNT(*)=1 THEN MAX(checked_at) END checked_at "
+                f"FROM candidate_identity_v2 r WHERE {predicate} GROUP BY {keys}", args)
+            mapping = {tuple(candidate[c] for c in CATALOG_KEY): candidate for candidate in candidates}
         if len(s.errors) != errors:
             return Page("financial_instrument_catalog + candidate_identity_v2", reason="CATALOG_READ_ERROR")
         catalog_receipts = (self.iol_catalog_receipts(predicate, args)
@@ -812,15 +825,14 @@ class Projection:
         for row in rows:
             identity = tuple(row[c] for c in CATALOG_KEY)
             candidate = mapping.get(identity, {})
-            if not candidate:
-                catalog_state = "CATALOG_AMBIGUOUS" if identity in duplicates else "CATALOG_PENDING"
-                readiness_reason = ("La identidad tiene más de un candidato." if identity in duplicates else
-                                    "Falta publicar la evaluación de catálogo de esta variante.")
-            elif candidate.get("can_simulate") == 1 and str(candidate.get("status")).upper() == "AVAILABLE":
-                catalog_state = "CATALOG_ELIGIBLE"
+            catalog_state = candidate.get("catalog_state", "CATALOG_PENDING")
+            if catalog_state == "CATALOG_AMBIGUOUS":
+                readiness_reason = "La identidad tiene más de un candidato."
+            elif catalog_state == "CATALOG_PENDING":
+                readiness_reason = "Falta publicar la evaluación de catálogo de esta variante."
+            elif catalog_state == "CATALOG_ELIGIBLE":
                 readiness_reason = candidate.get("detail") or "Candidato disponible para simulación."
             else:
-                catalog_state = "CATALOG_BLOCKED"
                 readiness_reason = candidate.get("detail") or str(candidate.get("status") or "Evaluación pendiente.")
             metadata = contract_labels(validated_metrics(json_object(row.pop("metadata_json", None)), self.now))
             row.update(family=row["instrument_type"], symbol=row["ticker"],

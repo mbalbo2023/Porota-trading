@@ -470,6 +470,18 @@ def _native_locked_decision(broker, db, source, at):
     if db.execute("SELECT 1 FROM paper_family_lifecycle WHERE family='FCI' AND instrument=? AND state<>'REDEEMED'",
                   (symbol,)).fetchone():
         raise ValueError("FCI_OUTSTANDING_LIFECYCLE")
+    # Route exclusion is necessary under the same ledger lock as the debit:
+    # a native SYMBOL check alone is not an attested-portfolio check. Missing
+    # or ambiguous opening evidence cannot prove an active lot is native.
+    if db.execute("""SELECT 1 FROM paper_family_lifecycle l WHERE l.family='FCI'
+      AND l.state<>'REDEEMED' AND (
+        (SELECT COUNT(*) FROM paper_family_lifecycle_events e
+         WHERE e.lifecycle_id=l.lifecycle_id AND e.to_state='SUBSCRIBE_REQUESTED')<>1
+        OR NOT EXISTS (SELECT 1 FROM paper_family_lifecycle_events e
+         WHERE e.lifecycle_id=l.lifecycle_id AND e.to_state='SUBSCRIBE_REQUESTED'
+           AND json_extract(e.detail_json,'$.fci_entry_v1.schema')=?))
+      LIMIT 1""", (NATIVE_SCHEMA,)).fetchone():
+        raise ValueError("FCI_ATTESTED_OUTSTANDING_LIFECYCLE")
     # The source and the PAPER policy have different authority. Do not write
     # fictional broker minima, official cutoffs or legal class evidence.
     terms = PaperFundTerms(symbol, "FCI", "ARS", "BCBA", "INMEDIATA", "IOL_NATIVE_SYMBOL_PAPER_V2",
@@ -852,7 +864,7 @@ def pending_native_observation(lifecycle, at, ref):
     return result
 
 
-def _native_tick(store, at, ref, report):
+def _native_tick(store, at, ref, report, *, allow_new_entries=True):
     from rc6_paper_family_lifecycle import FamilyPaperExecutor
     executor = FamilyPaperExecutor(store)
     assets = ref.get("fci_asset_references", {})
@@ -872,8 +884,9 @@ def _native_tick(store, at, ref, report):
                       if isinstance(key, str) and re.fullmatch(r"[A-Z0-9._-]{1,40}", key)
                       and (not isinstance(asset, dict) or asset.get("currency") in (None, "ARS"))}
     symbols = sorted(active_symbols) + sorted(candidates - active_symbols)
+    selected_symbols = symbols[:64] if allow_new_entries else sorted(active_symbols)[:64]
     results = []
-    for symbol in symbols[:64]:
+    for symbol in selected_symbols:
         item = {"symbol": symbol, "state": "HOLD", "real_routes_used": []}
         # Display first-receipt and valuation clocks separately from poll time.
         # A bad symbol loses its own diagnostics, not the rest of the cohort.
@@ -921,6 +934,10 @@ def _native_tick(store, at, ref, report):
                         item.update(_native_redemption_schedule(lifecycle["detail_json"], requested_at))
             elif any(row["lifecycle_id"] == key for row in native):
                 item.update(state="REDEEMED", lifecycle_id=key, code="FCI_SESSION_ALREADY_COMPLETED")
+            elif not allow_new_entries:
+                # No new debit can result from a continuity-only tick even
+                # if the active set changed or became inconsistent.
+                raise ValueError("FCI_NATIVE_CONTINUITY_ONLY")
             else:
                 result = executor.subscribe_current_fund(native_symbol=symbol)
                 item.update(state=result["state"], lifecycle_id=key, code="FCI_PAPER_SUBSCRIPTION_RECORDED")
@@ -947,12 +964,62 @@ def _native_tick(store, at, ref, report):
                 item["obligation_nav"] = "UNVERIFIED"
         results.append(item)
     report.update(instrument_results=results, paper_policy=NATIVE_PAPER_POLICY["schema"], mandated_classes=0,
-                  unevaluated_instruments=max(0, len(symbols) - 64))
+                  unevaluated_instruments=max(0, len(symbols) - len(results)))
     successes = [item for item in results if item["state"] != "HOLD"]
     if successes:
         report.update({k: v for k, v in successes[0].items() if k != "code"})
         return successes[0]["code"]
     return results[0]["code"] if results else "FCI_NATIVE_INVENTORY_EMPTY"
+
+
+def _typed_tick_hold(exc):
+    code = str(exc).split(" ", 1)[0]
+    return (code if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", code)
+            else "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID")
+
+
+def _reference_for_tick(store, report):
+    ref, _, _ = _reference(store)
+    assets = ref.get("fci_asset_references")
+    if not isinstance(assets, dict):
+        raise ValueError("FCI_NATIVE_INVENTORY_INVALID")
+    report["native_symbols"] = len(assets)
+    report["native_ars"] = sum(isinstance(row, dict) and row.get("currency") == "ARS" for row in assets.values())
+    return ref
+
+
+def _mixed_tick(store, at, report, attested_rows):
+    """Existing mixed routes: isolate their mandatory settlement work, no debit.
+
+    A bad/missing attested batch is never authority to abandon a native
+    obligation. Nor can a native success mask an attested HOLD.
+    """
+    attested = {"state": "HOLD", "code": "FCI_AMBIGUOUS_ACTIVE_LIFECYCLE"}
+    if len(attested_rows) == 1:
+        opening = attested_rows[0]
+        attested.update(symbol=opening["instrument"], lifecycle_id=opening["lifecycle_id"],
+                        lifecycle_state=opening["state"])
+        try:
+            state = _advance(store, opening)
+            if state == opening["state"]:
+                raise ValueError(SETTLEMENT_RECEIPT_REQUIRED)
+            attested.update(state=state, code="FCI_ATTESTED_SETTLEMENT")
+        except Exception as exc:
+            attested["code"] = _typed_tick_hold(exc)
+    report["native_entry_hold"] = "FCI_MIXED_ACTIVE_LIFECYCLES"
+    try:
+        ref = _reference_for_tick(store, report)
+        native_code = _native_tick(store, at, ref, report, allow_new_entries=False)
+    except Exception as exc:
+        native_code = _typed_tick_hold(exc)
+    # Preserve the existing per-symbol native receipts. The aggregate is
+    # always HOLD for this mixed-cut observation, including both successes.
+    # The next independent tick can use normal entry gates on a clean book.
+    # No active mandate was inspected; a native sub-report's default zero
+    # would misrepresent its current availability during mixed continuity.
+    report.pop("mandated_classes", None)
+    report.update(state="HOLD", attested_result=attested, native_continuity_code=native_code)
+    return "FCI_MIXED_LIFECYCLE_CONTINUITY_HOLD"
 
 
 def _tick(store, at, report):
@@ -964,12 +1031,20 @@ def _tick(store, at, report):
           WHERE l.family='FCI' AND l.lifecycle_id GLOB ? AND e.to_state='SUBSCRIBE_REQUESTED'
             AND json_extract(e.detail_json,'$.fci_entry_v1.schema') IS NOT ?
             AND (l.state<>'REDEEMED' OR l.lifecycle_id=?) LIMIT 2""", (PREFIX + "*", NATIVE_SCHEMA, key)).fetchall()
+        native_active = bool(db.execute("""SELECT 1
+            FROM paper_family_lifecycle l JOIN paper_family_lifecycle_events e USING(lifecycle_id)
+            WHERE l.family='FCI' AND e.to_state='SUBSCRIBE_REQUESTED'
+              AND json_extract(e.detail_json,'$.fci_entry_v1.schema')=?
+              AND l.state<>'REDEEMED' LIMIT 1""", (NATIVE_SCHEMA,)).fetchone())
+    if native_active and active and (len(active) > 1 or active[0]["state"] != "REDEEMED"):
+        return _mixed_tick(store, at, report, active)
     if len(active) > 1:
         raise ValueError("FCI_AMBIGUOUS_ACTIVE_LIFECYCLE")
-    if active:
+    completed_attested = bool(active and active[0]["state"] == "REDEEMED")
+    if active and not (completed_attested and native_active):
         opening = active[0]
         report.update(symbol=opening["instrument"], lifecycle_id=opening["lifecycle_id"], state=opening["state"])
-        if opening["state"] == "REDEEMED":
+        if completed_attested:
             return "FCI_SESSION_ALREADY_COMPLETED"
         # Settlement never depends on a new preopen or a new class mandate.
         state = _advance(store, opening)
@@ -977,19 +1052,31 @@ def _tick(store, at, report):
             raise ValueError(SETTLEMENT_RECEIPT_REQUIRED)
         report["state"] = state
         return "FCI_ATTESTED_SETTLEMENT"
-    ref, _, _ = _reference(store)
-    assets = ref.get("fci_asset_references")
-    if not isinstance(assets, dict):
-        raise ValueError("FCI_NATIVE_INVENTORY_INVALID")
-    report["native_symbols"] = len(assets)
-    report["native_ars"] = sum(isinstance(row, dict) and row.get("currency") == "ARS" for row in assets.values())
+    ref = _reference_for_tick(store, report)
     from rc6_paper_family_lifecycle import _fund_market_error
+
+    def native_continuity(reason, *, mandate_present=False):
+        # An entry-route change is not authority to abandon outstanding
+        # native subscriptions/redemptions. Continue their independently
+        # validated lifecycle; no replacement subscription is permitted.
+        report["native_entry_hold"] = reason
+        code = _native_tick(store, at, ref, report, allow_new_entries=False)
+        if mandate_present:
+            report["mandated_classes"] = 1
+        return code
+
+    if completed_attested and native_active:
+        return native_continuity("FCI_ATTESTED_SESSION_ALREADY_COMPLETED")
     try:
         mandate = _authority()
     except ValueError as exc:
         if str(exc) == "FCI_AUTHENTICATED_CHANNEL_AND_CLASS_MISSING":
             return _native_tick(store, at, ref, report)
+        if native_active:
+            return native_continuity("FCI_ENTRY_AUTHORITY_UNTRUSTED")
         raise ValueError(_fund_market_error(at) or str(exc)) from None
+    if native_active:
+        return native_continuity("FCI_ATTESTED_MANDATE_PRESENT", mandate_present=True)
     report["mandated_classes"] = 1
     if reason := _fund_market_error(at):
         raise ValueError(reason)
@@ -1010,9 +1097,7 @@ def run_tick(store, at):
     try:
         report["code"] = _tick(store, at, report)
     except Exception as exc:
-        code = str(exc).split(" ", 1)[0]
-        report["code"] = (code if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", code)
-                          else "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID")
+        report["code"] = _typed_tick_hold(exc)
     try:
         raw = json.dumps(report, separators=(",", ":"))
         # Prefer the compact legacy form for a duplicate success over losing

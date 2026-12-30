@@ -394,6 +394,8 @@ def dashboard_json(token: str = Query(default=""), days: int = Query(default=14,
     """Mismo contenido en JSON, por si en algún momento se quiere consumir
     desde otra vista (ej. una app) en vez de la página HTML."""
     _check_auth(token, authorization)
+    if getattr(app.state, "paper_legacy_dataset_disabled", False):
+        return bg_paper_dashboard.legacy_dataset_unavailable()
     day_list = [(date.today() - timedelta(days=i)).isoformat() for i in range(days)]
     return {
         "days": [_day_summary(d) for d in day_list],
@@ -412,6 +414,8 @@ def learning_logs(token: str = Query(default=""), authorization: Optional[str] =
     bot nunca genera ni aplica el cambio de código solo (ver
     s_learning_engine.py para la explicación completa)."""
     _check_auth(token, authorization)
+    if getattr(app.state, "paper_legacy_dataset_disabled", False):
+        return bg_paper_dashboard.legacy_dataset_unavailable()
     return {
         "diagnosticos": _query("SELECT * FROM learning_diagnostics ORDER BY date DESC LIMIT 10"),
         "recomendaciones_mensuales": _query("SELECT * FROM recommendations_log ORDER BY date DESC LIMIT 6"),
@@ -425,6 +429,8 @@ def observation_instruments(token: str = Query(default=""), authorization: Optio
     """NUEVO EN v10.4 — instrumentos que el bot descubrió pero NO opera
     (opciones, futuros, cauciones, FCI) — solo para que los veas."""
     _check_auth(token, authorization)
+    if getattr(app.state, "paper_legacy_dataset_disabled", False):
+        return bg_paper_dashboard.legacy_dataset_unavailable()
     rows = _query("SELECT * FROM observation_only_instruments ORDER BY date DESC LIMIT 1")
     return rows[0] if rows else {"date": None, "data_json": "{}"}
 
@@ -437,6 +443,8 @@ def failed_notifications(token: str = Query(default=""), authorization: Optional
     hacia api.telegram.org — puede haber operaciones ejecutadas de las
     que todavía no te enteraste."""
     _check_auth(token, authorization)
+    if getattr(app.state, "paper_legacy_dataset_disabled", False):
+        return bg_paper_dashboard.legacy_dataset_unavailable()
     return _query("SELECT * FROM failed_notifications ORDER BY failed_at DESC LIMIT 20")
 
 
@@ -488,6 +496,8 @@ def estado_detallado(token: str = Query(default=""),
                      authorization: Optional[str] = Header(default=None)):
     """El detalle que antes salía por /health, ahora detrás de autenticación."""
     _check_auth(token, authorization)
+    if getattr(app.state, "paper_legacy_dataset_disabled", False):
+        return bg_paper_dashboard.legacy_dataset_unavailable()
     detalle = {"status": "ok", "version": VERSION}
     try:
         import ac_db
@@ -517,6 +527,8 @@ def estado_v15(token: str = Query(default=""), authorization: Optional[str] = He
     agregó en esta versión. Lo consume la sección nueva del panel y sirve
     para diagnosticar desde la tablet sin entrar por SSH."""
     _check_auth(token, authorization)
+    if getattr(app.state, "paper_legacy_dataset_disabled", False):
+        return bg_paper_dashboard.legacy_dataset_unavailable()
     resultado = {}
     bloques = {
         "kill_switch": lambda: __import__("ag_kill_switch_supervisor").estado(),
@@ -1168,6 +1180,8 @@ async def restart_request(request: Request, token: str = Query(default=""),
 def download_monthly_report(token: str = Query(default=""), days: int = Query(default=30, le=365),
                              authorization: Optional[str] = Header(default=None)):
     _check_auth(token, authorization)
+    if getattr(app.state, "paper_legacy_dataset_disabled", False):
+        return bg_paper_dashboard.legacy_dataset_unavailable()
     import z_reports_engine as reports_engine
     html = reports_engine.generate_monthly_html_report(days_back=days)
     return Response(

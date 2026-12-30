@@ -515,14 +515,17 @@ def byma_review(runtime, monkeypatch):
     review = {"schema": "porota-byma-authority-review-v1", "decision_effect": "OBSERVE_ONLY",
               "real_money_authorized": False, "valid_through_ar": "2026-12-31",
               "pages": {"HOURS": {"url": "https://www.byma.com.ar/mercado/horarios",
-                                   "sha256": "a" * 64}}}
+                                   "sha256": "a" * 64},
+                        "CALENDAR": {"url": "https://www.byma.com.ar/mercado/calendario-bursatil",
+                                     "sha256": "c" * 64}}}
     for path in paths.values():
         write_private(path, review)
     watch = preopen.ROOT / "data/market/byma_morning_watch_latest.json"
     write_private(watch, {"observed_at": AT.isoformat(), "state": "CHANGED_REVIEW_REQUIRED",
                           "changed_components": ["HOURS"],
-                          "pages": {"HOURS": {**review["pages"]["HOURS"], "status": "OK",
-                                              "scope": "h1-to-footer-v2"}},
+                          "pages": {name: {**review["pages"][name], "status": "OK",
+                                           "scope": "h1-to-footer-v2"}
+                                    for name in ("HOURS", "CALENDAR")},
                           "pending_review": {"HOURS": {"sha256": "a" * 64}}})
     monkeypatch.setattr(preopen, "__file__", str(module))
     monkeypatch.setattr(preopen, "BYMA_MORNING_WATCH", watch)
