@@ -326,7 +326,12 @@ class ExitReaderSaleWitness:
 
 
 def exit_reader_witness_from_environment(store):
-    """Only construct the observer with pre-existing independent release trust."""
+    """Bootstrap the independent signer once per EXIT child process.
+
+    A detached observer (store=None) only establishes key custody through
+    the exact release/PID pipe. Attach a store exclusively during OPEN;
+    detaching it does not revoke or regenerate the process-scoped signer.
+    """
     from rc6_fixed_income_sale_authority import POLICY_PIN, deployed_exit_signing_model
 
     model = deployed_exit_signing_model()
