@@ -19,7 +19,10 @@ class CausalCapital(unittest.TestCase):
         CREATE TABLE paper_valuation_quality(currency TEXT PRIMARY KEY,measured_at TEXT,state TEXT,stale_positions INTEGER);
         CREATE TABLE paper_positions(paper_id TEXT PRIMARY KEY,currency TEXT);
         CREATE TABLE paper_fills(paper_id TEXT);
-        CREATE TABLE paper_family_lifecycle(currency TEXT);
+        CREATE TABLE paper_family_lifecycle(lifecycle_id TEXT PRIMARY KEY,family TEXT,currency TEXT);
+        CREATE TABLE paper_family_lifecycle_events(lifecycle_id TEXT,family TEXT);
+        CREATE TABLE paper_future_positions(lifecycle_id TEXT PRIMARY KEY,currency TEXT);
+        CREATE TABLE paper_future_marks(lifecycle_id TEXT);
         CREATE TABLE paper_cauciones(currency TEXT);
         ''')
 
@@ -85,7 +88,7 @@ class CausalCapital(unittest.TestCase):
     def test_cold_preview_initial_only_for_empty_currency_ledger(self):
         self.db.execute("INSERT INTO paper_positions VALUES('PAPER-USD','USD')")
         self.assertEqual(self.cap(),(D('1000000'),'INITIAL_NO_EQUITY_SNAPSHOT'))
-        self.db.execute("INSERT INTO paper_family_lifecycle VALUES('ARS')")
+        self.db.execute("INSERT INTO paper_family_lifecycle VALUES('F1','FCI','ARS')")
         self.assertEqual(self.cap(),(D(0),'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
 
     def test_out_of_order_and_contradictory_equal_clock_rejected(self):
@@ -141,3 +144,56 @@ class BrokerLockedCut(unittest.TestCase):
             self.assertEqual(reason,'RISK_CAPITAL_LOCKED_TRADE_CAP')
             self.assertEqual(features['risk_capital_locked'],'500000')
             with b.store.connect() as c:self.assertEqual(c.execute('SELECT count(*) FROM paper_fills').fetchone()[0],0)
+
+
+class BrokerColdLedger(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from be_paper_engine import PaperBroker, PaperStore
+        tmp = TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.b = PaperBroker(PaperStore(str(Path(tmp.name) / 'cold.db')), daily_loss_pct=None)
+        self.db = self.b.store.connect(); self.addCleanup(self.db.close)
+        # Deliberately model a corrupt/restored ledger in this disposable
+        # fixture only. Production FK/transaction policy is untouched.
+        self.db.execute('PRAGMA foreign_keys=OFF')
+        self.assertEqual(self.db.execute('PRAGMA foreign_keys').fetchone()[0], 0)
+        self.assertEqual(self.cap(), (D('1000000'), 'INITIAL_NO_EQUITY_SNAPSHOT'))
+
+    def cap(self, currency='ARS'):
+        return capital_at(self.db, currency, '1000000', AT, daily_configured=False)
+
+    def check_held(self):
+        self.assertEqual(self.cap(), (D(0), 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
+        self.assertEqual(self.db.execute('SELECT real_orders_sent FROM observer_state').fetchone()[0], 0)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM paper_fills').fetchone()[0], 0)
+
+    def test_native_orphan_future_is_not_an_empty_currency_ledger(self):
+        self.db.execute("""INSERT INTO paper_future_positions
+            (lifecycle_id,symbol,currency,market,settlement,side,quantity,cash_multiplier,
+             entry_price,settlement_base_price,last_mark_price,margin_reserved,entry_cost,
+             exit_cost,variation_realized,unrealized_pnl,opened_at,expires_at,status,metadata_json)
+            VALUES('orphan','DLR/DEC26','ARS','A3','FUTURE','LONG','1','1000',
+             '1500','1500','1500','1500000','0','0','0','0',?,?,'ACTIVE','{}')""", (AT,AT))
+        self.check_held()
+        # The orphan position still carries an explicit known currency.
+        self.assertEqual(self.cap('USD'), (D('1000000'), 'INITIAL_NO_EQUITY_SNAPSHOT'))
+
+    def test_native_orphan_family_event_denies_unknown_currency(self):
+        self.db.execute("""INSERT INTO paper_family_lifecycle_events
+            VALUES('event','missing','FCI',NULL,'SUBSCRIBE_REQUESTED','-1000',?,'{}')""", (AT,))
+        self.check_held()
+        self.assertEqual(self.cap('USD'),(D(0),'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
+
+    def test_native_family_event_identity_conflict_denies_unknown_currency(self):
+        self.db.execute("""INSERT INTO paper_family_lifecycle
+            VALUES('parent','FUTUROS','DLR/DEC26','USD','OPEN',?,'0','{}')""", (AT,))
+        self.assertEqual(self.cap(),(D('1000000'),'INITIAL_NO_EQUITY_SNAPSHOT'))
+        self.db.execute("""INSERT INTO paper_family_lifecycle_events
+            VALUES('event','parent','FCI',NULL,'SUBSCRIBE_REQUESTED','-1000',?,'{}')""", (AT,))
+        self.check_held()
+
+    def test_native_orphan_future_mark_denies_unknown_currency(self):
+        self.db.execute("""INSERT INTO paper_future_marks
+            VALUES('mark','missing','1500',?,?,0,'0','{}')""", (AT,AT))
+        self.check_held()

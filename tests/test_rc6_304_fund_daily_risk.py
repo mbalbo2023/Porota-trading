@@ -92,8 +92,13 @@ class TestFundDailyRisk(unittest.TestCase):
         # Same prices as test_classic_treasury_reviews_daily_without_churning_or_anticipating_the_nav.
         seed(self.book, "PRCPPEB", "10.07", "9.93")
         before = "2026-12-14T19:19:59.999999-03:00"
+        original_events = [tuple(row) for row in self.book.db.execute(
+            "SELECT * FROM paper_family_lifecycle_events ORDER BY rowid")]
         preview = portfolio_capacity(self.broker, "ARS", before)
-        self.assertEqual((preview.open_stop_risk, preview.realized_loss_consumed), (1000, 0))
+        # The known 10.07 opening NAV is 1007 on the same daily basis;
+        # today's 9.91 mark and a requested redemption cannot release it.
+        self.assertEqual(preview.baseline_equity, 1000007)
+        self.assertEqual((preview.open_stop_risk, preview.realized_loss_consumed), (1007, 0))
         self.assertEqual(self.broker._cash(before, "ARS"), 999000)
         after = fund_risk_snapshot(self.book, "ARS", PAID, connection=self.book.db)
         self.assertEqual((after["cash_effect"], after["realized"]), (-7, -7))
@@ -107,6 +112,9 @@ class TestFundDailyRisk(unittest.TestCase):
         self.assertEqual(portfolio_capacity(self.broker, "ARS", NEXT_OPEN).realized_loss_consumed, 0)
         self.assertEqual(self.book.db.execute(
             "SELECT count(*) FROM paper_family_lifecycle_events WHERE to_state='REDEEMED'").fetchone()[0], 1)
+        self.assertEqual([tuple(row) for row in self.book.db.execute(
+            "SELECT * FROM paper_family_lifecycle_events ORDER BY rowid")], original_events)
+        self.assertEqual(self.book.db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0], 0)
 
     def test_daily_losing_fund_is_not_offset_by_a_winning_fund(self):
         seed(self.book, "PRCPPEB", "10.40", "10.20")
@@ -146,9 +154,19 @@ class TestFundDailyRisk(unittest.TestCase):
 
     def test_next_day_payment_uses_value_while_redeeming(self):
         seed(self.book, "ADBAICA", "10.07", "9.93")
+        original_events = [tuple(row) for row in self.book.db.execute(
+            "SELECT * FROM paper_family_lifecycle_events ORDER BY rowid")]
         before = portfolio_capacity(self.broker, "ARS", PAID)
-        self.assertEqual((before.open_stop_risk, before.realized_loss_consumed), (1000, 0))
+        # Pending T+1 redemption is still an unpaid lot. Retain the 1007
+        # opening-day reserve and unchanged cash even after the 991 mark.
+        self.assertEqual(before.baseline_equity, 1000007)
+        self.assertEqual((before.open_stop_risk, before.realized_loss_consumed), (1007, 0))
+        self.assertEqual(self.broker._cash(PAID, "ARS"), 999000)
         # The 991 mark was recorded before the payment day. Paying 993 recovers 2.
         after = portfolio_capacity(self.broker, "ARS", NEXT_OPEN)
         self.assertEqual((after.baseline_equity, after.open_stop_risk, after.realized_loss_consumed), (999991, 0, 0))
         self.assertEqual(Decimal(self.broker.daily_risk.evaluate(NEXT_OPEN)["ARS"]["daily_pnl"]), 2)
+        self.assertEqual(self.broker._cash(NEXT_OPEN, "ARS"), 999993)
+        self.assertEqual([tuple(row) for row in self.book.db.execute(
+            "SELECT * FROM paper_family_lifecycle_events ORDER BY rowid")], original_events)
+        self.assertEqual(self.book.db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0], 0)

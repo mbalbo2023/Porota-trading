@@ -155,3 +155,5 @@ evidencia de código, no de runtime. La disposición segura, el censo del
 droplet, FCI, BYMA, T−10, salud de integraciones y estado de la misión
 requieren evidencia contemporánea de la autoridad correspondiente. No se
 confundirán pendientes bloqueados por falta de prueba con cierre.
+
+Adenda fix-forward CI: 1.837 archivos Python tracked tras añadir una guarda de límite de fixtures source/nativo (código de QA, no proceso productivo). Se conserva el censo de 748 fuentes, 2.487 aristas y 16 ciclos; guardia PASS en nuevo código frío causal. Se añadió una defensa, no se simula una reducción de archivos ni se retiran pruebas nativas. La disposición física histórica continúa sin autorización de borrado por el plan puro.

@@ -54,11 +54,23 @@ def capital_at(connection, currency, initial, as_of, *, daily_configured, locked
             # Empty, currency-scoped ledger only. This is preview only; the
             # final write still requires the independently computed DailyRisk
             # valuation. Missing tables or orphan fills fail closed.
-            for table in ('paper_positions', 'paper_family_lifecycle', 'paper_cauciones'):
+            for table in ('paper_positions', 'paper_family_lifecycle',
+                          'paper_future_positions', 'paper_cauciones'):
                 if connection.execute(f'SELECT 1 FROM {table} WHERE currency=? LIMIT 1', (currency,)).fetchone():
                     return ZERO, 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'
             if connection.execute("""SELECT 1 FROM paper_fills f LEFT JOIN paper_positions p
                 ON p.paper_id=f.paper_id WHERE p.paper_id IS NULL LIMIT 1""").fetchone():
+                return ZERO, 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'
+            # Events/marks with no coherent parent have no attributable
+            # currency. An absent equity row cannot establish an empty
+            # ledger in that case. Only this cold preview branch reads them.
+            if connection.execute("""SELECT 1 FROM paper_family_lifecycle_events e
+                LEFT JOIN paper_family_lifecycle l ON l.lifecycle_id=e.lifecycle_id
+                WHERE l.lifecycle_id IS NULL OR e.family<>l.family LIMIT 1""").fetchone():
+                return ZERO, 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'
+            if connection.execute("""SELECT 1 FROM paper_future_marks m
+                LEFT JOIN paper_future_positions p ON p.lifecycle_id=m.lifecycle_id
+                WHERE p.lifecycle_id IS NULL LIMIT 1""").fetchone():
                 return ZERO, 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'
             return initial, 'INITIAL_NO_EQUITY_SNAPSHOT'
         if (latest[3] != latest[0] or latest[4] is None or latest[5] != 'CURRENT'

@@ -186,9 +186,7 @@ def test_future_locked_emergency_cap_counts_other_currency(tmp_path, default_nat
     # The current live DLR authority is ARS. This isolated projection fixture
     # exercises the generic global count contract without inventing a live USD
     # instrument, trading data, or permission to open one.
-    from types import SimpleNamespace
     import rc6_paper_family_lifecycle as lifecycle
-    import dh_paper_dynamic_risk_gate_hf6 as risk_gate
 
     broker = make_broker(tmp_path, [AT])
     quote = future_quote(AT, symbol="DLR/NOV26")
@@ -202,8 +200,8 @@ def test_future_locked_emergency_cap_counts_other_currency(tmp_path, default_nat
         return rows
 
     monkeypatch.setattr(lifecycle, "future_positions", project)
-    monkeypatch.setattr(broker.daily_risk, "admission_error", lambda *a, **k: "")
-    monkeypatch.setattr(risk_gate, "portfolio_capacity", lambda *a, **k: SimpleNamespace(admitted=True))
+    # Only the global cross-currency count is synthetic. Preserve the real
+    # currency-scoped DailyRisk and capacity evaluation under the same lock.
     with broker.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         detail = {}
@@ -215,10 +213,13 @@ def test_future_locked_emergency_cap_counts_other_currency(tmp_path, default_nat
             "spot": 0, "futures": 1, "funds": 0, "total": 1, "cap": 1,
             "as_of": AT,
         }
+        detail = {}
         result = broker._future_locked_admission(
             quote, AT, Decimal("1500500"), 2, Decimal("100"),
-            connection=db, features={})
+            connection=db, features=detail)
         assert result == ""
+        assert detail["risk_capital_locked_source"] == "EXACT_DAILY_EQUITY_CAPPED_AT_INITIAL"
+        assert Decimal(detail["risk_capital_locked"]) == broker.initial_balances["ARS"]
         assert db.execute("SELECT COUNT(*) FROM paper_future_positions").fetchone()[0] == 0
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
