@@ -258,8 +258,12 @@ def _capacity_locked(broker, currency, at, *, candidate_risk, connection, quotes
     realized_loss, open_risk = _spot_risk(broker, currency, at, c)
     # A PAPER cash-parking subscription has no executable stop. DailyRisk
     # already verified the signed payment and includes net P&L in equity.
-    # Capacity reserves principal until that payment, then only losing lots
-    # from today's session. Do not debit settled cash a second time.
+    # Daily opening-basis reserve (FCI_PRINCIPAL_OR_PRIOR_NAV_V1): capacity
+    # reserves at least principal until payment, plus any gain already in
+    # the immutable local-midnight equity baseline. Intraday gains do not
+    # increase that reserve, and prior losses do not release principal.
+    # After payment count only today's losing lots. This is risk capacity,
+    # not a cash debit or a change to the treasury principal allocation.
     from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX, fund_redemption_prior_net
     start = _day_start(at)
     for key, entry, paid_at, payout in c.execute("""
@@ -274,11 +278,17 @@ def _capacity_locked(broker, currency, at, *, candidate_risk, connection, quotes
         principal = -decimal_value(entry, "FCI compromiso")
         if principal <= ZERO:
             raise ConcurrentRiskGateError("FCI_PARKING_PRINCIPAL_INVALID")
-        if paid_at is None:
-            open_risk += principal
-        elif aware_datetime(paid_at) >= start:
-            prior_net = fund_redemption_prior_net(c, key, start)
-            realized_loss += max(ZERO, principal + prior_net - decimal_value(payout, "FCI pago", positive=True))
+        if paid_at is None or aware_datetime(paid_at) >= start:
+            try:
+                # The same lifecycle prefix used for the realized payment
+                # loss also defines the value already in opening equity.
+                prior_net = decimal_value(fund_redemption_prior_net(c, key, start), "FCI NAV inicial")
+            except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                raise ConcurrentRiskGateError("FCI_DAILY_OPENING_BASIS_UNVERIFIED") from exc
+            if paid_at is None:
+                open_risk += principal + max(ZERO, prior_net)
+            else:
+                realized_loss += max(ZERO, principal + prior_net - decimal_value(payout, "FCI pago", positive=True))
     from rc6_paper_family_lifecycle import future_positions, future_position_contract
     for position in future_positions(broker.store, currency, connection=c, as_of=at):
         if aware_datetime(position['opened_at']) > at:

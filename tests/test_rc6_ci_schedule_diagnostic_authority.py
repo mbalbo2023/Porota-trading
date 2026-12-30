@@ -52,7 +52,14 @@ class ScheduleAuthorityTest(unittest.TestCase):
         fci = guard.FCI_NAMESPACE_REVISION in self.manifest
         self.assertEqual(guard.FCI_NAMESPACE_WORKFLOW, "rc6-fci-namespace-diagnostic.yml")
         self.assertEqual((ROOT / guard.WORKFLOWS / guard.FCI_NAMESPACE_WORKFLOW).is_file(), fci)
-        self.assertEqual(evidence["catalog_size"], 16 if fci else 15)
+        v2 = guard.FCI_NAMESPACE_V2_REVISION in self.manifest
+        self.assertEqual(guard.FCI_NAMESPACE_V2_WORKFLOW, "rc6-fci-namespace-diagnostic-v2.yml")
+        self.assertEqual((ROOT / guard.WORKFLOWS / guard.FCI_NAMESPACE_V2_WORKFLOW).is_file(), v2)
+        broad = guard.CURRENT_METADATA_BROAD_REVISION in self.manifest
+        self.assertEqual(guard.CURRENT_METADATA_BROAD_WORKFLOW, "rc6-current-metadata-broad-diagnostic.yml")
+        self.assertEqual((ROOT / guard.WORKFLOWS / guard.CURRENT_METADATA_BROAD_WORKFLOW).is_file(), broad)
+        self.assertTrue(broad and v2 and fci)
+        self.assertEqual(evidence["catalog_size"], 15 + int(fci) + int(v2) + int(broad))
 
     def test_missing_or_tampered_revision_rejected(self):
         missing = deepcopy(self.manifest)

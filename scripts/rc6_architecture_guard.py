@@ -379,12 +379,68 @@ def load_policy(root):
     return policy
 
 
+
+def redundancy_inventory(root):
+    """Optional offhost exact clone census; never a deletion-authority signal.
+
+    Use the architecture guard's existing first-party source scope. No imports
+    of product modules, no approximate similarity, no execution or filesystem
+    mutation. Distinct files only; class/function scope is not proof of
+    equivalent runtime context.
+    """
+    root = Path(root)
+    content, syntax, functions = defaultdict(list), defaultdict(list), defaultdict(list)
+    threshold = 100
+    paths = source_files(root)
+
+    def fingerprint(tree):
+        return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+
+    for path in paths:
+        file = root / path
+        raw = file.read_bytes()
+        content[hashlib.sha256(raw).hexdigest()].append(path)
+        tree = ast.parse(raw, filename=path)
+        syntax[fingerprint(tree)].append(path)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            nodes = sum(1 for _ in ast.walk(node))
+            if nodes >= threshold:
+                functions[fingerprint(node)].append({
+                    "path": path, "function": node.name, "line": node.lineno,
+                    "ast_nodes": nodes,
+                })
+
+    def groups(mapping):
+        return [sorted(members) for _, members in sorted(mapping.items())
+                if len(members) > 1]
+
+    return {
+        "scope": "STATIC_EXACT_FIRST_PARTY_SOURCE_NOT_DELETION_AUTHORITY",
+        "source_files": len(paths),
+        "min_function_ast_nodes": threshold,
+        "identical_content_groups": groups(content),
+        "identical_file_ast_groups": groups(syntax),
+        "identical_function_ast_groups": [
+            sorted(members, key=lambda row: (row["path"], row["line"]))
+            for _, members in sorted(functions.items())
+            if len({row["path"] for row in members}) > 1
+        ],
+        "deletion_authority": False,
+        "runtime_authority": False,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--detail", action="store_true", help="Include per-path owners and possible edges")
+    parser.add_argument("--redundancy", action="store_true", help="Optional exact clone census (no deletion authority)")
     args = parser.parse_args(argv)
     receipt = compare(args.root, load_policy(args.root), detail=args.detail)
+    if args.redundancy:
+        receipt["redundancy"] = redundancy_inventory(args.root)
     print(json.dumps(receipt, sort_keys=True))
     return 0 if receipt["status"] == "PASS" else 1
 

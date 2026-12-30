@@ -327,7 +327,9 @@ class DispatcherTests(unittest.TestCase):
                     self.fail("strict consumer entered during regular capture")
             output = market / outputs[Path(command[1]).name]
             output.write_text('{"capture_fixture":true}')
-            return subprocess.CompletedProcess(command, 0, "IOL_OBSERVATION_COLLECTION=COMPLETE READY=1 OBSERVED=1\n")
+            if Path(command[1]).name == "rc6_iol_observation_collect.py":
+                (market / "iol_family_reference_latest.json").write_text('{"capture_fixture":true}')
+            return subprocess.CompletedProcess(command, 0, "IOL_OBSERVATION_COLLECTION=COMPLETE QUOTE_REFERENCE=UPDATED FAMILY_REFERENCE=UPDATED READY=1 OBSERVED=1\n")
 
         with patch.object(host, "database_snapshot", return_value=self.current["database"]):
             produced = dispatch.run_cycle(now=datetime(2026, 12, 4, 14, 0, tzinfo=dispatch.ART),

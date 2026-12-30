@@ -396,3 +396,24 @@ def test_provider_owner_row_contains_only_current_explicit_factual_paths():
     }
     assert all((ROOT / path).is_file() and guard.ownership(path, policy) == "PROVIDER_ADAPTER"
                for path in row["patterns"])
+
+
+def test_optional_redundancy_inventory_exact_and_non_authorizing(tmp_path):
+    body = "def compute(value):\n" + "".join(
+        f"    value = value + {i}\n" for i in range(30)
+    ) + "    return value\n"
+    put(tmp_path, "first.py", body)
+    put(tmp_path, "second.py", body)
+    put(tmp_path, "third.py", "# Different comments only\n" + body)
+    put(tmp_path, "changed.py", body.replace("value + 29", "value + 30"))
+    put(tmp_path, "tests/test_duplicate.py", body)
+    receipt = guard.redundancy_inventory(tmp_path)
+    assert receipt["source_files"] == 4
+    assert receipt["identical_content_groups"] == [["first.py", "second.py"]]
+    assert receipt["identical_file_ast_groups"] == [["first.py", "second.py", "third.py"]]
+    assert len(receipt["identical_function_ast_groups"]) == 1
+    assert [row["path"] for row in receipt["identical_function_ast_groups"][0]] == [
+        "first.py", "second.py", "third.py"]
+    assert receipt["deletion_authority"] is receipt["runtime_authority"] is False
+    assert receipt == guard.redundancy_inventory(tmp_path)
+    assert (tmp_path / "second.py").read_text() == body

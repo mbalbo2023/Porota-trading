@@ -78,7 +78,7 @@ NEGATIVE_SCOPE_CUSTODY = {'bf_production_paper_observer.py': {('FUNCTION', '_eco
                                             ('IMPORT', 'rc6_runtime_default_contract'): '155784a482f16b185e074eb242438c8b3416f18416385f0690ebaa4a103260f6'},
  'rc6_trader_dashboard/paper_reason_labels.py': {('FUNCTION', 'display_reason_code'): 'bbbf35a2523755f70a11e549dfbc16499b5ec567e69da3f4def65daa0c6cc5e4'},
  'rc6_trader_dashboard/projection.py': {('CLASS_HEADER', 'Projection'): '1b29d6899e4165e0ccccef8d90e20f5fc1616c34c49a3a2d6d94b61c18dff8ae',
-                                        ('METHOD', 'Projection.sources'): 'a804307ceabefc00aa3c68fd01fde17e13a5584250b9e0f96f188bb9e6927157'},
+                                        ('METHOD', 'Projection.sources'): 'd9d13d4075f105ee7a577b942cd4f5e74127896eea31980778235124aa3e3f95'},
  'scripts/rc6_sqlite_index_deploy.py': {('IMPORT', 'rc6_sqlite_index_contract'): '4982798c8b88e91ab4bf28c97dc128ca31e807ef2d6b22595ffff3b5d5e88349',
                                          ('FUNCTION', 'perform'): '40966a41648d8f1b08d5d947e0c217b642277279bb3bc491ac9cf715dbd4b61f'},
  'scripts/porota_rootless_setup.py': {('FUNCTION', 'unit_inventory'): '6e22d2cbef0ae782a425fa68ecf2c25b59dc41a66ae38ee5071d639170a278c8',
@@ -203,6 +203,13 @@ NEGATIVE_SCOPE_CUSTODY.update({
     'tests/test_rc6_retired_macro_risk_boundary.py': {
         ("FUNCTION", 'test_bcra_macro_shadow_module_is_absent'): 'a2f723afb8fe2c200551711bbf74f175b31bde1adff9cc165e0134a977d90e16',
         ("FUNCTION", 'test_trading_dashboard_does_not_expose_retired_bcra_shadow_as_active_surface'): '7ba92812d112b72616e5bafd2d71c7d8e73ae6d7337e0b21cf8103977639615e',
+    },
+})
+# Exact newly reviewed refusal fixture only; never grants operational read/write.
+NEGATIVE_SCOPE_CUSTODY.update({
+    "tests/test_rc6_fci_release_failure_diagnostic.py": {
+        ("CLASS_HEADER", "FundFailureTests"): "7211d33b314621f8c41ba976ba770054ba5d96eef32198ede240fb4dbd3924eb",
+        ("METHOD", "FundFailureTests.test_actual_writer_root_refuses_existing_legacy_file_no_read_delete_or_provider"): "4bec9479a50c2879f82b07a7b5899eaef28e179e8a9a2e86fe2f91ff58232e56",
     },
 })
 # These otherwise neutral identifiers carry retired identities. Fence their

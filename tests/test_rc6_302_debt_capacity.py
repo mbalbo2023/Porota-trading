@@ -180,7 +180,7 @@ def test_pre_review_cannot_replace_actual_admission_or_resize_after_review(
         broker = PaperBroker(store, initial_cash="1000000", risk_pct=risk, economics_mode="BINDING",
                              clock_fn=lambda: AT.isoformat())
         if failure == "smaller_account":
-            monkeypatch.setattr(broker, "_risk_capital", lambda _: (Decimal("500000"), "TEST"))
+            monkeypatch.setattr(broker, "_risk_capital", lambda *args, **kwargs: (Decimal("500000"), "TEST"))
             reason, detail = rejected(broker, q)
             assert reason == "FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY"
             assert detail["size_diagnostics"]["reviewed_quantity_vn"] == "2"

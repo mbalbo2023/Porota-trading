@@ -32,6 +32,7 @@ import rc6_iol_family_reference as family_reference
 from rc6_iol_market_gateway import IOLGatewayReferenceClient
 from rc6_ppi_shared_feed import SharedFeedUnavailable
 from rc6_deploy_identity_contract import IDENTITY, bind_deploy
+from scripts.rc6_fund_release_failure import WRITER_REASONS, emit_failure
 
 DEFAULT_UNIVERSE = ("GGAL", "YPFD", "PAMP", "BMA", "BBAR", "SUPV", "CEPU", "AAPL")
 DEFAULT_ROOT = observation_root()
@@ -419,13 +420,21 @@ def _publish_asset_evidence(client, *, now=None, assess=False):
         print("IOL_CATALOG_EVIDENCE=UNAVAILABLE REASON=" + type(exc).__name__)
 
 
+def _collection_error(scope, error):
+    # Fixed vocabulary only. Never include exception text, path or provider data.
+    category = ("SQLITE_ERROR" if isinstance(error, sqlite3.Error) else
+                "VALUE_ERROR" if isinstance(error, ValueError) else
+                "IO_ERROR" if isinstance(error, OSError) else "FAILED")
+    return "ERROR:" + scope + "_COLLECTION_" + category
+
+
 def _collect_family_references(client, *, now=None, funds_only=False):
     try:
         family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB,
                                  now=now, funds_only=funds_only)
         return "UPDATED"
     except Exception as exc:
-        return "ERROR:" + type(exc).__name__
+        return _collection_error("FAMILY", exc)
 
 
 def collect_funds(now: datetime | None = None, *, max_steps=1, pending_only=False) -> int:
@@ -435,12 +444,17 @@ def collect_funds(now: datetime | None = None, *, max_steps=1, pending_only=Fals
     precedes both Gateway access and OAuth, and keeps negative-result retry
     deadlines. A bounded batch can refresh multiple outstanding valuations.
     """
+    release_diagnostic = type(max_steps) is int and max_steps == 64 and not pending_only
     try:
         writer_root(DEFAULT_ROOT)
     except ValueError as exc:
+        if release_diagnostic:
+            return emit_failure(2, WRITER_REASONS.get(str(exc), "WRITER_ROOT_UNVERIFIED"))
         print(str(exc))
         return 2
     if os.getenv("POROTA_IOL_OBSERVATION_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
+        if release_diagnostic:
+            return emit_failure(2, "OBSERVATION_MODE_BLOCKED")
         print("IOL_FUND_COLLECTION=BLOCKED_BY_POLICY")
         return 2
     if type(max_steps) is not int or not 1 <= max_steps <= 64:
@@ -480,6 +494,12 @@ def collect_funds(now: datetime | None = None, *, max_steps=1, pending_only=Fals
             payload = family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB,
                                                now=now, funds_only=True, pending_only=pending_only)
         except Exception as exc:
+            if release_diagnostic:
+                reason = ("FAMILY_COLLECTION_VALUE_ERROR" if isinstance(exc, ValueError) else
+                          "FAMILY_COLLECTION_SQLITE_ERROR" if isinstance(exc, sqlite3.Error) else
+                          "FAMILY_COLLECTION_IO_ERROR" if isinstance(exc, OSError) else
+                          "FAMILY_COLLECTION_FAILED")
+                return emit_failure(2, reason)
             print(f"IOL_FUND_COLLECTION=FAILED REASON={type(exc).__name__} STEPS={steps}")
             return 2
         _publish_asset_evidence(client, now=now)
@@ -518,7 +538,8 @@ def main(now: datetime | None = None) -> int:
     try:
         writer_root(DEFAULT_ROOT)
     except ValueError as exc:
-        print(str(exc))
+        reason = WRITER_REASONS.get(str(exc), "WRITER_ROOT_UNVERIFIED")
+        print("IOL_OBSERVATION_COLLECTION=BLOCKED REASON=" + reason)
         return 2
     if os.getenv("POROTA_IOL_OBSERVATION_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
         print("IOL_OBSERVATION_COLLECTION=BLOCKED_BY_POLICY")
@@ -553,7 +574,7 @@ def main(now: datetime | None = None) -> int:
     if only_families:
         state = _collect_family_references(client, now=now)
         _publish_asset_evidence(client, now=now, assess=True)
-        print(f"IOL_OBSERVATION_COLLECTION=FAMILY_REFERENCE_ONLY FAMILY_REFERENCE={state} "
+        print(f"IOL_OBSERVATION_COLLECTION=FAMILY_REFERENCE_ONLY QUOTE_REFERENCE=NOT_DUE_FAMILY_ONLY FAMILY_REFERENCE={state} "
               f"CALLS={client.calls_total} OAUTH={client.calls_oauth} BATCH=0 BATCH_READY=0 BATCH_FRESH=0")
         return 0 if state == "UPDATED" else 2
     fingerprint = _fingerprint(universe)
@@ -564,7 +585,8 @@ def main(now: datetime | None = None) -> int:
     next_family = prior_cycle.get("family_first", True)
     family_first = not exact_t1 and (next_family or family_reference.cash_reference_priority(
         root=DEFAULT_ROOT, db_path=DEFAULT_DB, now=current))
-    family_reference_state = _collect_family_references(client, now=now) if family_first else "NOT_DUE_LATE_T1_SCOPE"
+    family_reference_state = (_collect_family_references(client, now=now) if family_first else
+                              "NOT_DUE_LATE_T1_SCOPE" if exact_t1 else "NOT_ATTEMPTED")
     # Independent catalog evidence replaces one background slot. No new
     # quota, client, retry loop, late reads or changes to priority coverage.
     if (not family_first and not exact_t1 and universe_source in
@@ -590,25 +612,37 @@ def main(now: datetime | None = None) -> int:
             prior_cycle["background_count"] -= 1
     # A raw batch lacks the generation, exact universe and release binding.
     # Keep the last complete publication visible until its replacement is ready.
-    collected = run_batch(batch, client, root=DEFAULT_ROOT,
-                          policy=policy, publish_cache=False)
+    try:
+        collected = run_batch(batch, client, root=DEFAULT_ROOT,
+                              policy=policy, publish_cache=False)
+    except Exception as exc:
+        print(f"IOL_OBSERVATION_COLLECTION=FAILED QUOTE_REFERENCE={_collection_error('QUOTE', exc)} "
+              f"FAMILY_REFERENCE={family_reference_state} CALLS={client.calls_total} OAUTH={client.calls_oauth}")
+        return 2
     if not exact_t1:
         if not family_first:
             family_reference_state = _collect_family_references(client, now=now)
         prior_cycle["family_first"] = not next_family
 
     _publish_asset_evidence(client, now=now, assess=not exact_t1)
-    cycle = _commit_rotation(universe, fingerprint, rotation_start, batch, prior_cycle, persist=False)
-    payload = _publish_progress(universe, batch, universe_source, fingerprint, cycle, collected)
-    _atomic_json(DEFAULT_ROOT / "iol_observation_rotation.json", cycle)
+    try:
+        cycle = _commit_rotation(universe, fingerprint, rotation_start, batch, prior_cycle, persist=False)
+        payload = _publish_progress(universe, batch, universe_source, fingerprint, cycle, collected)
+        _atomic_json(DEFAULT_ROOT / "iol_observation_rotation.json", cycle)
+    except Exception as exc:
+        print(f"IOL_OBSERVATION_COLLECTION=FAILED QUOTE_REFERENCE={_collection_error('QUOTE', exc)} "
+              f"FAMILY_REFERENCE={family_reference_state} CALLS={client.calls_total} OAUTH={client.calls_oauth}")
+        return 2
     progress = payload.get("progress", {})
     batch_ready = payload.get("telemetry", {}).get("ready_in_batch", "NO_VERIFICADO")
-    print(f"IOL_OBSERVATION_COLLECTION=COMPLETE READY={progress.get('ready', 0)} OBSERVED={progress.get('completed', 0)} "
+    family_ok = family_reference_state == ("NOT_DUE_LATE_T1_SCOPE" if exact_t1 else "UPDATED")
+    outcome = "COMPLETE" if family_ok else "PARTIAL"
+    print(f"IOL_OBSERVATION_COLLECTION={outcome} QUOTE_REFERENCE=UPDATED READY={progress.get('ready', 0)} OBSERVED={progress.get('completed', 0)} "
           f"UNIVERSE={len(universe)} SOURCE={universe_source} FAMILY_REFERENCE={family_reference_state} "
           f"LATE_T1_ONLY={str(is_late_observation_window(current)).lower()} CALLS={client.calls_total} "
           f"OAUTH={client.calls_oauth} BATCH={len(batch)} BATCH_READY={batch_ready} "
           f"BATCH_FRESH={progress.get('batch_provider_fresh', 'NO_VERIFICADO')}")
-    return 0
+    return 0 if family_ok else 2
 
 
 def oauth_health(*, verify_rest=False):
@@ -657,9 +691,22 @@ def _run_collector(options):
     if options.oauth_health:
         return oauth_health(verify_rest=options.verify_rest)
 
+    release_diagnostic = (options.funds_only and not options.pending_funds_only
+                          and options.max_fund_steps == 64)
+
+    def failed(code, reason):
+        return emit_failure(code, reason) if release_diagnostic else code
+
     def collect():
-        return (collect_funds(max_steps=options.max_fund_steps, pending_only=options.pending_funds_only)
-                if options.funds_only else main())
+        if not release_diagnostic:
+            return (collect_funds(max_steps=options.max_fund_steps, pending_only=options.pending_funds_only)
+                    if options.funds_only else main())
+        try:
+            return collect_funds(max_steps=options.max_fund_steps, pending_only=options.pending_funds_only)
+        except Exception:
+            # The original uncaught Python failure exited 1. Preserve it
+            # without exposing a traceback or guessing its root cause.
+            return failed(1, "COLLECTOR_UNEXPECTED_FAILURE")
 
     raw = os.getenv("POROTA_IOL_COLLECTOR_DISPATCH")
     if (raw is None and DEFAULT_ROOT != Path("/app/data/market")
@@ -668,15 +715,15 @@ def _run_collector(options):
         return collect()
     match = re.fullmatch(r"([1-9][0-9]{0,19}),(45|110|300)", raw or "")
     if not match:
-        return 78
+        return failed(78, "DISPATCH_INVALID")
     started, budget = map(int, match.groups())
     expected = (45 if options.pending_funds_only else
                 300 if options.funds_only and options.max_fund_steps == 64 else 110)
     if budget != expected:
-        return 78
+        return failed(78, "DISPATCH_BUDGET_MISMATCH")
     deadline = started + budget * 1_000_000_000
     if not started <= monotonic_ns() < deadline:
-        return 124
+        return failed(124, "DISPATCH_EXPIRED")
 
     from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, source_cycle_lock
     with ExitStack() as owner:
@@ -685,25 +732,30 @@ def _run_collector(options):
             meta = _CUSTODY.lstat()
             if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid()
                     or stat.S_IMODE(meta.st_mode) != 0o700):
-                return 78
+                return failed(78, "COLLECTOR_CUSTODY_UNSAFE")
             owner.enter_context(source_cycle_lock(_CUSTODY / "owner.lock"))
             if not _claim_dispatch(started):
-                return 75
+                return failed(75, "DISPATCH_ALREADY_CLAIMED")
         except SourceCycleBlocked as exc:
-            return 75 if str(exc) == "SOURCE_CYCLE_LOCK_BUSY" else 78
+            return (failed(75, "COLLECTOR_OWNER_BUSY") if str(exc) == "SOURCE_CYCLE_LOCK_BUSY"
+                    else failed(78, "COLLECTOR_OWNER_UNSAFE"))
         except OSError:
-            return 78
+            return failed(78, "COLLECTOR_CUSTODY_UNSAFE")
         remaining = deadline - monotonic_ns()
         if remaining <= 0:
-            return 124
+            return failed(124, "COLLECTOR_DEADLINE_EXPIRED")
         # The child retains the lock even if the Docker CLI disappears.
         previous = signal.signal(signal.SIGALRM, _expire_collector)
         try:
             signal.setitimer(signal.ITIMER_REAL, remaining / 1_000_000_000)
             if monotonic_ns() >= deadline:
-                return 124  # Descheduled between measuring and arming the timer.
+                return failed(124, "COLLECTOR_DEADLINE_EXPIRED")
             code = collect()
-            return code if monotonic_ns() < deadline else 124
+            return code if monotonic_ns() < deadline else failed(124, "COLLECTOR_DEADLINE_EXPIRED")
+        except SystemExit as exc:
+            if release_diagnostic and exc.code == 124:
+                return failed(124, "COLLECTOR_DEADLINE_EXPIRED")
+            raise
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)

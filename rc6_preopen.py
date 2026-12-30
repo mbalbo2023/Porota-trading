@@ -676,7 +676,30 @@ def blocked_history_timers():
             'policy': 'RC6_HISTORY_QUARANTINE'}
 
 
-def required_timers(deploy_scheduler_candidate=None):
+ROOTLESS_PAUSE_TIMER_POLICY = 'ROOTLESS_ACTIVE_OBSERVATION_NO_GO'
+
+
+def _rootless_pause_timer_observation(unit, rc1, enabled, rc2, active):
+    """Verified V2 PAUSE does not disable the preserved rootless observer timer.
+
+    The timer is topology only; a last failed service remains advisory under
+    PAUSE, never a successful current T-10 witness. The separate scheduled
+    receipt must still establish exact session/release/systemd corroboration.
+    """
+    service_rc, service, _ = cmd(['systemctl','show',unit,'-p','Unit','--value'])
+    if (rc1 != 0 or enabled != 'enabled' or rc2 != 0 or active != 'active'
+            or service_rc != 0 or service != 'porota-preopen-rc6.service'):
+        return False, False, 'unknown'
+    load_rc, loaded, _ = cmd(['systemctl','show',service,'-p','LoadState','--value'])
+    state_rc, state, _ = cmd(['systemctl','is-active',service])
+    good = (load_rc == 0 and loaded == 'loaded' and
+            ((state_rc == 0 and state == 'active') or
+             (state_rc == 3 and state in {'inactive','failed'}) or
+             (state_rc in (0,3) and state in {'activating','deactivating','reloading'})))
+    return good, good and state == 'failed', state if good else 'unknown'
+
+
+def required_timers(deploy_scheduler_candidate=None, *, rootless_observation=False):
     values = {}
     ok = True
     optional_source_alerts = []
@@ -684,6 +707,8 @@ def required_timers(deploy_scheduler_candidate=None):
     operator_pause_timer = None
     operator_pause_sha = None
     operator_no_go_continuation = None
+    rootless_pause_observation = False
+    rootless_pause_previous_failure = False
     preserved_iol_timer = None
     checked_at = datetime.now(TZ)
     today_ar = checked_at.date().isoformat()
@@ -703,6 +728,14 @@ def required_timers(deploy_scheduler_candidate=None):
             if operator_pause_v2 is not None:
                 operator_pause_sha = operator_pause_v2['receipt_sha256']
                 operator_pause_operation = _operator_v2_pause_operation(operator_pause_v2)
+                if rootless_observation is True:
+                    # Only the real rootless scheduled/revalidation path with
+                    # a trusted V2 PAUSE qualifies. Legacy dry/deploy reports
+                    # keep their historical exact disabled-timer contract.
+                    if (os.environ.get('POROTA_RUNTIME_BACKEND') != 'ROOTLESS'
+                            or _rootless_identity() is None):
+                        raise ValueError('PREOPEN_ROOTLESS_PAUSE_IDENTITY_UNVERIFIED')
+                    rootless_pause_observation = True
             else:
                 proof = suspend.exact_a176_operator_no_go_continuation(
                     **({'historical_anchor': True} if today_ar > '2026-10-29' else {}))
@@ -723,7 +756,7 @@ def required_timers(deploy_scheduler_candidate=None):
                                             else 'A180-NO-GO-' + proof['receipt_sha256'][:16])
             day = today_ar
         except (OSError, ValueError, TypeError, KeyError, AttributeError,
-                json.JSONDecodeError) as exc:
+                json.JSONDecodeError, rootless.Hold) as exc:
             return {'state':'RED','units':values,'reason':type(exc).__name__}
     if deploy_scheduler_candidate is not None:
         # A canonical intraday deployment intentionally pauses its exact
@@ -807,7 +840,11 @@ def required_timers(deploy_scheduler_candidate=None):
         rc2, active, _ = cmd(['systemctl','is-active',unit])
         optional_degraded = False
         if deploy_scheduler_candidate is None:
-            if unit == operator_pause_timer:
+            if unit == operator_pause_timer and rootless_pause_observation:
+                good, optional_degraded, service_state = _rootless_pause_timer_observation(
+                    unit, rc1, enabled, rc2, active)
+                rootless_pause_previous_failure = optional_degraded
+            elif unit == operator_pause_timer:
                 service_rc, service, _ = cmd(['systemctl','show',unit,'-p','Unit','--value'])
                 service_state = (cmd(['systemctl','is-active',service])[1]
                                  if service_rc == 0 and service ==
@@ -862,6 +899,14 @@ def required_timers(deploy_scheduler_candidate=None):
         values[unit] = {'state':'AMBER' if optional_degraded and good else
                         'GREEN' if good else 'RED',
                         'enabled':enabled,'active':active}
+        if unit == operator_pause_timer and rootless_pause_observation:
+            values[unit].update(service_unit='porota-preopen-rc6.service' if good else None,
+                                service_state=service_state,
+                                scheduled_t10_state='NO_VERIFICADO',
+                                reason=('ROOTLESS_PAUSE_T10_PREVIOUS_SERVICE_FAILED'
+                                        if optional_degraded else
+                                        'ROOTLESS_PAUSE_OBSERVATION_TOPOLOGY_ONLY' if good else
+                                        'ROOTLESS_PAUSE_OBSERVATION_TOPOLOGY_UNVERIFIED'))
         if (unit == preserved_iol_timer and deploy_scheduler_candidate is not None
                 and optional_degraded and good):
             values[unit]['service_unit'] = service
@@ -870,6 +915,12 @@ def required_timers(deploy_scheduler_candidate=None):
             optional_source_alerts.append(unit)
         ok = ok and good
     output = {'state':'GREEN' if ok else 'RED','units':values}
+    if rootless_pause_observation:
+        output['operator_pause_timer_policy'] = ROOTLESS_PAUSE_TIMER_POLICY
+        if ok and rootless_pause_previous_failure:
+            # Preserve the existing sanitized transport code; the row now
+            # distinguishes a known failed service from absent timer topology.
+            output.update(state='AMBER', reason='T10_TIMER_NOT_READY')
     if optional_source_alerts:
         output['optional_source_alerts'] = optional_source_alerts
     if operator_pause_timer is not None:
@@ -1000,6 +1051,10 @@ def foreign_market_policy(today):
 
 
 def _intraday_timer_check(check):
+    # A wrong rootless paused observation topology is not merely missing T10.
+    # Prior service failure is already separately reported AMBER under V2 PAUSE.
+    if check.get("operator_pause_timer_policy") == ROOTLESS_PAUSE_TIMER_POLICY:
+        return check
     units = check.get("units")
     if (check.get("state") == "RED" and isinstance(units, dict)
             and {unit for unit, value in units.items() if value.get("state") == "RED"}
@@ -1038,7 +1093,11 @@ def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gat
                  'blocking_minimum':BLOCKING_MIN_FREE_BYTES,
                  'target':TARGET_FREE_BYTES,
                  'reason':'RUNTIME_RESERVE_BELOW_TARGET' if disk_state == 'AMBER' else None},
-        'required_rc6_timers': required_timers(deploy_scheduler_candidate),
+        'required_rc6_timers': (required_timers(rootless_observation=True)
+                                if phase_override is None and deploy_scheduler_candidate is None
+                                and (publish_paper_gate or revalidate_release is not None)
+                                and os.environ.get('POROTA_RUNTIME_BACKEND') == 'ROOTLESS'
+                                else required_timers(deploy_scheduler_candidate)),
         'byma_morning_watch': byma_morning_watch(
             today, allow_latest_safe=phase_override is not None, now=now),
         'iol_reference_fallback': iol_reference_state(today),

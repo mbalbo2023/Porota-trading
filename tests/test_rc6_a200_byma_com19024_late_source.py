@@ -205,7 +205,7 @@ class BymaLateSourceTest(unittest.TestCase):
             temp = target.with_suffix(".new")
             temp.write_text("{}", encoding="utf-8")
             os.replace(temp, target)
-            return SimpleNamespace(returncode=0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE READY=1\n")
+            return SimpleNamespace(returncode=0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE QUOTE_REFERENCE=UPDATED FAMILY_REFERENCE=NOT_DUE_LATE_T1_SCOPE READY=1\n")
 
         result = dispatch.run_cycle(now=local(2, 17), db=self.db,
                                     market_root=self.market, lock=self.root / "lock", runner=runner)

@@ -155,7 +155,7 @@ def catalog(tmp_path):
 def test_hosted_synthetic_canary_separate_ninth_pin(catalog):
     from scripts import rc6_workflow_authority_guard as guard
     evidence = guard.verify(catalog)
-    assert evidence["catalog_size"] == 16 and evidence["stage"] == "CONFIGURED_MAIN"
+    assert evidence["catalog_size"] == 18 and evidence["stage"] == "CONFIGURED_MAIN"
     assert not (catalog/guard.PRECLAIM_WORKFLOW_PATH).exists()
     assert not (catalog/guard.WORKFLOWS/guard.ACCESS_NAME).exists()
     assert (catalog/guard.ACCESS_ARCHIVE).is_file()

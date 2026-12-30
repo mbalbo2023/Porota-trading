@@ -17,6 +17,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import rc6_rca_learning as rca
 from scripts.porota_rootless_jobs import learning_failure_receipt_valid
+from scripts.rc6_fund_release_failure import KNOWN_SIGNATURES as FCI_RELEASE_FAILURE_SIGNATURES
 
 MAX_RECEIPT_BYTES = 2 * 1024 * 1024
 DEPLOY = "porota.rootless.deploy.v1"
@@ -391,6 +392,22 @@ def normalize(receipt_bytes: bytes, metadata: object, *, expected_schema: str | 
                 if component:
                     events.append(event(component, phase, state, code))
             relay = receipt.get("release_evidence")
+            deploy_phases = receipt.get("deployment_phases")
+            if (state == "BLOQUEADO" and phase == "COMPLETE"
+                    and receipt.get("transport_failure") == "RELEASE_EVIDENCE_REFRESH_INCOMPLETE"
+                    and type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0
+                    and type(deploy_phases) is dict
+                    and isinstance(deploy_phases.get("physical_installation"), dict)
+                    and deploy_phases["physical_installation"].get("state") == "DESPLEGADO"
+                    and isinstance(deploy_phases.get("initial_health"), dict)
+                    and deploy_phases["initial_health"].get("state") == "VALIDADO_RUNTIME"
+                    and type(relay) is dict and set(relay) == {"state", "source", "role", "exit_code", "reason"}
+                    and relay["state"] == "NO_VERIFICADO" and relay["source"] == "RC6_RELEASE_EVIDENCE"
+                    and relay["role"] == "release_evidence" and type(relay["exit_code"]) is int
+                    and relay["exit_code"] == 1 and type(relay["reason"]) is str
+                    and relay["reason"] in FCI_RELEASE_FAILURE_SIGNATURES):
+                # Known boundary symptom, not an independently confirmed RCA.
+                events.append(event("fci_release_source", "FCI_RELEASE_SOURCE_REFRESH", state, relay["reason"]))
             if isinstance(relay, dict) and "learning_failure" in relay:
                 details = relay["learning_failure"]
                 if not learning_failure_receipt_valid(details, receipt):

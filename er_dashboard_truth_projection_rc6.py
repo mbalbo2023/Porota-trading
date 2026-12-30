@@ -184,7 +184,9 @@ def _family_summary(payload):
                                   "as_of": observed.get(section), "last_attempt_at": attempted,
                                   "transport": payload.get("source"), "authority": "OBSERVE_ONLY"}
     return {"state": cache_state, "sections": sections,
+            # LKG is useful historical context, but it is not a publication clock.
             "as_of": attempted or payload.get("last_known_good_at"),
+            "publication_at": attempted,
             "last_known_good_at": payload.get("last_known_good_at")}
 
 

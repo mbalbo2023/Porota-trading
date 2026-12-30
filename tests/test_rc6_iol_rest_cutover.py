@@ -221,7 +221,9 @@ def test_source_dispatch_requires_release_database_identity_before_children(tmp_
         calls.append(name)
         assert kwargs["env"]["POROTA_IOL_OPERATIONAL_DB"] == str(db)
         (market / output).write_text("{}")
-        return SimpleNamespace(returncode=0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE READY=1")
+        if name == "iol":
+            (market / "iol_family_reference_latest.json").write_text("{}")
+        return SimpleNamespace(returncode=0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE QUOTE_REFERENCE=UPDATED FAMILY_REFERENCE=UPDATED READY=1")
     kwargs = {"now": NOW, "db": db, "market_root": market, "lock": tmp_path / "lock", "runner": runner}
     with pytest.raises(dispatch.SourceCycleBlocked, match="PAPER_DATABASE_IDENTITY_UNVERIFIED"):
         dispatch.run_cycle(**kwargs, release_database={**sealed, "inode": 0})
