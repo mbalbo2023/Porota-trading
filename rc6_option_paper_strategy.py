@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
-from be_paper_engine import Quote
+from rc6_market_quote_contract import Quote
 from bq_exit_policy import PaperSessionPolicy
 from bs_instrument_contracts import (InstrumentContract, aware_datetime,
                                      decimal_value, family_name, utc_microseconds)

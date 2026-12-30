@@ -361,11 +361,11 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 39,
-      "declared_selector_sha256": "76d746060dc25935ebd5f1786e0602ea48ecea27e63cf4f78b841e3605d00042",
+      "declared_selector_sha256": "94b55dfebce78c569d2e3290233480eceb5bfebe959c6cb5f9ec57ddfbfd6255",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_rootless_setup.py",
-      "source_blob": "276ae23306b7f9463d31d2e901837951432dfb26",
-      "source_sha256": "2dec9d422b19aaea4817db571c7c187e93388e213d0d85465f7b1b2a7533c53a",
+      "source_blob": "db5b30879ab1d1183c98606e2bd63a077abbb59e",
+      "source_sha256": "c44eda3e47892550a377684c8ae5a0306be6885ed8e2d29f597472af5f6a4d98",
       "whole_historical": true
     },
     {

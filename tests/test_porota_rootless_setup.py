@@ -19,6 +19,13 @@ except ImportError:
     setup = None
 
 
+def _fixture_directory(path, *, mode=0o755, parents=False, exist_ok=False):
+    """Explicit trusted fixture modes independent of ordinary or group umask."""
+    if parents and not path.parent.exists():
+        _fixture_directory(path.parent, parents=True)
+    path.mkdir(mode=mode, exist_ok=exist_ok)
+
+
 class InspectTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(setup, "rootless inspection must exist before migration")
@@ -123,6 +130,7 @@ class InspectTests(unittest.TestCase):
         actual.write_text("[Service]\nUser=porotaadmin\nEnvironment=TOKEN=private-env-value MODE=PAPER\n"
             "EnvironmentFile=/etc/porota/secrets.env\n"
             "ExecStart=/bin/bash -c '/usr/bin/python3 /opt/porota-trading/job.py --token private-argument https://secret.invalid/token'\n")
+        actual.chmod(0o644)
         raw = actual.read_bytes()
         original_open, original_stat = os.open, os.lstat
         def opened(path, flags, *args, **kwargs):
@@ -244,12 +252,13 @@ class PrepareTests(unittest.TestCase):
                   "exec-opts": ["native.cgroupdriver=systemd"], "live-restore": False}
         if new_config:
             config.update(features={"containerd-snapshotter": False}, **{"storage-driver": "overlay2"})
-        self.config_path.parent.mkdir(parents=True, mode=0o700)
+        _fixture_directory(self.config_path.parent, parents=True, mode=0o700)
         self.config_path.write_text(json.dumps(config, sort_keys=True) + "\n")
         self.config_path.chmod(0o600)
-        self.unit_path.parent.mkdir(parents=True, mode=0o700)
+        _fixture_directory(self.unit_path.parent, parents=True, mode=0o700)
         self.unit_path.write_bytes(setup.daemon_configuration(self.identity, "/usr/bin/dockerd-rootless.sh")[2])
-        self.identity.store.mkdir(parents=True, mode=0o710)
+        self.unit_path.chmod(0o644)
+        _fixture_directory(self.identity.store, parents=True, mode=0o710)
         self.identity.store.chmod(0o710)
         self.daemon_active = True
         self.info.update(Driver="overlayfs", DriverStatus=[["driver-type", "io.containerd.snapshotter.v1"]])
@@ -269,11 +278,11 @@ class PrepareTests(unittest.TestCase):
         # A separate regression reproduces the host's actual umask 002 / 0775.
         (self.identity.state / "attempts").chmod(0o755)
         directory = self.identity.state / "releases" / source
-        directory.mkdir(parents=True, mode=0o700)
+        _fixture_directory(directory, parents=True, mode=0o700)
         raw = (json.dumps(release, sort_keys=True) + "\n").encode()
         host.atomic_write(directory / "release.json", raw)
         journal = self.identity.state / "attempts" / "123-1" / "receipt.json"
-        journal.parent.mkdir(parents=True, mode=0o700)
+        _fixture_directory(journal.parent, parents=True, mode=0o700)
         host.write_json(journal, {"schema": "porota.rootless.deploy.v1", "state": "NO_VERIFICADO",
             "phase": "LOAD", "source_sha": source, "source_tree": tree, "image_id": config_id,
             "roles": {}, "transition_started": False, "release_manifest_sha256": hashlib.sha256(raw).hexdigest()})
@@ -294,7 +303,7 @@ class PrepareTests(unittest.TestCase):
         self.assertFalse(any("restart" in command for command in self.commands))
 
     def test_store_rejects_unrecognized_modes_without_repair_or_daemon_mutation(self):
-        self.identity.store.mkdir(parents=True, mode=0o700)
+        _fixture_directory(self.identity.store, parents=True, mode=0o700)
         for mode in (0o711, 0o750, 0o755, 0o770, 0o777, 0o1710):
             with self.subTest(mode=oct(mode)):
                 self.commands.clear()
@@ -310,7 +319,7 @@ class PrepareTests(unittest.TestCase):
                 self.assertFalse(any(set(command) & {"restart", "enable", "rm"} for command in self.commands))
 
     def test_store_rejects_foreign_owner_before_daemon_mutation(self):
-        self.identity.store.mkdir(parents=True, mode=0o700)
+        _fixture_directory(self.identity.store, parents=True, mode=0o700)
         original_stat = Path.stat
         def foreign_owner(path, *args, **kwargs):
             observed = original_stat(path, *args, **kwargs)
@@ -328,8 +337,8 @@ class PrepareTests(unittest.TestCase):
 
     def test_store_rejects_alias_without_touching_target(self):
         target = self.home / "foreign-store"
-        target.mkdir(mode=0o700)
-        self.identity.store.parent.mkdir(parents=True)
+        _fixture_directory(target, mode=0o700)
+        _fixture_directory(self.identity.store.parent, parents=True)
         self.identity.store.symlink_to(target, target_is_directory=True)
         before = target.stat()
         with self.preparation(), self.assertRaisesRegex(host.Hold, "PATH_ALIAS"):
@@ -345,7 +354,7 @@ class PrepareTests(unittest.TestCase):
         for directory in (self.config_path.parent, self.identity.state):
             with self.subTest(directory=directory.name):
                 self.commands.clear()
-                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                _fixture_directory(directory, parents=True, exist_ok=True, mode=0o700)
                 directory.chmod(0o710)
                 try:
                     with self.preparation(), self.assertRaisesRegex(host.Hold, "PRIVATE_DIRECTORY_REQUIRED"):
@@ -607,7 +616,7 @@ class PrepareTests(unittest.TestCase):
     def test_access_repair_preserves_data_mode_inode_and_unrelated_private_file(self):
         base = self.home / "root"
         for name in (".secrets", "data/diagnosticos", "data/paper_v17"):
-            (base / name).mkdir(parents=True)
+            _fixture_directory(base / name, parents=True)
         (base / "data").chmod(0o750)
         for name in (".env", ".secrets/ppi_production.json", ".secrets/unrelated",
                      "data/diagnosticos/dashboard_preview_v1633.env", "data/paper_v17/observer_v17.db"):
@@ -643,10 +652,10 @@ class LegacyTransitionTests(unittest.TestCase):
         self.identity = host.Identity(os.getuid(), os.getgid(), "porotaadmin", self.source / "home")
         self.name = "porota-functional-health-rc6.timer"
         unit = self.source / "systemd" / self.name
-        unit.parent.mkdir()
+        _fixture_directory(unit.parent)
         unit.write_bytes(b"[Timer]\nOnBootSec=1min\n")
         policy = self.source / "ops/policy/host-control-plane-reconciliation-v2.json"
-        policy.parent.mkdir(parents=True)
+        _fixture_directory(policy.parent, parents=True)
         policy.write_text(json.dumps({"units": {"systemd/" + self.name: {"role": "RETIRED_TIMER"}}}))
         self.digest = hashlib.sha256(unit.read_bytes()).hexdigest()
         self.units = [{"name": self.name, "policy_role": "RETIRED_TIMER", "LoadState": "loaded",

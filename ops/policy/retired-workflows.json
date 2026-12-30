@@ -4513,5 +4513,69 @@
     "timer_mutation_authority": false,
     "worker_liveness_authority": false,
     "workflow_authority": false
+  },
+  "github_managed_private_provisioner_source_custody_20261230": {
+    "archive_authority": false,
+    "artifact_admission": false,
+    "automatic_go": false,
+    "calendar_approval_authority": false,
+    "continuous_liveness_authority": false,
+    "current_catalog_files_sha256": {
+      "ops/policy/rc6-dual-suite-plan-v1.json": "a6fb15e58b8ea4de44dcf529a7fc7801b73fe2ca8997fc872d55bf5bf1bdb5d4",
+      "tests/test_rc6_a386_source_custody_successor.py": "1400af4350e03b192b365a841d22c1997ad6382bf7432a59d8b517e29b2b1fd7",
+      "tests/test_rc6_ancestor_catalog_custody.py": "91013e190e93632014a996298449e625198316e67effc04dbabbaad93840dad9",
+      "tests/test_rc6_current_metadata_broad_authority.py": "e6577a07671bdedfc2400687482ef07732927950b2df3a500969fdae67c84b9a",
+      "tests/test_rc6_fci_namespace_authority_v2.py": "a2c293ea31a1ec43c01a4702d130b220f642de49e5c0a0330f1bf78bb821638d"
+    },
+    "current_host_sha256": "1f580167cacd9d1dee251e3b797c2ccc17fff317d5cc75ccc4506286a140a630",
+    "current_product_fixture_sha256": {
+      "tests/test_porota_rootless_host.py": "b1d02c812226f88312bd3d4db4859568f4349e6f5ce4b56971d80ab0c4ce3bc8",
+      "tests/test_porota_rootless_setup.py": "c44eda3e47892550a377684c8ae5a0306be6885ed8e2d29f597472af5f6a4d98"
+    },
+    "deletion_authority": false,
+    "disk_cleanup_authority": false,
+    "existing_directory_repair_authority": false,
+    "fcimetadata_content_authority": false,
+    "historical_hash_custody": false,
+    "historical_ingest_authority": false,
+    "host_utilization_authority": false,
+    "installed_source_custody_authority": false,
+    "integral_audit_authority": false,
+    "mutation_authority": false,
+    "new_files_sha256": {
+      "scripts/rc6_provisioner_source_custody.py": "efc6e8defba1da3943b2791155e923181ba7ea9afd5fee2146b678d1872d01f5",
+      "tests/test_rc6_provisioner_private_dir.py": "e6f32dbf1b8fca6e7c33a452918edc5b900b3d6cd7ba5f478acfc8d722ff6071"
+    },
+    "permission_mutation_authority": false,
+    "previous_access_retirement_revision_sha256": "85303c903071d7a048c6c28c7d79fbe212465d9d8c7372951885fb37e6f17c3f",
+    "previous_ancestor_catalog_revision_sha256": "cdaac9cd79cbdbd56eaf6c29b06a3172945a4442e35ecbc06b34d03f36a679f3",
+    "prior_catalog_files_sha256": {
+      "ops/policy/rc6-dual-suite-plan-v1.json": "c0188955b90a6871d3706a0c19208e038e3a4b9bb2977fc6e6ee8a6b766a2c80",
+      "tests/test_rc6_a386_source_custody_successor.py": "cd7536ec7936a513c1616933b77f6d9b810a4c666c7dd88d275ecfc0efca5d6e",
+      "tests/test_rc6_ancestor_catalog_custody.py": "b44b690fc3f1558b4e431e786de27e988bb307162fbdf209a02c2df178f64cb4",
+      "tests/test_rc6_current_metadata_broad_authority.py": "9b419174d0f0d9a33985b50310e5afe7be05b2c9931fd65f8da7ce022a6ad1de",
+      "tests/test_rc6_fci_namespace_authority_v2.py": "dd4119cb85ea3cf660ca6e50c5d83aaf65681a3be208284044473bf9e587c950"
+    },
+    "prior_host_sha256": "4586807f385f8330f177a93187795fed61b98266b61f2b79c2fde3ec0f2ebd6a",
+    "prior_product_fixture_sha256": {
+      "tests/test_porota_rootless_host.py": "d65c879e266afa48c9597ce0afbbf26ab81811ad4216114b38005315962be57f",
+      "tests/test_porota_rootless_setup.py": "2dec9d422b19aaea4817db571c7c187e93388e213d0d85465f7b1b2a7533c53a"
+    },
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "provider_authority": false,
+    "rearm_authority": false,
+    "refresh_authority": false,
+    "release_authority": false,
+    "repair_authority": false,
+    "retired_reclaim_authority": false,
+    "role": "CURRENT_SOURCE_CUSTODY_ONLY",
+    "runtime_authority": false,
+    "schema": "rc6.private-provisioner-source-custody.v1",
+    "selector_exclusion_authority": false,
+    "server_enforced_read_only": false,
+    "source_stage": "CONFIGURED_MAIN",
+    "timer_mutation_authority": false,
+    "worker_liveness_authority": false,
+    "workflow_authority": false
   }
 }

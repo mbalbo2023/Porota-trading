@@ -29,8 +29,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from ak_byma_t1_source_clock import estado_negociacion_historica_byma
-
-CUTOFF = date(2026, 9, 21)
+from rc6_history_cutoff_contract import HISTORY_REPAIR_CUTOFF as CUTOFF
 # First-history repair is explicitly bounded: it is never an unbounded query.
 BOOTSTRAP_START = CUTOFF - timedelta(days=365)
 FAMILIES = {"ACCIONES", "CEDEARS"}

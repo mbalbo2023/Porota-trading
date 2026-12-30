@@ -452,6 +452,9 @@ ANCESTOR_METADATA_REVISION_SHA256 = "11301e4d8374d406e5bf7f153f843e9ad19d4c1e131
 from scripts import rc6_ancestor_catalog_custody as ancestor_catalog_custody
 ANCESTOR_CATALOG_CUSTODY_REVISION = ancestor_catalog_custody.REVISION
 ANCESTOR_CATALOG_CUSTODY_REVISION_SHA256 = "cdaac9cd79cbdbd56eaf6c29b06a3172945a4442e35ecbc06b34d03f36a679f3"
+from scripts import rc6_provisioner_source_custody as provisioner_custody
+PROVISIONER_CUSTODY_REVISION = provisioner_custody.REVISION
+PROVISIONER_CUSTODY_REVISION_SHA256 = "beb881ab79bf992a00d3333db10a7afe496416d9c066082c92d42ef60c8856c3"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)
@@ -462,6 +465,7 @@ SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(a386_custody.NEW_PINS)
     | set(ancestor_metadata_authority.NEW_PATHS)
     | set(ancestor_catalog_custody.NEW_PINS)
+    | set(provisioner_custody.FIXTURE_FILES)
     | {fci_namespace_authority_v2.PLAN}))
 
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
@@ -1541,6 +1545,13 @@ def _ancestor_custody_validation(*,managed):
                 managed_stage=managed)
 
 
+def _provisioner_custody_validation(*,managed,ancestor_validation=None):
+    return dict(expected_revision_sha256=PROVISIONER_CUSTODY_REVISION_SHA256,
+                ancestor_validation=(ancestor_validation if ancestor_validation is not None
+                                     else _ancestor_custody_validation(managed=managed)),
+                managed_stage=managed)
+
+
 def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
     row=_fci_namespace_v2_row(manifest,managed=managed)
     if row is None:return pins
@@ -1557,6 +1568,10 @@ def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
             next_row, _ = ancestor_catalog_custody.validate_row(
                 manifest, **_ancestor_custody_validation(managed=managed))
             pins = ancestor_catalog_custody.effective_pins(pins, next_row)
+        if PROVISIONER_CUSTODY_REVISION in manifest:
+            provisioner, _ = provisioner_custody.validate_row(
+                manifest, **_provisioner_custody_validation(managed=managed))
+            pins = provisioner_custody.effective_pins(pins, provisioner)
         return pins
     except (ValueError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
@@ -2061,6 +2076,13 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 {path: bounded_pins[path] for path in ACCESS_RETIREMENT_BOUNDED_FILES},
                 "ACCESS_RETIREMENT_PREVIOUS_BOUNDED_PIN")
         bounded_pins.update(retirement["current_bounded_files_sha256"])
+        try:
+            bounded_pins = provisioner_custody.bounded_effective_pins(
+                root, manifest, bounded_pins, **_provisioner_custody_validation(managed=True))
+        except (ValueError,OSError,TypeError,KeyError):
+            raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PROVISIONER_CUSTODY_DENIED") from None
+    else:
+        require(PROVISIONER_CUSTODY_REVISION not in manifest, "PROVISIONER_CUSTODY_STAGE_DENIED")
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in bounded_pins.items()), "BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT")
@@ -2173,7 +2195,13 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
     preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed)
     require((ANCESTOR_METADATA_REVISION in manifest) == (ANCESTOR_CATALOG_CUSTODY_REVISION in manifest),
             "WORKFLOW_AUTHORITY_ANCESTOR_CATALOG_CUSTODY_PAIR")
-    if ANCESTOR_CATALOG_CUSTODY_REVISION in manifest:
+    if PROVISIONER_CUSTODY_REVISION in manifest:
+        try:
+            fci_names, broad_names = provisioner_custody.catalog_extensions(
+                root, manifest, yaml_load=_yaml, **_provisioner_custody_validation(managed=managed))
+        except (ValueError,OSError,TypeError,KeyError):
+            raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PROVISIONER_CUSTODY_DENIED") from None
+    elif ANCESTOR_CATALOG_CUSTODY_REVISION in manifest:
         try:
             fci_names, broad_names = ancestor_catalog_custody.catalog_extensions(
                 root, manifest, yaml_load=_yaml, **_ancestor_custody_validation(managed=managed))

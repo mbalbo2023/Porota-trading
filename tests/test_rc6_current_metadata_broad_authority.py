@@ -56,8 +56,11 @@ def test_exact_broad_scope_both_unmerged_successors_preserve_prior_rows_and_18_c
             expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,
             expected_broad_revision_sha256=guard.CURRENT_METADATA_BROAD_REVISION_SHA256,
             managed_stage=True,yaml_load=guard._yaml)
-    _,names=guard.ancestor_catalog_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
-        **guard._ancestor_custody_validation(managed=True))
+    with pytest.raises(a.Hold):
+        guard.ancestor_catalog_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
+            **guard._ancestor_custody_validation(managed=True))
+    _,names=guard.provisioner_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
+        **guard._provisioner_custody_validation(managed=True))
     assert names=={a.FILENAME}
     result=guard.verify(ROOT)
     assert result["catalog_size"]==20 and result["release_admission"] is False and result["runtime"]=="NO_VERIFICADO"

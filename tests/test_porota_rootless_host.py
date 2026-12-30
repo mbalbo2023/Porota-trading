@@ -21,6 +21,13 @@ try:
 except ImportError:
     host = None
 
+def _fixture_directory(path, *, mode=0o755, parents=False, exist_ok=False):
+    """Explicit trusted fixture modes independent of ordinary or group umask."""
+    if parents and not path.parent.exists():
+        _fixture_directory(path.parent, parents=True)
+    path.mkdir(mode=mode, exist_ok=exist_ok)
+
+
 SHA = "a" * 40
 TREE = "b" * 40
 IMAGE = "sha256:" + "c" * 64
@@ -445,7 +452,7 @@ class RootlessContracts(unittest.TestCase):
             self.assertEqual({k: v for k, v in env.items() if k.startswith("POROTA_ARCHIVE_HISTORY_")},
                              host.ARCHIVE_LOCAL_HISTORY)
         attempts = self.base / "attempts"
-        (attempts / "next").mkdir(parents=True, mode=0o700)
+        _fixture_directory(attempts / "next", parents=True, mode=0o700)
         secret = attempts / "next" / host.IOL_CREDENTIALS_FILE
         host.write_iol_credentials(secret, config)
         self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
@@ -728,8 +735,8 @@ class RootlessContracts(unittest.TestCase):
         stage = self.base / "stage"
         release_dir = stage / "release"
         source = stage / "source"
-        release_dir.mkdir(parents=True)
-        source.mkdir()
+        _fixture_directory(release_dir, parents=True)
+        _fixture_directory(source)
         compose = source / "compose.rootless.yml"
         compose.write_text("services: {}\n")
         identity = host.Identity(os.getuid(), os.getgid(), "test", self.base)
@@ -1121,7 +1128,7 @@ class RootlessContracts(unittest.TestCase):
 
     def test_release_marker_is_accepted_only_after_real_postflight_signal(self):
         from scripts.rc6_operator_paper_rearm import _validated_paper_release
-        (self.base / "data").mkdir()
+        _fixture_directory(self.base / "data")
         release = {"source_sha": SHA, "source_tree": TREE, "image_id": IMAGE,
                    "members": {"porota-predeploy-image.tar.gz": {"sha256": "e" * 64}}}
         kwargs = {"marker_path": self.base / "data/deploy/CURRENT_STATE_V2.json",
@@ -1188,7 +1195,7 @@ class RootlessContracts(unittest.TestCase):
     def test_persisted_source_survives_staging_without_copying_or_creating_data(self):
         identity = host.Identity(os.getuid(), os.getgid(), "test", self.base)
         stage = self.base / "stage"
-        stage.mkdir()
+        _fixture_directory(stage)
         content = b"print('source only')\n"
         manifest = json.dumps({"files": [{"path": "scripts/job.py", "bytes": len(content),
             "sha256": hashlib.sha256(content).hexdigest()}]}).encode()
@@ -1217,8 +1224,8 @@ class PreservedSourcesTests(unittest.TestCase):
         self.identity = host.Identity(os.getuid(), os.getgid(), "deploy-user", home)
         self.root = home / "project"
         self.source = self.identity.state / "releases" / SHA / "source"
-        (self.root / "scripts").mkdir(parents=True)
-        (self.source / "scripts").mkdir(parents=True)
+        _fixture_directory(self.root / "scripts", parents=True)
+        _fixture_directory(self.source / "scripts", parents=True)
         files = []
         for name in host.PRESERVED_RELEASE_SOURCES:
             data = f"verified {name}\n".encode()
@@ -1229,6 +1236,8 @@ class PreservedSourcesTests(unittest.TestCase):
         self.publisher = self.root / host.PRESERVED_RELEASE_SOURCES[2]
         self.exporter.write_bytes(b"old exporter")
         self.publisher.write_bytes(b"old evidence publisher")
+        self.exporter.chmod(0o644)
+        self.publisher.chmod(0o644)
         self.unit_user = self.identity.name
 
     def unit_properties(self, arguments, **kwargs):
@@ -1289,10 +1298,10 @@ class AttemptsDirectoryTests(unittest.TestCase):
         self.assertEqual((after.st_ino, after.st_ctime_ns), (before.st_ino, before.st_ctime_ns))
 
     def test_only_the_owned_parent_descriptor_is_tightened_and_generic_guard_stays_strict(self):
-        self.attempts.mkdir()
+        _fixture_directory(self.attempts)
         self.attempts.chmod(0o775)
         journal = self.attempts / "1-1/receipt.json"
-        journal.parent.mkdir(mode=0o700)
+        _fixture_directory(journal.parent, mode=0o700)
         journal.write_bytes(b"preserved journal bytes")
         journal.chmod(0o600)
         before_stat = journal.stat()
@@ -1323,7 +1332,7 @@ class AttemptsDirectoryTests(unittest.TestCase):
         self.assertEqual(self.identity.state.stat().st_mode & 0o777, 0o750)
 
     def test_foreign_parent_or_state_owner_is_never_repaired(self):
-        self.attempts.mkdir()
+        _fixture_directory(self.attempts)
         self.attempts.chmod(0o775)
         original = os.fstat
         for target in (self.identity.state, self.attempts):
@@ -1341,7 +1350,7 @@ class AttemptsDirectoryTests(unittest.TestCase):
 
     def test_alias_or_regular_file_cannot_be_adopted_as_attempts_directory(self):
         target = self.home / "other"
-        target.mkdir(mode=0o700)
+        _fixture_directory(target, mode=0o700)
         self.attempts.symlink_to(target, target_is_directory=True)
         with self.assertRaisesRegex(host.Hold, "ATTEMPTS_DIRECTORY_CUSTODY"):
             host.private_attempts_dir(self.identity)
@@ -1371,15 +1380,15 @@ class DeploymentFailureTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "root"
-        self.root.mkdir()
+        _fixture_directory(self.root)
         self.home = Path(self.temp.name) / "home"
-        self.home.mkdir()
+        _fixture_directory(self.home)
         self.identity = host.Identity(os.getuid(), os.getgid(), "test", self.home)
         host.private_dir(self.identity.store)
         host.private_dir(self.identity.state)
         from scripts.porota_rootless_jobs import LAUNCHER
         host.atomic_write(self.identity.state / host.SCHEDULER_LAUNCHER, LAUNCHER.encode())
-        (self.root / "data/paper_v17").mkdir(parents=True)
+        _fixture_directory(self.root / "data/paper_v17", parents=True)
         with sqlite3.connect(self.root / host.DB_RELATIVE) as connection:
             connection.executescript("CREATE TABLE observer_state(id,mode,real_orders_sent);"
                 "INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0);"
@@ -1841,7 +1850,7 @@ class DeploymentFailureTests(unittest.TestCase):
         current = self.identity.state / "current.json"
         previous = current.read_bytes()
         marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
-        marker.parent.mkdir()
+        _fixture_directory(marker.parent)
         marker.write_text('{"validation_status":"VALIDADO_RUNTIME"}\n')
         with self.assertRaisesRegex(host.Hold, "PAPER_EXIT_CONTINUITY_OPEN_FUND"):
             manager.deploy(self.root, SHA, TREE, "next")
@@ -1890,7 +1899,7 @@ class DeploymentFailureTests(unittest.TestCase):
         current = self.identity.state / "current.json"
         before = current.read_bytes()
         marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
-        marker.parent.mkdir()
+        _fixture_directory(marker.parent)
         marker.write_text('{"validation_status":"VALIDADO_RUNTIME"}\n')
         with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value=phase), patch.object(
                 manager, "resume_cleanup", wraps=manager.resume_cleanup) as cleanup:
@@ -1922,7 +1931,7 @@ class DeploymentFailureTests(unittest.TestCase):
         manager = self.manager(previous=True)
         database = self.root / host.DB_RELATIVE
         archive = database.parent / "artifacts" / database.name / "dynamic-shadow-deferred-archive"
-        archive.mkdir(parents=True)
+        _fixture_directory(archive, parents=True)
         performance = database.parent / (database.name + ".performance.sqlite")
         pack = archive / "pack.json.gz"
         # Successor cap: exceed by exactly one byte, sparse files only.
@@ -1961,7 +1970,7 @@ class DeploymentFailureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             database = Path(temp) / "observer_v17.db"
             archive = database.parent / "artifacts" / database.name / "dynamic-shadow-deferred-archive"
-            archive.mkdir(parents=True)
+            _fixture_directory(archive, parents=True)
             perf = database.with_name(database.name + ".performance.sqlite")
             pack = archive / "pack.json.gz"
             # Historical sparse fixture remains a negative at its original cap.
@@ -2047,7 +2056,7 @@ class DeploymentFailureTests(unittest.TestCase):
         previous.update(cold2_pending={"state": "LEGACY_PENDING"}, cold2_custody={"legacy": "unused"})
         host.write_json(current_path, previous)
         cold2 = self.root / "data/deploy" / ("rc6-failed-cold-" + "a"*32)
-        cold2.parent.mkdir(exist_ok=True)
+        _fixture_directory(cold2.parent, exist_ok=True)
         cold2.symlink_to(self.root / "nonexistent-cold2-target")
         result = manager.deploy(self.root, SHA, TREE, "31-1")
         self.assertEqual(result["state"], "VALIDADO_RUNTIME")
@@ -2130,7 +2139,7 @@ class DeploymentFailureTests(unittest.TestCase):
         current = self.modern_paper_predecessor(manager)
         before = current.read_bytes()
         marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
-        marker.parent.mkdir()
+        _fixture_directory(marker.parent)
         marker.write_text('{"validation_status":"VALIDADO_RUNTIME"}\n')
         if active:
             # Exercise actual protected-custody reader, not an asserted status.
@@ -2224,7 +2233,7 @@ class DeploymentFailureTests(unittest.TestCase):
         current = self.identity.state / "current.json"
         before = current.read_bytes()
         marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
-        marker.parent.mkdir()
+        _fixture_directory(marker.parent)
         marker.write_text('{"validation_status":"VALIDADO_RUNTIME"}\n')
 
         def pause_read():

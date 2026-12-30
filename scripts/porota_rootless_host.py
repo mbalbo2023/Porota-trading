@@ -269,12 +269,81 @@ def read_regular(path, limit=131072):
 
 
 def private_dir(path):
+    """Create each missing component privately; never repair existing custody."""
     path = no_alias(path)
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    meta = path.stat()
-    require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == os.getuid() and not meta.st_mode & 0o077,
+    require(path.anchor == "/" and len(path.parts) > 1 and ".." not in path.parts,
             "PRIVATE_DIRECTORY_REQUIRED")
-    return path
+    uid = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    chain = []
+    descriptors = []
+
+    def fingerprint(meta):
+        return meta.st_dev, meta.st_ino, meta.st_uid, meta.st_gid, meta.st_mode
+
+    def named(parent, name, fd):
+        opened = os.fstat(fd)
+        visible = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        require(stat.S_ISDIR(opened.st_mode) and stat.S_ISDIR(visible.st_mode) and
+                fingerprint(opened) == fingerprint(visible), "PRIVATE_DIRECTORY_REQUIRED")
+        return opened
+
+    def stable():
+        require(fingerprint(os.fstat(descriptors[0])) == root_identity and
+                fingerprint(os.stat("/", follow_symlinks=False)) == root_identity,
+                "PRIVATE_DIRECTORY_REQUIRED")
+        for parent, name, fd, expected in chain:
+            require(fingerprint(named(parent, name, fd)) == expected,
+                    "PRIVATE_DIRECTORY_REQUIRED")
+
+    try:
+        root = os.open("/", flags)
+        descriptors.append(root)
+        meta = named(root, ".", root)
+        require(meta.st_uid in (0, uid) and not meta.st_mode & 0o022,
+                "PRIVATE_DIRECTORY_REQUIRED")
+        root_identity = fingerprint(meta)
+        parent = root
+        prefix = Path("/")
+        for name in path.parts[1:]:
+            prefix /= name
+            created = False
+            try:
+                visible = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                # Do not silently accept a name created by another actor
+                # between the lookup and mkdir. A fresh run can revalidate it.
+                stable()
+                os.mkdir(name, mode=0o700, dir_fd=parent)
+                created = True
+                visible = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require(not stat.S_ISLNK(visible.st_mode), "PATH_ALIAS")
+            fd = os.open(name, flags, dir_fd=parent)
+            descriptors.append(fd)
+            meta = named(parent, name, fd)
+            require(fingerprint(visible) == fingerprint(meta), "PRIVATE_DIRECTORY_REQUIRED")
+            if created or prefix == path:
+                require(meta.st_uid == uid and not meta.st_mode & 0o077,
+                        "PRIVATE_DIRECTORY_REQUIRED")
+            else:
+                # Trusted system or owned ancestors may be readable. Only
+                # the standard root-owned sticky temporary roots may be
+                # writable to other users; never accept an arbitrary sticky
+                # directory as a trusted ancestor.
+                temporary_root = (prefix in (Path("/tmp"), Path("/var/tmp")) and
+                                  meta.st_uid == 0 and bool(meta.st_mode & stat.S_ISVTX))
+                require(meta.st_uid in (0, uid) and
+                        (not meta.st_mode & 0o022 or temporary_root),
+                        "PRIVATE_DIRECTORY_REQUIRED")
+            chain.append((parent, name, fd, fingerprint(meta)))
+            parent = fd
+        stable()
+        return path
+    except OSError as exc:
+        raise Hold("PRIVATE_DIRECTORY_REQUIRED") from exc
+    finally:
+        for fd in reversed(descriptors):
+            os.close(fd)
 
 
 def private_attempts_dir(identity):
