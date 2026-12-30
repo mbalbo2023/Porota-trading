@@ -431,9 +431,16 @@ FCI_NAMESPACE_REVISION = "github_managed_exact_fci_namespace_diagnostic_20261230
 FCI_NAMESPACE_REVISION_SHA256 = "ebb3341fb6435bb08ecbf7a6f682606ab2bd66f00268d572b72a16781a542d72"
 FCI_NAMESPACE_WORKFLOW = "rc6-fci-namespace-diagnostic.yml"
 from scripts import rc6_fci_namespace_authority as fci_namespace_authority
+from scripts import rc6_fci_namespace_authority_v2 as fci_namespace_authority_v2
+FCI_NAMESPACE_V2_REVISION = "github_managed_exact_fci_namespace_diagnostic_v2_successor_20261230"
+FCI_NAMESPACE_V2_REVISION_SHA256 = "6d9cc0d8cf8f0829d44c163d5f08d6a4514f56d701ef8d302dca5bd00448bf51"
+FCI_NAMESPACE_V2_WORKFLOW = "rc6-fci-namespace-diagnostic-v2.yml"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
-    | set(fci_namespace_authority.SOURCE_FILES)))
+    | set(fci_namespace_authority.SOURCE_FILES)
+    | set(fci_namespace_authority_v2.NEW_PATHS)
+    | set(fci_namespace_authority_v2.PRIOR_FIXTURES)
+    | {fci_namespace_authority_v2.PLAN}))
 
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
 MANAGED_MAIN_GATE = (
@@ -1491,6 +1498,26 @@ def _managed_revision(manifest, previous):
 
 
 
+def _fci_namespace_v2_row(manifest, *, managed):
+    if FCI_NAMESPACE_V2_REVISION not in manifest:
+        require(not managed, "FCI_NAMESPACE_V2_ROW_MISSING")
+        return None
+    try:
+        return fci_namespace_authority_v2.validate_row(
+            manifest,expected_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,managed_stage=managed)
+    except (ValueError,TypeError,KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
+
+
+def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
+    row=_fci_namespace_v2_row(manifest,managed=managed)
+    if row is None:return pins
+    try:
+        return fci_namespace_authority_v2.effective_fixture_pins(pins,row)
+    except (ValueError,TypeError,KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
+
+
 def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, managed):
     """Admit one exact, source-only diagnostic successor to the existing pin.
 
@@ -1530,7 +1557,7 @@ def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, man
                     for value in row["current_source_sha256"].values()),
             "MANAGED_SCHEDULE_DIAGNOSTIC_REVISION_INVALID")
     try:
-        for path, expected in row["current_source_sha256"].items():
+        for path, expected in _fci_namespace_v2_fixture_pins(manifest,row["current_source_sha256"],managed=managed).items():
             parts = Path(path).parts
             require(all(not (root / Path(*parts[:i])).is_symlink() for i in range(1, len(parts)+1))
                     and (root / path).is_file()
@@ -1818,6 +1845,7 @@ def _preclaim_catalog_contract(root, manifest, *, managed):
     try:
         effective = fci_namespace_authority.effective_fixture_pins(manifest,effective,
             expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed)
+        effective = _fci_namespace_v2_fixture_pins(manifest,effective,managed=managed)
     except fci_namespace_authority.Hold:
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
     require(all((root / path).is_file() and not (root / path).is_symlink()
@@ -2100,8 +2128,19 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             "ATTESTED_KEY_SUCCESSOR_INVALID")
     preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed)
     try:
-        fci_names = fci_namespace_authority.catalog_extension(root,manifest,
-            expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
+        v2_row=_fci_namespace_v2_row(manifest,managed=managed)
+        if v2_row is not None:
+            # Both immutable predecessor rows and both exact source workflows
+            # are checked by the successor; only four enumerated fixture pins
+            # transition. Historical FCI source bytes remain pinned.
+            fci_names={FCI_NAMESPACE_WORKFLOW} | fci_namespace_authority_v2.catalog_extension(
+                root,manifest,expected_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,
+                managed_stage=managed,yaml_load=_yaml)
+        else:
+            fci_names = fci_namespace_authority.catalog_extension(root,manifest,
+                expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
+            fci_names |= fci_namespace_authority_v2.catalog_extension(root,manifest,
+                expected_revision_sha256=None,managed_stage=managed,yaml_load=_yaml)
     except (fci_namespace_authority.Hold,OSError,ValueError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
     require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names,
@@ -2175,6 +2214,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             try:
                 hosted_pins = fci_namespace_authority.effective_fixture_pins(manifest,hosted_pins,
                     expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed)
+                hosted_pins = _fci_namespace_v2_fixture_pins(manifest,hosted_pins,managed=managed)
             except fci_namespace_authority.Hold:
                 raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
         require(all((root / path).is_file() and not (root / path).is_symlink()
