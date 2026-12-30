@@ -376,7 +376,7 @@ def test_gateway_sweeps_every_overflow_key_after_acks_without_scanner_cycles(mon
     key = min(first)
     evidence = {"trade_at": AT.isoformat(), "received_at": RECEIVED.isoformat(),
                 "price": WIRE_PRICE, "shares": "1"}
-    pool.record_trade_activity(key, evidence, RECEIVED, 0, token="demo",
+    pool.record_trade_activity(key, evidence, RECEIVED, token="demo",
                                slot=pool._rotating_slot, revision=rotating._wanted[key])
     complete_slice()
     assert key not in rotating._keys() and hinted in rotating._keys()

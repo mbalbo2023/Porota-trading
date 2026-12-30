@@ -128,34 +128,56 @@ def test_iol_session_cooldown_and_safe_exit_error_projection():
     assert _fi_book_rejection(ValueError("private data")) == "IOL_FI_BOOK_RECEIPT_UNVERIFIED"
 
 
-def test_paper_metrics_require_current_worker_without_certifying_cold_archive(tmp_path, monkeypatch):
-    from scripts.rc6_installed_runtime_metrics import CONTAINER_PROBE
+def test_paper_selection_requires_current_worker_without_certifying_cold_archive(tmp_path, monkeypatch):
+    from pathlib import Path
+    from scripts import porota_rootless_host as host
     from be_paper_engine import PaperStore
-    from rc6_paper_selection_contract import root as paper_root
     from tests.test_rc6_live_selection_dashboard import publish_paper
 
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
             return OPEN
-    ns = {"__name__": "metrics_test"}
-    exec(compile(CONTAINER_PROBE, "<rc6-metrics>", "exec"), ns)
-    ns["datetime"] = Clock
+    monkeypatch.setattr(host, "datetime", Clock)
+    # Observe the actual selector identity contract using synthetic proc files,
+    # never the running host or retired resource instrumentation.
+    proc = tmp_path / "proc"
+    child = proc / "42"
+    child.mkdir(parents=True)
+    cmdline = child / "cmdline"
+    cmdline.write_bytes(b"python\0bv_paper_runtime.py\0--paper-operational-selector\0")
+    fields = ["S"] + ["0"] * 18 + ["12345"]
+    (child / "stat").write_text("42 (python) " + " ".join(fields), encoding="ascii")
+    monkeypatch.setattr(host, "Path", lambda p: proc if p == "/proc" else Path(p))
     monkeypatch.setenv("POROTA_BUILD_SHA", SOURCE)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", TREE)
-    database=tmp_path/"paper.db"
+    database = tmp_path / "paper.db"
     PaperStore(database)
     (tmp_path / "CURRENT.json").write_text('{"generation_id":"retired-canary"}')
-    measure=ns["paper_selection_metrics"]
-    worker={"pid_alive":True,"pid":42,"started_at":(OPEN-timedelta(seconds=60)).isoformat()}
-    assert measure(paper_root(database),worker,SOURCE,TREE,database=database)["state"]=="NO_VERIFICADO"
-    publish_paper(database,make_live(capacity()))
-    result=measure(paper_root(database),worker,SOURCE,TREE,database=database)
-    assert result["state"]=="PAPER_OPERATIONAL_SELECTION" and result["entry_authority"] is False
-    assert result["dataset_identity_verified"] is True and result["real_orders_sent"]==0
-    assert measure(paper_root(database),worker,SOURCE,"f"*40,database=database)["state"]=="NO_VERIFICADO"
-    worker["started_at"]=(OPEN+timedelta(seconds=1)).isoformat()
-    assert measure(paper_root(database),worker,SOURCE,TREE,database=database)["state"]=="NO_VERIFICADO"
+    worker = {"alive": True, "state": "RUNNING", "pid": 42,
+              "started_at": (OPEN - timedelta(seconds=60)).isoformat()}
+    controller = {"source_sha": SOURCE, "candidate_tree_sha": TREE,
+                  "children": {"paper_operational_selector": worker}}
+    def observe():
+        return host.observe_paper_selector(database, controller)
+    assert observe()["state"] == "NO_VERIFICADO"
+    publish_paper(database, make_live(capacity()))
+    result = observe()
+    assert result["state"] == "PAPER_OPERATIONAL_SELECTION" and result["entry_authority"] is False
+    assert result["dataset_identity_verified"] is True and result["real_orders_sent"] == 0
+    assert result["current_worker_bound"] is True and result["after_worker_start"] is True
+    assert result["selection_authority"] == "OBSERVATION_PRIORITY_ONLY"
+    controller["candidate_tree_sha"] = "f" * 40
+    assert observe()["state"] == "NO_VERIFICADO"
+    controller["candidate_tree_sha"] = TREE
+    worker["alive"] = False
+    assert observe()["state"] == "NO_VERIFICADO"
+    worker["alive"] = True
+    cmdline.write_bytes(b"python\0bv_paper_runtime.py\0--exit-reader\0")
+    assert observe()["state"] == "NO_VERIFICADO"
+    cmdline.write_bytes(b"python\0bv_paper_runtime.py\0--paper-operational-selector\0")
+    worker["started_at"] = (OPEN + timedelta(seconds=1)).isoformat()
+    assert observe()["state"] == "NO_VERIFICADO"
 
 def test_exact_session_planner_recovers_funded_acciones_after_cursor_passed_them(tmp_path, monkeypatch):
     import json

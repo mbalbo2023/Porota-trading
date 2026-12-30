@@ -195,3 +195,40 @@ def test_retired_timing_nodes_have_source_custody_not_test_exclusions():
     assert not (ROOT / "tests/test_rc6_writer_timing.py").exists()
     exclusions = json.loads((ROOT / "ops/policy/retired-release-tests.json").read_text())
     assert not set(nodeids) & {row["nodeid"] for row in exclusions}
+
+
+def test_retired_performance_imports_are_absent_from_product_and_test_sources():
+    import ast
+
+    # Run this focused guard before the full product collection. A lingering
+    # test import can abort collection before *any* financial regression runs.
+    retired = {"rc6_performance.capture", "rc6_performance.report",
+               "rc6_performance.segments", "rc6_performance.controller_timing",
+               "rc6_performance.writer_timing", "rc6_paper_selector_timing",
+               "scripts.rc6_performance_report", "tests.performance_archive_fixture",
+               "performance_archive_fixture"}
+    source_roots = (ROOT / "tests", ROOT / "scripts", ROOT / "rc6_performance",
+                    ROOT / "rc6_trader_dashboard", ROOT / "rc6_dynamic_universe")
+    paths = set(ROOT.glob("*.py"))
+    for base in source_roots:
+        paths.update(base.rglob("*.py"))
+    failures = []
+    for path in sorted(paths):
+        rel = path.relative_to(ROOT)
+        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+            continue
+        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(rel))):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                parent = node.module or ""
+                if node.level == 1 and rel.parts[0] in {"rc6_performance", "tests", "scripts"}:
+                    parent = rel.parts[0] + ("." + parent if parent else "")
+                elif node.level:
+                    continue
+                names = [parent] + [parent + "." + alias.name for alias in node.names]
+            for name in names:
+                if any(name == item or name.startswith(item + ".") for item in retired):
+                    failures.append((str(rel), node.lineno, name))
+    assert not failures, failures

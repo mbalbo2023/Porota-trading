@@ -42,7 +42,7 @@ class TestGatewayScopeDemand(TestCase):
         o._trade_coverage = o._prepare_trades
 
     def request(self, op, **args):
-        return self.owner._dispatch({"op":op, "session_generation":GENERATION, **args},peer_pid=17)
+        return self.owner.dispatch({"op":op, "session_generation":GENERATION, **args},peer_pid=17)
 
     def reference(self, method, arguments, *, consumer="collector"):
         return self.request("iol_scheduled_reference", consumer=consumer, method=method,
