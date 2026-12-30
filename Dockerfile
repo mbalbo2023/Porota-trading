@@ -65,14 +65,6 @@ RUN /usr/bin/timeout --version | grep -q "GNU coreutils" && /usr/bin/timeout --s
 RUN apt-get update && apt-get install -y --no-install-recommends binutils git openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Identity travels inside the frozen image to every runtime child. Labels
-# remain useful to the host, but are not visible through os.environ inside
-# the observer, scalping and performance processes.
-ARG POROTA_BUILD_SHA=""
-ARG POROTA_CANDIDATE_TREE_SHA=""
-ENV POROTA_BUILD_SHA=${POROTA_BUILD_SHA} \
-    POROTA_CANDIDATE_TREE_SHA=${POROTA_CANDIDATE_TREE_SHA}
-
 # No escribir bytecode en la capa del contenedor. Las caches descargables van
 # a un volumen persistente y los temporales a tmpfs desde Docker Compose.
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -114,6 +106,14 @@ for package, module in (('ppi-client', 'ppi_client'), ('signalrcoreppi', 'signal
         raise AssertionError('RETIRED_PROVIDER_DISTRIBUTION_PRESENT:' + package)
     assert importlib.util.find_spec(module) is None, 'RETIRED_PROVIDER_IMPORTABLE:' + module
 PY
+
+# Keep candidate-specific identity below the invariant runtime dependency
+# layers: source-only changes must not invalidate their cache keys. Identity
+# remains embedded in the immutable image and its final runtime environment.
+ARG POROTA_BUILD_SHA=""
+ARG POROTA_CANDIDATE_TREE_SHA=""
+ENV POROTA_BUILD_SHA=${POROTA_BUILD_SHA} \
+    POROTA_CANDIDATE_TREE_SHA=${POROTA_CANDIDATE_TREE_SHA}
 
 # El .dockerignore (nuevo en v16.2) impide que este COPY meta archivos de
 # entorno, la base de datos o el indice vectorial dentro de la imagen.

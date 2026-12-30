@@ -378,6 +378,11 @@ ACCESS_RETIREMENT_CHANGED_FILES = frozenset({
     "scripts/rc6_retired_runtime_custody.py", "tests/test_rc6_retired_cold_custody.py",
     "tests/test_rc6_workflow_authority_guard.py", ATTESTED_KEY_HOSTED_TEST, ACCESS_DOC})
 ACCESS_RETIREMENT_FILES = (*(p for p in ACCESS_SOURCE_FILES if p != ACCESS_WORKFLOW_PATH), ACCESS_ARCHIVE)
+# Current bounded-byte successor; all earlier rows and archive pins immutable.
+RETIRED_BUDGET_REVISION = "github_managed_retired_history_budget_successor_20261230"
+RETIRED_BUDGET_REVISION_SHA256 = "2ef355a6356f7e891aa195a6d735444e77e8170d369ce3f279046c6b4e221a85"
+RETIRED_BUDGET_FILES = ("scripts/rc6_retired_runtime_custody.py",
+                        "tests/test_rc6_retired_history_preclaim_readonly.py")
 # The two independent synthetic catalog fixtures must copy the identical
 # reviewed source inventory. A new pin may never silently omit test inputs.
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOSTED_FILES,
@@ -1630,7 +1635,8 @@ def _access_previous_row(manifest):
 
 def _access_retirement_row(manifest, *, managed):
     if not managed:
-        require(not {PRECLAIM_REVISION, ACCESS_REVISION, ACCESS_RETIREMENT} & manifest.keys(), "PRECLAIM_STAGE_DENIED")
+        require(not {PRECLAIM_REVISION, ACCESS_REVISION, ACCESS_RETIREMENT,
+                     RETIRED_BUDGET_REVISION} & manifest.keys(), "PRECLAIM_STAGE_DENIED")
         return None
     prior = _access_previous_row(manifest)
     row = manifest.get(ACCESS_RETIREMENT)
@@ -1670,6 +1676,39 @@ def _access_retirement_row(manifest, *, managed):
             and row["current_bounded_files_sha256"][BOUNDED_POSTFLIGHT_HOST] == row["current_files_sha256"][BOUNDED_POSTFLIGHT_HOST],
             "ACCESS_RETIREMENT_REVISION_INVALID")
     return row
+
+
+def _retired_budget_effective_pins(manifest, retirement):
+    """Only the exact current source successor, never repin retired authority."""
+    row = manifest.get(RETIRED_BUDGET_REVISION)
+    previous = retirement["current_files_sha256"]
+    require(type(row) is dict and _digest_rows(row) == RETIRED_BUDGET_REVISION_SHA256
+            and row.get("schema") == "rc6.github-managed-retired-history-budget-source-successor.v1"
+            and row.get("source_stage") == "CONFIGURED_MAIN" and row.get("provenance_mode") == MANAGED_MODE
+            and row.get("role") == "RETIRED_HISTORY_BOUNDED_CUSTODY_SOURCE_ONLY"
+            and row.get("previous_access_retirement_revision_sha256") == ACCESS_RETIREMENT_SHA256
+            and row.get("failed_promote_run_id") == 52742119911 and row.get("failed_promote_run_attempt") == 1
+            and row.get("failed_promote_source_sha") == "e8ef527bac59abbfa0e28778178a167a2459ea33"
+            and row.get("failed_promote_source_tree") == "b8b1a82fc239f1a7e73ecc2c01f339eca5a770dd"
+            and row.get("failed_promote_artifact_id") == 18237765747
+            and row.get("failed_promote_zip_bytes") == 3963
+            and row.get("failed_promote_zip_sha256") == "a72e7e11dd8e2e86e3a86b06af16ea4e664f5328dd42d9987b88043dd9eb2a31"
+            and row.get("failed_promote_phase") == "RETIRED_HISTORY_PREFLIGHT"
+            and row.get("failed_inventory_dimension") == "TOTAL_BYTES"
+            and row.get("failed_inventory_observed_bytes") == 2293366084
+            and row.get("prior_max_bytes") == 2 * 1024**3 and row.get("current_max_bytes") == 3 * 1024**3
+            and row.get("max_entries") == 8192 and row.get("max_seconds") == 90
+            and row.get("scope_unchanged") is True and row.get("hash_custody_unchanged") is True
+            and row.get("runtime_status") == "NO_VERIFICADO"
+            and all(row.get(k) is False for k in ("automatic_go", "release_authority", "artifact_admission",
+                "mutation_authority", "runtime_authority", "deletion_authority", "diagnostic_authority"))
+            and row.get("prior_files_sha256") == {p: previous[p] for p in RETIRED_BUDGET_FILES}
+            and type(row.get("current_files_sha256")) is dict
+            and set(row["current_files_sha256"]) == set(RETIRED_BUDGET_FILES)
+            and all(type(sha) is str and re.fullmatch(r"[0-9a-f]{64}", sha)
+                    and sha != previous[p] for p, sha in row["current_files_sha256"].items()),
+            "RETIRED_BUDGET_REVISION_INVALID")
+    return {**previous, **row["current_files_sha256"]}
 
 
 def _access_archive_members(root, prior, archive_sha256):
@@ -1712,9 +1751,10 @@ def _preclaim_catalog_contract(root, manifest, *, managed):
     prior = manifest[ACCESS_REVISION]
     _preclaim_archive_members(root, manifest[PRECLAIM_REVISION], prior["files_sha256"][PRECLAIM_ARCHIVE])
     _access_archive_members(root, prior, retirement["current_files_sha256"][ACCESS_ARCHIVE])
+    effective = _retired_budget_effective_pins(manifest, retirement)
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in retirement["current_files_sha256"].items()), "ACCESS_SOURCE_BYTES_DRIFT")
+                for path, sha in effective.items()), "ACCESS_SOURCE_BYTES_DRIFT")
     return set()
 
 

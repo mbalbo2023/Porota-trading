@@ -124,13 +124,24 @@ def test_metadata_receipt_validates_exact_historical_v1_and_v3_policy(runtime):
 
 def test_budget_hold_typed_and_census_is_not_an_admission(runtime):
     _, _, _, _, perf = runtime
+    # Current dormant local validator uses the successor producer. Historical
+    # receipt/source bytes remain unchanged in the independently pinned archives.
     with perf.open("wb") as f:
         f.truncate(2*1024**3+1)
+    within = observe(runtime)
+    assert within["state"] == "OBSERVED_METADATA_ONLY"
+    assert within["inventory"]["bytes"] == 2*1024**3+1
+    assert within["deletion_authority"] is False
+    assert launcher.validate_receipt(receipt_bytes(within), SHA, RUN) == within
+    with perf.open("wb") as f:
+        f.truncate(3*1024**3+1)
     result = observe(runtime)
     assert result["state"] == "BLOCKED"
     assert result["reason"] == "RETIRED_HISTORY_INVENTORY_UNVERIFIED"
     assert result["inventory_failure"]["dimension"] == "TOTAL_BYTES"
-    assert result["family_census"]["families"]["performance"]["logical_bytes"] == 2*1024**3+1
+    assert result["inventory_failure"]["observed"] == 3*1024**3+1
+    assert result["inventory_failure"]["limit"] == 3*1024**3
+    assert result["family_census"]["families"]["performance"]["logical_bytes"] == 3*1024**3+1
     assert result["deletion_authority"] is False
     assert result["claim_absence_verified"] is True
     assert result["live_database_safety"] == result["live_roles"] == result["effective_pause_gate"] == "NO_VERIFICADO"
@@ -246,7 +257,8 @@ def test_readonly_workflow_contract_denies_scope_drift(defect):
         guard._access_workflow_contract(doc)
 
 
-@pytest.mark.parametrize("defect",["missing","authority","previous_pin","workflow_bytes","source_bytes","old_reintroduced","archive","access_archive","access_reintroduced","access_symlink","retirement_missing","retirement_lineage","retirement_admission"])
+@pytest.mark.parametrize("defect",["missing","authority","previous_pin","workflow_bytes","source_bytes","old_reintroduced","archive","access_archive","access_reintroduced","access_symlink","retirement_missing","retirement_lineage","retirement_admission",
+    "budget_missing","budget_lineage","budget_authority","budget_limit","budget_source_bytes"])
 def test_preclaim_manifest_successor_and_source_pins_fail_closed(tmp_path,defect):
     manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_text())
     import shutil
@@ -278,10 +290,21 @@ def test_preclaim_manifest_successor_and_source_pins_fail_closed(tmp_path,defect
         manifest[guard.ACCESS_RETIREMENT]["previous_access_revision_sha256"]="0"*64
     elif defect=="retirement_admission":
         manifest[guard.ACCESS_RETIREMENT]["runtime_authority"]=True
+    elif defect=="budget_missing":
+        del manifest[guard.RETIRED_BUDGET_REVISION]
+    elif defect=="budget_lineage":
+        manifest[guard.RETIRED_BUDGET_REVISION]["previous_access_retirement_revision_sha256"]="0"*64
+    elif defect=="budget_authority":
+        manifest[guard.RETIRED_BUDGET_REVISION]["runtime_authority"]=True
+    elif defect=="budget_limit":
+        manifest[guard.RETIRED_BUDGET_REVISION]["current_max_bytes"]=4*1024**3
+    elif defect=="budget_source_bytes":
+        path=tmp_path/"scripts/rc6_retired_runtime_custody.py"
+        path.write_bytes(path.read_bytes()+b"\n# drift\n")
     else:
         path=tmp_path/(guard.ACCESS_NEW_FILES[0] if defect=="workflow_bytes" else guard.ACCESS_NEW_FILES[1])
         path.write_bytes((path.read_bytes() if path.exists() else b"")+b"\n# drift\n")
-    with pytest.raises(guard.WorkflowAuthorityRed,match="(PRECLAIM|ACCESS)_(REVISION_INVALID|RETIREMENT_REVISION_INVALID|SOURCE_BYTES_DRIFT|WORKFLOW_REINTRODUCED|ARCHIVE_INVALID)"):
+    with pytest.raises(guard.WorkflowAuthorityRed,match="(PRECLAIM|ACCESS|RETIRED_BUDGET)_(REVISION_INVALID|RETIREMENT_REVISION_INVALID|SOURCE_BYTES_DRIFT|WORKFLOW_REINTRODUCED|ARCHIVE_INVALID)"):
         guard._preclaim_catalog_contract(tmp_path,manifest,managed=True)
 
 

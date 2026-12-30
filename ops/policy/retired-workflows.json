@@ -3812,5 +3812,44 @@
       "scripts/porota_rootless_host.py": "4586807f385f8330f177a93187795fed61b98266b61f2b79c2fde3ec0f2ebd6a",
       "tests/test_porota_actions_host.py": "392fe58b1014651d75e57229f079d57e45f0bef223c2f3f6db0233c0708f39aa"
     }
+  },
+  "github_managed_retired_history_budget_successor_20261230": {
+    "schema": "rc6.github-managed-retired-history-budget-source-successor.v1",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "role": "RETIRED_HISTORY_BOUNDED_CUSTODY_SOURCE_ONLY",
+    "previous_access_retirement_revision_sha256": "85303c903071d7a048c6c28c7d79fbe212465d9d8c7372951885fb37e6f17c3f",
+    "failed_promote_run_id": 52742119911,
+    "failed_promote_run_attempt": 1,
+    "failed_promote_source_sha": "e8ef527bac59abbfa0e28778178a167a2459ea33",
+    "failed_promote_source_tree": "b8b1a82fc239f1a7e73ecc2c01f339eca5a770dd",
+    "failed_promote_artifact_id": 18237765747,
+    "failed_promote_zip_bytes": 3963,
+    "failed_promote_zip_sha256": "a72e7e11dd8e2e86e3a86b06af16ea4e664f5328dd42d9987b88043dd9eb2a31",
+    "failed_promote_phase": "RETIRED_HISTORY_PREFLIGHT",
+    "failed_inventory_dimension": "TOTAL_BYTES",
+    "failed_inventory_observed_bytes": 2293366084,
+    "prior_max_bytes": 2147483648,
+    "current_max_bytes": 3221225472,
+    "max_entries": 8192,
+    "max_seconds": 90,
+    "scope_unchanged": true,
+    "hash_custody_unchanged": true,
+    "runtime_status": "NO_VERIFICADO",
+    "automatic_go": false,
+    "release_authority": false,
+    "artifact_admission": false,
+    "mutation_authority": false,
+    "runtime_authority": false,
+    "deletion_authority": false,
+    "diagnostic_authority": false,
+    "prior_files_sha256": {
+      "scripts/rc6_retired_runtime_custody.py": "da0c18790197b9006b4b81ef061d67ffa507d49e464c401626aa3e9d98c4c670",
+      "tests/test_rc6_retired_history_preclaim_readonly.py": "b863c08626176d0d1622cc772f3f0e289d983e1ce0ea8963f51cbb1079cb80be"
+    },
+    "current_files_sha256": {
+      "scripts/rc6_retired_runtime_custody.py": "51a2ba46364cad87ecca9c07c2a4a14024807e25580204719873366987e3e86f",
+      "tests/test_rc6_retired_history_preclaim_readonly.py": "79bbbea14d801f8622da9b10d1f8551a0321f1dc0495823474af75c814995e4d"
+    }
   }
 }

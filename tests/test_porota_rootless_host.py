@@ -1925,8 +1925,9 @@ class DeploymentFailureTests(unittest.TestCase):
         archive.mkdir(parents=True)
         performance = database.parent / (database.name + ".performance.sqlite")
         pack = archive / "pack.json.gz"
-        # Historical measured coordinates, simulated with sparse files only.
-        for path, size in ((performance, 1966653440), (pack, 233310656)):
+        # Successor cap: exceed by exactly one byte, sparse files only.
+        # Former observed coordinates are tested independently under the old cap.
+        for path, size in ((performance, 1966653440), (pack, 3 * 1024**3 + 1 - 1966653440)):
             with path.open("wb") as stream:
                 stream.truncate(size)
             self.assertEqual(path.stat().st_size, size)
@@ -1943,13 +1944,83 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertEqual(manager.receipt["phase"], "RETIRED_HISTORY_PREFLIGHT")
         self.assertEqual(manager.receipt["retired_history_inventory_failure"], {
             "schema": "rc6.retired-history-inventory-failure.v1", "reason": "RETIRED_HISTORY_BUDGET",
-            "dimension": "TOTAL_BYTES", "observed": 2199964096, "limit": 2147483648})
+            "dimension": "TOTAL_BYTES", "observed": 3 * 1024**3 + 1, "limit": 3 * 1024**3})
         self.assertNotIn("managed_promotion_claim", manager.receipt)
         self.assertFalse((self.identity.state / "consumed-promotions").exists())
         self.assertEqual(current.read_bytes(), before)
         self.assertTrue(all(call[:2] in (("container", "ls"), ("container", "inspect"))
                             or (call[:2] == ("container", "exec") and call[-1] == host.OPERATOR_PAUSE_PROBE)
                             for call in manager.docker.calls))
+
+    def test_retired_inventory_successor_bound_read_only_and_historical_negative(self):
+        from scripts import rc6_retired_runtime_custody as custody
+        old_limit = 2 * 1024**3
+        new_limit = 3 * 1024**3
+        self.assertEqual(custody.MAX_BYTES, new_limit)
+        self.assertEqual((custody.MAX_ENTRIES, custody.MAX_SECONDS), (8192, 90))
+        with tempfile.TemporaryDirectory() as temp:
+            database = Path(temp) / "observer_v17.db"
+            archive = database.parent / "artifacts" / database.name / "dynamic-shadow-deferred-archive"
+            archive.mkdir(parents=True)
+            perf = database.with_name(database.name + ".performance.sqlite")
+            pack = archive / "pack.json.gz"
+            # Historical sparse fixture remains a negative at its original cap.
+            # Exact failed #323 observed is a cumulative lower bound; this split
+            # is synthetic, NOT a claim about physical file or family sizes.
+            with perf.open("wb") as stream:
+                stream.truncate(1966653440)
+            with pack.open("wb") as stream:
+                stream.truncate(233310656)
+            def sparse_total(total):
+                with pack.open("r+b") as stream:
+                    stream.truncate(total - perf.stat().st_size)
+                self.assertLess(sum(p.stat().st_blocks * 512 for p in (perf, pack)), 1024**2)
+            def metadata(total):
+                # Real metadata walker; forbid opening ANY payload (no large IO).
+                with patch.object(custody.os, "open", side_effect=AssertionError("payload opened")):
+                    sparse_total_size = perf.stat().st_size + pack.stat().st_size
+                    self.assertEqual(sparse_total_size, total)
+                    return custody.inventory(database, hash_bytes=False)
+            with self.assertRaises(custody.InventoryBudgetError) as historical:
+                custody.inventory(database, hash_bytes=False, max_bytes=old_limit)
+            self.assertEqual(custody.inventory_failure_detail(historical.exception), {
+                "schema": "rc6.retired-history-inventory-failure.v1", "reason": "RETIRED_HISTORY_BUDGET",
+                "dimension": "TOTAL_BYTES", "observed": 2199964096, "limit": old_limit})
+            for total in (old_limit+1, 2293366084, new_limit):
+                sparse_total(total)
+                self.assertEqual(metadata(total), {
+                    "schema": "rc6.retired-history.v3", "files": 2, "entries": 3,
+                    "bytes": total, "cold2_archive_policy": "DECOMMISSIONED_OUT_OF_SCOPE"})
+            sparse_total(new_limit+1)
+            with self.assertRaises(custody.InventoryBudgetError) as crossing:
+                metadata(new_limit+1)
+            self.assertEqual(custody.inventory_failure_detail(crossing.exception), {
+                "schema": "rc6.retired-history-inventory-failure.v1", "reason": "RETIRED_HISTORY_BUDGET",
+                "dimension": "TOTAL_BYTES", "observed": new_limit+1, "limit": new_limit})
+            # Bounded small real hashing, not mocked, is byte-for-byte unchanged.
+            perf.write_bytes(b"old telemetry")
+            pack.write_bytes(b"historical pack")
+            hashed = custody.inventory(database)
+            self.assertEqual(hashed, custody.inventory(database, max_bytes=old_limit))
+            self.assertEqual({k:v for k,v in hashed.items() if k != "inventory_sha256"},
+                             custody.inventory(database, hash_bytes=False))
+            pack.write_bytes(b"historical pacK")
+            self.assertNotEqual(hashed["inventory_sha256"], custody.inventory(database)["inventory_sha256"])
+            pack.write_bytes(b"historical pack")
+            self.assertEqual(custody.inventory(database), hashed)
+            with self.assertRaises(custody.InventoryBudgetError) as deadline:
+                ticks = iter((0, 90))
+                custody.inventory(database, clock=lambda: next(ticks))
+            self.assertEqual(custody.inventory_failure_detail(deadline.exception)["dimension"], "DEADLINE_SECONDS")
+            self.assertEqual(custody.inventory_failure_detail(deadline.exception)["limit"], 90)
+            with self.assertRaisesRegex(ValueError, "RETIRED_HISTORY_BUDGET"):
+                custody.inventory(database, max_entries=1)
+            alias = archive / "alias"
+            alias.symlink_to(pack)
+            with self.assertRaisesRegex(ValueError, "RETIRED_HISTORY_PATH_INVALID"):
+                custody.inventory(database)
+            alias.unlink()
+            self.assertEqual(custody.inventory(database), hashed)
 
     def test_managed_retired_inventory_io_failure_is_typed_without_raw_message(self):
         import errno
