@@ -505,9 +505,20 @@ _MIXED_CONTROL_SOURCE_PINS = {
 }
 
 
+# Additive A386 current canary successor. Keep the seven prior measurement
+# pins (and their pinned test) immutable; this pair still requires the exact
+# historical selector source span in mixed_control_bytes_match.
+_A386_MIXED_CONTROL_SOURCE_PIN = (
+    '203824b4d62b3c014fbc287a96f1b95308cc802a8e7c0f5da090e5047d5c4151',
+    '88352ea4a7e663f99c21f4928de63f9119cab85b5e5ced8ffd8d705aeea2da15',
+)
+
+
 def mixed_control_bytes_match(name, current, historical):
     """Accept exact equality or a named two-sided reviewed byte pair only."""
     pair = _MIXED_CONTROL_SOURCE_PINS.get(name)
+    if pair is None and name == "tests/test_rc6_a386_schedule_canary.py":
+        pair = _A386_MIXED_CONTROL_SOURCE_PIN
     if pair is None:
         return current == historical
     if (hashlib.sha256(historical).hexdigest(), hashlib.sha256(current).hexdigest()) != pair:

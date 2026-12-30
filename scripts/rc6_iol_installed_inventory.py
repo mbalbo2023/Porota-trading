@@ -488,6 +488,19 @@ def _observe_database(path, expected, deadline, *, observer=False):
             if failures or result["tables_missing"] or result["schema_version"] is None:
                 result["state"] = "PARTIAL"
             result["query_failures"] = failures
+            if observer:
+                # Advisory only, after every required query, consuming at most
+                # the remaining existing observer read budget.
+                try:
+                    from scripts.rc6_recent_candle_coverage import observe_recent_coverage
+                    result["recent_candle_coverage"] = observe_recent_coverage(
+                        connection, deadline, _bounded_query,
+                        snapshot_started_at=snapshot_started, present=present)
+                except (ImportError, sqlite3.Error, ValueError, TypeError, OverflowError):
+                    # An immutable older container can run the separately
+                    # pinned source probe without the new advisory helper.
+                    result["recent_candle_coverage"] = {
+                        "state": "NO_VERIFICADO", "reason": "COVERAGE_ADVISORY_UNAVAILABLE"}
             result["snapshot_finished_at"] = datetime.now(timezone.utc).isoformat()
             return result
     except (OSError, sqlite3.Error, Hold):
@@ -597,10 +610,15 @@ def run_host_inventory(manager, current, *, runtime_probe_source=None):
         scheduler.get("timers", {}).get("porota-preopen-rc6.timer", {}), datetime.now(timezone.utc))
     dashboard = _dashboard(manager, current)
     observer = runtime.get("observer", {})
+    # The same existing verified-host scheduler-lock scope supplies a bounded
+    # metadata-only storage cut; no extra actor, timer, SQL, Docker or payload.
+    from scripts.rc6_installed_storage_metrics import observe_installed_storage
+    storage = observe_installed_storage(manager, current)
     return {"schema": SCHEMA, **coordinates, "attempt": current["attempt"],
             "observed_at": datetime.now(timezone.utc).isoformat(), "read_only": True,
             "ppi_watch_queried": False, "real_orders_sent": observer.get("real_orders_sent"),
-            "scheduler": scheduler, "runtime": runtime, "dashboard": dashboard}
+            "scheduler": scheduler, "runtime": runtime, "dashboard": dashboard,
+            "storage": storage}
 
 
 if __name__ == "__main__":

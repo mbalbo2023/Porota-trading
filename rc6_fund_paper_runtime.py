@@ -852,7 +852,7 @@ def pending_native_observation(lifecycle, at, ref):
     return result
 
 
-def _native_tick(store, at, ref, report):
+def _native_tick(store, at, ref, report, *, allow_new_entries=True):
     from rc6_paper_family_lifecycle import FamilyPaperExecutor
     executor = FamilyPaperExecutor(store)
     assets = ref.get("fci_asset_references", {})
@@ -872,8 +872,9 @@ def _native_tick(store, at, ref, report):
                       if isinstance(key, str) and re.fullmatch(r"[A-Z0-9._-]{1,40}", key)
                       and (not isinstance(asset, dict) or asset.get("currency") in (None, "ARS"))}
     symbols = sorted(active_symbols) + sorted(candidates - active_symbols)
+    selected_symbols = symbols[:64] if allow_new_entries else sorted(active_symbols)[:64]
     results = []
-    for symbol in symbols[:64]:
+    for symbol in selected_symbols:
         item = {"symbol": symbol, "state": "HOLD", "real_routes_used": []}
         # Display first-receipt and valuation clocks separately from poll time.
         # A bad symbol loses its own diagnostics, not the rest of the cohort.
@@ -921,6 +922,10 @@ def _native_tick(store, at, ref, report):
                         item.update(_native_redemption_schedule(lifecycle["detail_json"], requested_at))
             elif any(row["lifecycle_id"] == key for row in native):
                 item.update(state="REDEEMED", lifecycle_id=key, code="FCI_SESSION_ALREADY_COMPLETED")
+            elif not allow_new_entries:
+                # No new debit can result from a continuity-only tick even
+                # if the active set changed or became inconsistent.
+                raise ValueError("FCI_NATIVE_CONTINUITY_ONLY")
             else:
                 result = executor.subscribe_current_fund(native_symbol=symbol)
                 item.update(state=result["state"], lifecycle_id=key, code="FCI_PAPER_SUBSCRIPTION_RECORDED")
@@ -947,7 +952,7 @@ def _native_tick(store, at, ref, report):
                 item["obligation_nav"] = "UNVERIFIED"
         results.append(item)
     report.update(instrument_results=results, paper_policy=NATIVE_PAPER_POLICY["schema"], mandated_classes=0,
-                  unevaluated_instruments=max(0, len(symbols) - 64))
+                  unevaluated_instruments=max(0, len(symbols) - len(results)))
     successes = [item for item in results if item["state"] != "HOLD"]
     if successes:
         report.update({k: v for k, v in successes[0].items() if k != "code"})
@@ -964,12 +969,18 @@ def _tick(store, at, report):
           WHERE l.family='FCI' AND l.lifecycle_id GLOB ? AND e.to_state='SUBSCRIBE_REQUESTED'
             AND json_extract(e.detail_json,'$.fci_entry_v1.schema') IS NOT ?
             AND (l.state<>'REDEEMED' OR l.lifecycle_id=?) LIMIT 2""", (PREFIX + "*", NATIVE_SCHEMA, key)).fetchall()
+        native_active = bool(db.execute("""SELECT 1
+            FROM paper_family_lifecycle l JOIN paper_family_lifecycle_events e USING(lifecycle_id)
+            WHERE l.family='FCI' AND e.to_state='SUBSCRIBE_REQUESTED'
+              AND json_extract(e.detail_json,'$.fci_entry_v1.schema')=?
+              AND l.state<>'REDEEMED' LIMIT 1""", (NATIVE_SCHEMA,)).fetchone())
     if len(active) > 1:
         raise ValueError("FCI_AMBIGUOUS_ACTIVE_LIFECYCLE")
-    if active:
+    completed_attested = bool(active and active[0]["state"] == "REDEEMED")
+    if active and not (completed_attested and native_active):
         opening = active[0]
         report.update(symbol=opening["instrument"], lifecycle_id=opening["lifecycle_id"], state=opening["state"])
-        if opening["state"] == "REDEEMED":
+        if completed_attested:
             return "FCI_SESSION_ALREADY_COMPLETED"
         # Settlement never depends on a new preopen or a new class mandate.
         state = _advance(store, opening)
@@ -984,12 +995,29 @@ def _tick(store, at, report):
     report["native_symbols"] = len(assets)
     report["native_ars"] = sum(isinstance(row, dict) and row.get("currency") == "ARS" for row in assets.values())
     from rc6_paper_family_lifecycle import _fund_market_error
+
+    def native_continuity(reason, *, mandate_present=False):
+        # An entry-route change is not authority to abandon outstanding
+        # native subscriptions/redemptions. Continue their independently
+        # validated lifecycle; no replacement subscription is permitted.
+        report["native_entry_hold"] = reason
+        code = _native_tick(store, at, ref, report, allow_new_entries=False)
+        if mandate_present:
+            report["mandated_classes"] = 1
+        return code
+
+    if completed_attested and native_active:
+        return native_continuity("FCI_ATTESTED_SESSION_ALREADY_COMPLETED")
     try:
         mandate = _authority()
     except ValueError as exc:
         if str(exc) == "FCI_AUTHENTICATED_CHANNEL_AND_CLASS_MISSING":
             return _native_tick(store, at, ref, report)
+        if native_active:
+            return native_continuity("FCI_ENTRY_AUTHORITY_UNTRUSTED")
         raise ValueError(_fund_market_error(at) or str(exc)) from None
+    if native_active:
+        return native_continuity("FCI_ATTESTED_MANDATE_PRESENT", mandate_present=True)
     report["mandated_classes"] = 1
     if reason := _fund_market_error(at):
         raise ValueError(reason)
