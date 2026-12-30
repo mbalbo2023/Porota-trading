@@ -4,8 +4,8 @@
 # Compile the sizing predicate and bounded non-executable audit input codec.
 # Actual canonical audit content remains encoded by
 # stdlib JSON, and the final runtime base is pinned to the off-host qualified Python version.
-FROM python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd AS rc6-python-headers
-FROM python:3.11-bookworm@sha256:5887f265d8d44d8b4734d3658b21d668edf5aaf92e4945bc0c984afbfab105d3 AS rc6-json-bound-build
+FROM python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS rc6-python-headers
+FROM python:3.15-bookworm@sha256:24821a1f4b9c4e486aa3f4229dee2c509587aa71e52141ed8bb7aca96f83ab14 AS rc6-json-bound-build
 COPY --from=rc6-python-headers /usr/local/include/python3.12/ /frozen-python-headers/
 COPY _rc6_json_bound.c /src/_rc6_json_bound.c
 RUN mkdir -p /out \
@@ -27,7 +27,7 @@ PY
 # exact build wheel, verifying bytes against the frozen candidate manifest.
 # Stage 2: build the only two approved operational sdists without network, with the
 # identical Python patch, platform and full compiler used by the V3 trial.
-FROM python:3.12.16-trixie@sha256:44085b551578963fb7c40f6ed85800e374e9841ba873dfc7855ed2e7ba62fbff AS rc6-dependencies-wheelhouse
+FROM python:3.15.3-trixie@sha256:75ff2c421ef26d5a83ea3bfa5296d8fb66942745325809744f930547dc74067d AS rc6-dependencies-wheelhouse
 WORKDIR /app
 COPY requirements.lock.txt requirements.lock.cp312-linux-amd64.json ./
 COPY scripts/porota_dependency_wheelhouse.py scripts/
@@ -36,7 +36,7 @@ RUN --network=none python -B scripts/porota_dependency_wheelhouse.py build
 
 # Install verified built wheels only into the same slim base as runtime.
 # This preserves the slim interpreter and avoids copying compiler libraries.
-FROM python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd AS rc6-dependencies-build
+FROM python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS rc6-dependencies-build
 WORKDIR /app
 COPY requirements.txt requirements.lock.txt ./
 COPY scripts/porota_dependency_wheelhouse.py scripts/
@@ -53,7 +53,7 @@ RUN --network=none pip install --no-index --no-deps --require-hashes --no-compil
     && find /usr/local/lib/python3.12/site-packages /usr/local/bin \
        -type f -name '*.pyc' -delete
 
-FROM python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+FROM python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 # Existing scheduler jobs require GNU timeout; enforce in the immutable release image.
 RUN /usr/bin/timeout --version | grep -q "GNU coreutils" && /usr/bin/timeout --signal=TERM --kill-after=2s 1s /bin/true
 
