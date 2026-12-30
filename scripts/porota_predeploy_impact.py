@@ -98,6 +98,72 @@ def classify(repository, base_sha, head_sha):
     return report
 
 
+# Early-failure prioritization only; a domain label is not proof of independence.
+# Shared trading/risk/ledger/provider code, dependency changes, policies, test
+# fixtures, unknown paths and deletions must take the full path first.
+_FOCAL_DOMAINS = {
+    "FCI": (("rc6_fund_paper_", "rc6_fund_treasury.py"), ("fund", "fci", "risk", "ledger", "exit")),
+    "SCALPING": (("cf_intraday_scalping.py", "rc6_scalping_"), ("scalping", "risk", "ledger", "exit")),
+    "DASHBOARD": (("rc6_trader_dashboard/",), ("dashboard", "chromium", "paper", "ledger")),
+}
+_TEST_PATH = re.compile(r"tests/test_[A-Za-z0-9_]+\.py\Z")
+
+
+def regression_advice(repository, base_sha, head_sha):
+    """Return a conservative early focal plan from the *exact* clean Git diff.
+
+    No tests are exempted from the release quorum. Hints are intentionally
+    additive, never used for admission; unmapped/ambiguous changes go FULL_FIRST.
+    """
+    report = classify(repository, base_sha, head_sha)
+    result = {"schema": "porota.regression.advice.v1", "base_sha": base_sha,
+              "head_sha": head_sha, "head_tree": report["head_tree"],
+              "mode": "FULL_FIRST", "domains": [], "focal_test_paths": [],
+              "full_release_quorum_required": True, "automatic_go": False}
+    if report["classification"] == "DOCUMENTATION_ONLY":
+        result["mode"] = "DOCUMENTATION_ONLY"
+        # The existing documentation contract still decides release behavior.
+        return result
+    changed = report["changed_paths"]
+    removed = _git(repository, "diff", "--name-only", "--no-renames", "--diff-filter=D",
+                   "-z", base_sha, head_sha, "--")
+    if removed:
+        return result
+    entries = {}
+    for item in _git(repository, "ls-tree", "-r", "-z", head_sha).split(b"\0"):
+        if item:
+            metadata, name = item.split(b"\t", 1)
+            mode, kind, _ = metadata.decode().split()
+            entries[name.decode()] = (mode, kind)
+    regular = {p for p, value in entries.items() if value in {("100644", "blob"), ("100755", "blob")}}
+    direct = set()
+    domains = set()
+    for path in changed:
+        if path not in regular:
+            return result
+        if _TEST_PATH.fullmatch(path):
+            direct.add(path)
+            continue
+        matched = {domain for domain, (prefixes, _) in _FOCAL_DOMAINS.items()
+                   if any(path == prefix if prefix.endswith(".py") else path.startswith(prefix)
+                          for prefix in prefixes)}
+        if len(matched) != 1:
+            return result  # Includes governance/docs mixed with source, dependencies and shared code.
+        domains.update(matched)
+    tests = {p for p in regular if _TEST_PATH.fullmatch(p)}
+    hinted = set(direct)
+    for domain in domains:
+        words = _FOCAL_DOMAINS[domain][1]
+        relevant = {p for p in tests if any(word in PurePosixPath(p).name for word in words)}
+        if not relevant:
+            return result
+        hinted.update(relevant)
+    if not hinted:
+        return result
+    result.update(mode="FOCAL_FIRST", domains=sorted(domains), focal_test_paths=sorted(hinted))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repository', type=Path, default=Path.cwd())
@@ -105,8 +171,12 @@ def main():
     parser.add_argument('--head-sha', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--github-output', type=Path)
+    parser.add_argument('--regression-advice', action='store_true', help='Non-authorizing early focal test hints; never a release classification')
     arguments = parser.parse_args()
-    report = classify(arguments.repository, arguments.base_sha, arguments.head_sha)
+    if arguments.regression_advice and arguments.github_output:
+        parser.error("regression advice cannot write release outputs")
+    report = (regression_advice if arguments.regression_advice else classify)(
+        arguments.repository, arguments.base_sha, arguments.head_sha)
     arguments.output.write_text(json.dumps(report, sort_keys=True) + '\n')
     if arguments.github_output:
         with arguments.github_output.open('a') as output:

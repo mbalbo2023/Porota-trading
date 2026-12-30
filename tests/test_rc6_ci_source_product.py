@@ -88,7 +88,9 @@ def proof(tmp_path):
     value = dict(schema_version=1, status="SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN",
                  source_sha=SHA, source_tree_sha=TREE, artifact_admission=False,
                  automatic_go=False, runtime_authority=False, ci_activated=False, shards=16,
-                 execution_workers=1, discovered=2, executed=2, retired_testcases=3,
+                 execution_workers=2, worker_isolation="PRIVATE_CHECKOUT_PER_WORKER",
+                 phase_elapsed_ms={"collect": 1, "parallel_test": 2, "quorum": 3},
+                 discovered=2, executed=2, retired_testcases=3,
                  globally_discovered=5, combined_junit_sha256=hashlib.sha256(junit.read_bytes()).hexdigest(),
                  collection_sha256="c"*64, sdk_partition={
                      "schema": "rc6.ci.sdk-partition.v1", "active_scope_verified": "SDK_ABSENT",
@@ -102,6 +104,9 @@ def test_source_receipt_never_claims_image_artifact_or_runtime(tmp_path):
     value, junit = proof(tmp_path)
     result = guard.verify_receipt(value, SHA, TREE, junit)
     assert result["status"] == "SOURCE_ONLY_GREEN"
+    assert result["execution_workers"] == 2
+    assert result["worker_isolation"] == "PRIVATE_CHECKOUT_PER_WORKER"
+    assert result["phase_elapsed_ms"]["parallel_test"] == 2
     assert result["image"] == "NOT_BUILT" and result["artifact"] == "NOT_CREATED"
     assert result["native_fund_paper"] == "NOT_EXECUTED_ISOLATED_IMAGE_REQUIRED"
     assert result["runtime"] == "NO_VERIFICADO" and result["artifact_admission"] is False
@@ -111,6 +116,8 @@ def test_source_receipt_never_claims_image_artifact_or_runtime(tmp_path):
     ("status", "GREEN_QUORUM_OFFLINE_ONLY"), ("source_sha", "d"*40), ("source_tree_sha", "e"*40),
     ("artifact_admission", True), ("automatic_go", True), ("runtime_authority", True),
     ("ci_activated", True), ("executed", 1), ("shards", 15), ("globally_discovered", 4),
+    ("execution_workers", 1), ("worker_isolation", "SHARED"),
+    ("phase_elapsed_ms", {"collect": -1, "parallel_test": 2, "quorum": 3}),
 ])
 def test_receipt_wrong_source_authority_or_quorum_denied(tmp_path, field, wrong):
     value, junit = proof(tmp_path)
@@ -654,3 +661,43 @@ def test_dual_suite_catalog_prune_never_introduces_or_hides_active_tests(tmp_pat
     successor.unlink()
     with pytest.raises(dual.PartitionHold, match="PRUNE_INVALID"):
         dual.verify_catalog_prune(tmp_path, raw, dual.digest(raw), reduced)
+
+
+@pytest.mark.parametrize("cpu,memory,expected", [
+    (4, 16*1024**3, 4), (8, 10*1024**3, 4),
+    (4, 10*1024**3-1, 2), (3, 16*1024**3, 2),
+    (None, None, 2), (True, 16*1024**3, 2), (4, True, 2),
+])
+def test_source_worker_capacity_selection(cpu, memory, expected):
+    assert guard.select_source_workers(cpu, memory) == expected
+
+
+def test_four_worker_receipt_requires_exact_outer_selection(tmp_path):
+    value, junit = proof(tmp_path)
+    value["execution_workers"] = 4
+    assert guard.verify_receipt(value, SHA, TREE, junit, expected_workers=4)["execution_workers"] == 4
+    with pytest.raises(guard.SourceProductRed):
+        guard.verify_receipt(value, SHA, TREE, junit, expected_workers=2)
+    value["execution_workers"] = 2
+    with pytest.raises(guard.SourceProductRed):
+        guard.verify_receipt(value, SHA, TREE, junit, expected_workers=4)
+
+
+def test_capacity_respects_inherited_cgroup_limits(tmp_path, monkeypatch):
+    proc, root = tmp_path / "proc", tmp_path / "cgroup"
+    (proc / "self").mkdir(parents=True)
+    (proc / "meminfo").write_text("MemAvailable: 16000000 kB\n")
+    (proc / "self/cgroup").write_text("0::/parent/child\n")
+    child = root / "parent/child"
+    child.mkdir(parents=True)
+    (child / "cpu.max").write_text("max 100000")
+    (child / "memory.max").write_text("max")
+    parent = child.parent
+    (parent / "cpu.max").write_text("300000 100000")
+    (parent / "memory.max").write_text(str(12*1024**3))
+    (parent / "memory.current").write_text(str(3*1024**3))
+    monkeypatch.setattr(guard.os, "sched_getaffinity", lambda _: {0, 1, 2, 3})
+    assert guard.observed_source_capacity(proc, root) == (3, 9*1024**3)
+    assert guard.select_source_workers(*guard.observed_source_capacity(proc, root)) == 2
+    (parent / "memory.current").unlink()
+    assert guard.observed_source_capacity(proc, root) == (None, None)

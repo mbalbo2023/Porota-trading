@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -284,12 +285,34 @@ def _cgroup_oom_kills():
         return None
 
 
+def _image_worker_count(root, oom_count):
+    """Only the constrained exact image can select two private test lanes.
+
+    Unknown capacity, unknown OOM counter or insufficient effective 6-GiB
+    container headroom preserves the already-qualified serial gate. No host
+    access, stress probe or change to Docker limits.
+    """
+    if root != Path("/app") or type(oom_count) is not int or oom_count < 0:
+        return 1
+    try:
+        limit = (Path("/sys/fs/cgroup") / "memory.max").read_text(encoding="ascii").strip()
+        if not limit.isdigit() or not 5*1024**3 <= int(limit) <= 6*1024**3:
+            return 1
+        from scripts.rc6_ci_source_product import observed_source_capacity
+        cpus, memory = observed_source_capacity()
+        if type(cpus) is int and cpus >= 2 and type(memory) is int and memory >= 5*1024**3:
+            return 2
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return 1
+
+
 def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_ci=None):
     """Elevate an EXACT image JUnit quorum, never a pilot label by itself.
 
     Existing runner auto-collects all nodeids, verifies each retirement against
-    global collection, then runs disjoint shards with only one pytest child at
-    a time. No second production test suite, no missing/xfail/skip exemption.
+    global collection, then runs disjoint shards in one child or two private, bounded lanes.
+    No second production test suite, no missing/xfail/skip exemption.
     """
     from scripts import rc6_ci_parallel_runner as shard_runner
 
@@ -298,33 +321,38 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
     # fail closed otherwise. Docker image checkout /app must remain untouched.
     os.environ["RUNNER_TEMP"] = "/var/tmp"
     before = _cgroup_oom_kills()
+    workers = _image_worker_count(Path(root), before) if managed_ci is not None else 1
+    receipt_lock = threading.RLock()
     latest_progress = None
     latest_diagnostic = None
 
     def on_progress(stage, index, completed):
         nonlocal latest_progress
-        latest_progress = {"stage": stage, "index": index, "completed": completed}
-        _failclosed_start_receipt(
-            output, identity, "GOVERNED_SHARD_IN_PROGRESS",
-            progress=latest_progress, diagnostic_scan=latest_diagnostic)
+        with receipt_lock:
+            latest_progress = {"stage": stage, "index": index, "completed": completed}
+            _failclosed_start_receipt(
+                output, identity, "GOVERNED_SHARD_IN_PROGRESS",
+                progress=latest_progress, diagnostic_scan=latest_diagnostic)
 
     def on_diagnostic(scan):
         nonlocal latest_diagnostic
-        latest_diagnostic = scan
-        _failclosed_start_receipt(
-            output, identity, "GOVERNED_SHARD_IN_PROGRESS",
-            progress=latest_progress, diagnostic_scan=latest_diagnostic)
+        with receipt_lock:
+            latest_diagnostic = scan
+            _failclosed_start_receipt(
+                output, identity, "GOVERNED_SHARD_IN_PROGRESS",
+                progress=latest_progress, diagnostic_scan=latest_diagnostic)
 
     try:
         with tempfile.TemporaryDirectory(prefix="porota-ci-quorum-", dir="/var/tmp") as temp:
             try:
                 proof = shard_runner.run(
                     identity["source_sha"], identity["source_tree"], repo=root,
-                    shard_count=16, max_workers=1,
+                    shard_count=16, max_workers=workers,
                     retired_nodeids=sorted(retirement),
                     output_junit=Path(temp) / "governed-tests.xml",
                     progress=on_progress, sdk_profiles=True,
-                    diagnostic_progress=on_diagnostic)
+                    diagnostic_progress=on_diagnostic,
+                    **({"governed_concurrent": True} if workers == 2 else {}))
             except (shard_runner.ParallelRunnerRed, OSError, ValueError,
                     subprocess.TimeoutExpired):
                 receipt = _failclosed_start_receipt(
@@ -427,12 +455,20 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
         and all(type(sdk_proof.get(key)) is str and re.fullmatch(r"[0-9a-f]{64}", sdk_proof[key])
                 for key in ("policy_sha256", "active_collection_sha256", "archive_collection_sha256", "focused_archive_sha256"))
     )
+    after = _cgroup_oom_kills() if workers == 2 else None
+    phases = proof.get("phase_elapsed_ms")
+    parallel_valid = (workers == 1 or (
+        workers == 2 and type(before) is int and type(after) is int and after == before
+        and proof.get("worker_isolation") == "PRIVATE_CHECKOUT_PER_WORKER"
+        and type(phases) is dict and set(phases) == {"collect", "parallel_test", "quorum"}
+        and all(type(value) is int and 0 <= value <= 3600000 for value in phases.values())))
     valid = (
-        sdk_valid
+        sdk_valid and parallel_valid
         and proof.get("status") == "GREEN_QUORUM_OFFLINE_ONLY"
         and proof.get("source_sha") == identity["source_sha"]
         and proof.get("source_tree_sha") == identity["source_tree"]
-        and proof.get("shards") == 16 and proof.get("execution_workers") == 1
+        and proof.get("shards") == 16 and type(proof.get("execution_workers")) is int
+        and proof["execution_workers"] == workers
         and proof.get("ci_activated") is False
         and proof.get("automatic_go") is False
         and proof.get("runtime_authority") is False
@@ -461,14 +497,18 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
         "executed": proof["executed"], "failed": 0, "errors": 0,
         "skipped": 0, "retired": sorted(retirement),
         "failure_ids": [], "failure_locations": [],
-        "runner_mode": "GOVERNED_EXACT_SERIAL_SHARDS",
+        "runner_mode": ("GOVERNED_EXACT_PRIVATE_SHARDS" if workers == 2
+                        else "GOVERNED_EXACT_SERIAL_SHARDS"),
         "collection_sha256": proof["collection_sha256"],
-        "shards": 16, "execution_workers": 1,
+        "shards": 16, "execution_workers": workers,
         "globally_discovered": proof["globally_discovered"],
         "retired_testcases": proof["retired_testcases"],
         "automatic_deploy": False,
         "sdk_partition": sdk_proof,
     }
+    if workers == 2:
+        receipt.update(worker_isolation=proof["worker_isolation"], phase_elapsed_ms=phases,
+                       cgroup_oom_kill_delta=0, cgroup_oom_status="NO_OOM_KILL_EVENT_OBSERVED")
     if managed_ci is not None:
         # Only the completed exact product quorum may carry the upstream
         # managed coordinates, never an in-progress/RED or generic harness.
