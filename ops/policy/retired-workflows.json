@@ -4305,5 +4305,213 @@
     "timer_mutation_authority": false,
     "worker_liveness_authority": false,
     "workflow": ".github/workflows/rc6-fci-promote6-namespace-diagnostic.yml"
+  },
+  "github_managed_exact_current_ancestor_metadata_diagnostic_20261230": {
+    "archive_authority": false,
+    "artifact_admission": false,
+    "automatic_go": false,
+    "base_source_sha": "7477de917cd85de8b58c748e29a4e1c89c882c56",
+    "base_source_tree": "b8f4e296d1dfa42ec6ed7b3e89d078e0db6e08b5",
+    "continuous_liveness_authority": false,
+    "deletion_authority": false,
+    "disk_cleanup_authority": false,
+    "fcimetadata_content_authority": false,
+    "first_attempt_only": true,
+    "historical_ingest_authority": false,
+    "installed_source_custody_authority": false,
+    "integral_audit_authority": false,
+    "mutation_authority": false,
+    "new_files_sha256": {
+      ".github/workflows/rc6-ancestor-metadata-diagnostic.yml": "583b569ad0fa99af5cc65aebfde91a94143d5daff4f3535745326c3c1de413e4",
+      "scripts/rc6_ancestor_disk_metadata.py": "6fed8d8482a0dde8711e1c4e81807b002cbcde834c8d0bbdbd78b787372e2c80",
+      "scripts/rc6_ancestor_metadata_authority.py": "5ea677d9c21ba010cff4a06eaac29ef4826bd2d78c55c71d8df4b2582beed9d7",
+      "scripts/rc6_ancestor_metadata_host.py": "4e444bfb5d241298f90ae7f63cb47bc255a3b050c6fa08a71b605c63a1be1543",
+      "scripts/rc6_ancestor_metadata_receiver.py": "03ecb65a081906cc880947f9e802e9ef24fa5e255d9b9cb24d8d495f581dbbf0",
+      "scripts/rc6_ancestor_metadata_transport.py": "d9b1d81eca1af1c27f5b0cb1ef2580d8761056d4553928b9dee448ca25ee546d",
+      "scripts/rc6_ancestor_metadata_workflow.py": "bcf15bcd604923fac15107b6772aa0734a2080f8de93c83e7f60b8908b2f106f",
+      "scripts/rc6_ancestor_mode_metadata.py": "d56d84ff507ce4f750fc64e9662b4ce7d2fab0de61edb0cfa2bdb39de4481e8f",
+      "tests/fixtures/rc6_ancestor_metadata_predecessor.json": "dd52ef7d4e8a783d241e91c8f3f30c031f3d86f07b0806bf04432b067b736ed1",
+      "tests/test_rc6_ancestor_disk_metadata.py": "47e45a92fb3b655b2909ae52e6b5d5704a83c8908f8a02f61ab60f47b69c0f7b",
+      "tests/test_rc6_ancestor_metadata_authority.py": "e4f54947c4871da4f7bef7cd0f7285f9a97dc9700ab1454d941f2d3c121e6d8c",
+      "tests/test_rc6_ancestor_mode_metadata.py": "3b3e3dd17470a781b757192c70573b343c32cf9288040a4d0950fa293510092f"
+    },
+    "one_shot": true,
+    "previous_revision_sha256": "edd1155149226b11d5fd142c6125a25087b95f72d4af6e51ded704be7d71773b",
+    "prior_failed_diagnostic": {
+      "artifact_bytes": 662,
+      "artifact_count": 1,
+      "artifact_digest": "sha256:4df14a6198e50921bc04c96d323acfebf1fafa4bb950dea9038ce8d89c796b70",
+      "artifact_id": 18281978020,
+      "artifact_time": {
+        "created_at": "2026-12-30T22:24:04Z",
+        "expires_at": "2027-01-06T22:24:02Z",
+        "updated_at": "2026-12-30T22:24:04Z"
+      },
+      "conclusion": "failure",
+      "jobs": [
+        [
+          163610293383,
+          "Authenticate exact Promote6 physical failure and spent broad receipt",
+          "success",
+          "2026-12-30T22:18:36Z",
+          "2026-12-30T22:21:28Z",
+          [
+            [
+              6,
+              "Authenticate original and one-shot lease",
+              "success",
+              "2026-12-30T22:21:08Z",
+              "2026-12-30T22:21:26Z"
+            ]
+          ]
+        ],
+        [
+          163611858499,
+          "Fixed exact Promote6 FCI namespace metadata only",
+          "failure",
+          "2026-12-30T22:21:31Z",
+          "2026-12-30T22:24:07Z",
+          [
+            [
+              6,
+              "Refresh original and lease",
+              "success",
+              "2026-12-30T22:23:37Z",
+              "2026-12-30T22:23:59Z"
+            ],
+            [
+              7,
+              "Observe exact Promote6 FCI namespace without mutation",
+              "failure",
+              "2026-12-30T22:23:59Z",
+              "2026-12-30T22:24:02Z"
+            ],
+            [
+              8,
+              "Preserve sanitized metadata receipt only",
+              "success",
+              "2026-12-30T22:24:02Z",
+              "2026-12-30T22:24:04Z"
+            ]
+          ]
+        ]
+      ],
+      "receipt": {
+        "archive_authority": false,
+        "automatic_go": false,
+        "current_binding": "NO_VERIFICADO",
+        "historical_host_procedure": "BLOQUEADO",
+        "historical_integral_audit": "BLOQUEADO",
+        "installed_substage": "CURRENT_READ_ANCESTOR_MODE",
+        "mutation_authority": false,
+        "original_promotion_run_id": 52823588537,
+        "physical_sidecar_changes": "NO_VERIFICADO",
+        "real_orders_sent": null,
+        "reason": "INSTALLED_SOURCE_UNVERIFIED",
+        "refresh_authority": false,
+        "role": "EXACT_FCI_PROMOTE6_NAMESPACE_METADATA_ONLY_V1",
+        "runtime_receipt_sha256": "6b3bcf3a8871079ad417f440c432e78623c07c7af65a63e3ea24eea5d836f825",
+        "schema": "rc6.fci-promote6-namespace-host-hold.v1",
+        "server_enforced_read_only": false,
+        "source_sha": "59b30ab6082572754882f93b1752a8ae1652e94d",
+        "source_tree": "ee302790f9a8d2f3efff3c3c4949fa6a0fa3fbfc",
+        "stage": "INSTALLED_SOURCE",
+        "state": "HOLD"
+      },
+      "receipt_bytes": 798,
+      "receipt_name": "rc6-fci-promote6.json",
+      "receipt_sha256": "2addb9d71c6735a291468365b167ffb7e35c19e1c58df2ce7dc369d068966588",
+      "run_attempt": 1,
+      "run_id": 52851583920,
+      "run_number": 1,
+      "run_time": {
+        "created_at": "2026-12-30T22:18:33Z",
+        "run_started_at": "2026-12-30T22:18:33Z",
+        "updated_at": "2026-12-30T22:24:08Z"
+      },
+      "source_sha": "7477de917cd85de8b58c748e29a4e1c89c882c56",
+      "source_tree": "b8f4e296d1dfa42ec6ed7b3e89d078e0db6e08b5",
+      "workflow_id": 474945523
+    },
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "provider_authority": false,
+    "rearm_authority": false,
+    "refresh_authority": false,
+    "release_authority": false,
+    "repair_authority": false,
+    "role": "EXACT_CURRENT_ANCESTOR_MODE_AND_BOUNDED_DISK_METADATA_ONLY_V1",
+    "runtime_authority": false,
+    "schema": "rc6.github-managed-current-ancestor-metadata-diagnostic.v1",
+    "scope": [
+      "FIXED_DROPLET_AND_LOGIN_IDENTITY",
+      "CURRENT_STATE_ANCESTOR_CATEGORICAL_MODE_ONLY",
+      "FIXED_ROOT_PROJECT_DATA_MARKET_DOCKER_STORE_RELEASE_STATE_STATVFS",
+      "FIXED_OBSERVER_HISTORY_DB_MAIN_WAL_SHM_JOURNAL_LSTAT_ONLY",
+      "BOUNDED_PRIVATE_RELEASE_SOURCE_METADATA_ONLY",
+      "OWN_FDINFO_MOUNT_ID_KERNEL_METADATA_ONLY"
+    ],
+    "server_enforced_read_only": false,
+    "source_stage": "CONFIGURED_MAIN",
+    "timer_mutation_authority": false,
+    "workflow": ".github/workflows/rc6-ancestor-metadata-diagnostic.yml"
+  },
+  "github_managed_ancestor_catalog_fixture_custody_20261230": {
+    "schema": "rc6.ancestor-current-catalog-fixture-custody.v1",
+    "role": "CURRENT_SOURCE_CUSTODY_ONLY",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "prior_source_sha256": {
+      "ops/policy/rc6-dual-suite-plan-v1.json": "ed092d608a4f2a13795b04757df42683c860bfa53a53cde277c237a98cad0552",
+      "tests/test_rc6_a386_source_custody_successor.py": "f22de4df4be6c4455ee902ba84cd0ef7df0b7d9ac85813f1ecd2f22251cd226b",
+      "tests/test_rc6_ci_schedule_diagnostic_authority.py": "82c3dafc1bc90d0495dac6a221c32c81b205312b64b658cf385c4c27b43cce6f",
+      "tests/test_rc6_control_provenance_canary.py": "51f1cd046048f64cc1050232379d3e938ae1642c537c5bade69ee012bc6134a5",
+      "tests/test_rc6_current_metadata_broad_authority.py": "cd9026aaa35b228d7eb74554d39bcc7203cdcb45cabd9d1f9ae7aec0a6e3b861",
+      "tests/test_rc6_fci_namespace_authority_v2.py": "5934f8a42ddcf21ff752e15a7f4ac94cf0dbae10b94adc8159b1db9cd29ecfd3",
+      "tests/test_rc6_main_transition_guard.py": "cb4d3edd4d817f99f4c33e641e3727d7eb0f0476aad01e46cb1288eb23a4b579",
+      "tests/test_rc6_workflow_authority_guard.py": "c4321284e222082743628820e5305b88bb6625f66ddb1e72cee2fd6637e0c435"
+    },
+    "current_source_sha256": {
+      "ops/policy/rc6-dual-suite-plan-v1.json": "c0188955b90a6871d3706a0c19208e038e3a4b9bb2977fc6e6ee8a6b766a2c80",
+      "tests/test_rc6_a386_source_custody_successor.py": "cd7536ec7936a513c1616933b77f6d9b810a4c666c7dd88d275ecfc0efca5d6e",
+      "tests/test_rc6_ci_schedule_diagnostic_authority.py": "1093fa4e5ddc52f9f31a0d8a2e71390350a7a548d1dfa70f7180db83d4e3d318",
+      "tests/test_rc6_control_provenance_canary.py": "4e1ff13995a4135ec7bf921b8cab62747b919f7009d4ad892546c9dae2979197",
+      "tests/test_rc6_current_metadata_broad_authority.py": "9b419174d0f0d9a33985b50310e5afe7be05b2c9931fd65f8da7ce022a6ad1de",
+      "tests/test_rc6_fci_namespace_authority_v2.py": "dd4119cb85ea3cf660ca6e50c5d83aaf65681a3be208284044473bf9e587c950",
+      "tests/test_rc6_main_transition_guard.py": "efc59ecf38199cb5db3ceaf4823c855a3b12578424171f69dc5fd3c2796dcfa4",
+      "tests/test_rc6_workflow_authority_guard.py": "8544f8160163ec05b2a14c234e52224c0bbd5229c44e05189e2dcb178d74e85d"
+    },
+    "new_files_sha256": {
+      "scripts/rc6_ancestor_catalog_custody.py": "5a8aa77fb5d127712b2a3950736e44d66ebc7bb7f25d286b805a5bfa27b5175e",
+      "tests/test_rc6_ancestor_catalog_custody.py": "b44b690fc3f1558b4e431e786de27e988bb307162fbdf209a02c2df178f64cb4"
+    },
+    "previous_a386_revision_sha256": "0e142d4b65900de20aabc12dacba2ff5abcfb1696f67c6947e0448ebefcb59c9",
+    "ancestor_revision_sha256": "11301e4d8374d406e5bf7f153f843e9ad19d4c1e131c8171f15236ed70d3b24e",
+    "previous_promote6_revision_sha256": "edd1155149226b11d5fd142c6125a25087b95f72d4af6e51ded704be7d71773b",
+    "archive_authority": false,
+    "artifact_admission": false,
+    "automatic_go": false,
+    "calendar_approval_authority": false,
+    "continuous_liveness_authority": false,
+    "deletion_authority": false,
+    "disk_cleanup_authority": false,
+    "fcimetadata_content_authority": false,
+    "historical_hash_custody": false,
+    "historical_ingest_authority": false,
+    "host_utilization_authority": false,
+    "installed_source_custody_authority": false,
+    "integral_audit_authority": false,
+    "mutation_authority": false,
+    "provider_authority": false,
+    "rearm_authority": false,
+    "refresh_authority": false,
+    "release_authority": false,
+    "repair_authority": false,
+    "retired_reclaim_authority": false,
+    "runtime_authority": false,
+    "selector_exclusion_authority": false,
+    "server_enforced_read_only": false,
+    "timer_mutation_authority": false,
+    "worker_liveness_authority": false,
+    "workflow_authority": false
   }
 }

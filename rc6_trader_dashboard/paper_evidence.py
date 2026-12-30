@@ -727,7 +727,7 @@ def _close_analysis(row, fills):
 
 def book_window(store, row, side, as_of, budget, deadline):
     """Measure valid, unique source books across the position's own holding window."""
-    from rc6_trader_dashboard.projection import UNKNOWN
+    from rc6_trader_dashboard.primitives import UNKNOWN
     identity_fields = identity(row)
     opening = clock(row.get("opened_at"))
     result = {"mfe": "NO_MEDIDO", "mae": "NO_MEDIDO", "executable_mark": UNKNOWN}
@@ -851,7 +851,7 @@ def book_window(store, row, side, as_of, budget, deadline):
 
 def financial_rows(store, rows):
     """Batch related ledger reads for the visible positions, including all their fills."""
-    from rc6_trader_dashboard.projection import json_object
+    from rc6_trader_dashboard.primitives import json_object
     keys = [r["paper_id"] for r in rows]
     if not keys:
         return {}, {}, {}, {}, {}
@@ -891,7 +891,7 @@ def financial_rows(store, rows):
 def carry_terms(row, receipt, now):
     """Show the recorded EOD decision only when it belongs to this exact position."""
     from rc6_spot_carry import KEY, POLICY
-    from .projection import json_object
+    from .primitives import json_object
 
     data = json_object(receipt.get("receipt_json"))
     evaluated = clock(receipt.get("evaluated_at"))
@@ -935,7 +935,7 @@ def carry_terms(row, receipt, now):
 
 
 def exit_details(row, assessments, sellers, final, side, now):
-    from rc6_trader_dashboard.projection import json_object
+    from rc6_trader_dashboard.primitives import json_object
 
     cause = row.get("exit_cause")
     row["exit_original_cause"] = cause
@@ -986,7 +986,7 @@ def exit_details(row, assessments, sellers, final, side, now):
 
 
 def position_terms(row, fills, sample, receipts, trigger, assessments, store, now, *, detailed, deadline, closed, partial_source):
-    from rc6_trader_dashboard.projection import json_object, freshness, UNKNOWN
+    from rc6_trader_dashboard.primitives import json_object, freshness, UNKNOWN
     features = row["features"]
     side = entry_side(row, fills)
     policy = object_terms(features.get("exit_policy"))

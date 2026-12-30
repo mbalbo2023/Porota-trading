@@ -155,10 +155,11 @@ def catalog(tmp_path):
 def test_hosted_synthetic_canary_separate_ninth_pin(catalog):
     from scripts import rc6_workflow_authority_guard as guard
     evidence = guard.verify(catalog)
-    assert evidence["catalog_size"] == 19 and evidence["stage"] == "CONFIGURED_MAIN"
+    assert evidence["catalog_size"] == 20 and evidence["stage"] == "CONFIGURED_MAIN"
     from scripts import rc6_fci_promote6_namespace_authority as promote6_authority
     assert promote6_authority.FILENAME == "rc6-fci-promote6-namespace-diagnostic.yml"
     assert (catalog/guard.WORKFLOWS/promote6_authority.FILENAME).is_file()
+    assert (catalog/guard.ancestor_metadata_authority.WORKFLOW).is_file()
     assert not (catalog/guard.PRECLAIM_WORKFLOW_PATH).exists()
     assert not (catalog/guard.WORKFLOWS/guard.ACCESS_NAME).exists()
     assert (catalog/guard.ACCESS_ARCHIVE).is_file()

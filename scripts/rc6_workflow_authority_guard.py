@@ -446,6 +446,12 @@ FCI_PROMOTE6_NAMESPACE_WORKFLOW = 'rc6-fci-promote6-namespace-diagnostic.yml'
 from scripts import rc6_a386_source_custody_successor as a386_custody
 A386_CUSTODY_REVISION = a386_custody.REVISION
 A386_CUSTODY_REVISION_SHA256 = "0e142d4b65900de20aabc12dacba2ff5abcfb1696f67c6947e0448ebefcb59c9"
+from scripts import rc6_ancestor_metadata_authority as ancestor_metadata_authority
+ANCESTOR_METADATA_REVISION = ancestor_metadata_authority.REVISION
+ANCESTOR_METADATA_REVISION_SHA256 = "11301e4d8374d406e5bf7f153f843e9ad19d4c1e131c8171f15236ed70d3b24e"
+from scripts import rc6_ancestor_catalog_custody as ancestor_catalog_custody
+ANCESTOR_CATALOG_CUSTODY_REVISION = ancestor_catalog_custody.REVISION
+ANCESTOR_CATALOG_CUSTODY_REVISION_SHA256 = "cdaac9cd79cbdbd56eaf6c29b06a3172945a4442e35ecbc06b34d03f36a679f3"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)
@@ -454,6 +460,8 @@ SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(current_metadata_broad_authority.NEW_PATHS)
     | set(fci_promote6_namespace_authority.NEW_PATHS)
     | set(a386_custody.NEW_PINS)
+    | set(ancestor_metadata_authority.NEW_PATHS)
+    | set(ancestor_catalog_custody.NEW_PINS)
     | {fci_namespace_authority_v2.PLAN}))
 
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
@@ -1523,6 +1531,16 @@ def _fci_namespace_v2_row(manifest, *, managed):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
 
 
+def _ancestor_custody_validation(*,managed):
+    return dict(expected_revision_sha256=ANCESTOR_CATALOG_CUSTODY_REVISION_SHA256,
+                expected_a386_revision_sha256=A386_CUSTODY_REVISION_SHA256,
+                expected_v2_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,
+                expected_broad_revision_sha256=CURRENT_METADATA_BROAD_REVISION_SHA256,
+                expected_ancestor_revision_sha256=ANCESTOR_METADATA_REVISION_SHA256,
+                expected_promote6_revision_sha256=FCI_PROMOTE6_NAMESPACE_REVISION_SHA256,
+                managed_stage=managed)
+
+
 def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
     row=_fci_namespace_v2_row(manifest,managed=managed)
     if row is None:return pins
@@ -1535,6 +1553,10 @@ def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
                 expected_broad_revision_sha256=CURRENT_METADATA_BROAD_REVISION_SHA256,
                 managed_stage=managed)
             pins = a386_custody.effective_pins(pins, successor)
+        if ANCESTOR_CATALOG_CUSTODY_REVISION in manifest:
+            next_row, _ = ancestor_catalog_custody.validate_row(
+                manifest, **_ancestor_custody_validation(managed=managed))
+            pins = ancestor_catalog_custody.effective_pins(pins, next_row)
         return pins
     except (ValueError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
@@ -2149,7 +2171,15 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
     require(not set(ATTESTED_KEY_CATALOG) & (set(current) | set(catalog) | set(manifest["operating_workflows"])),
             "ATTESTED_KEY_SUCCESSOR_INVALID")
     preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed)
-    if A386_CUSTODY_REVISION in manifest:
+    require((ANCESTOR_METADATA_REVISION in manifest) == (ANCESTOR_CATALOG_CUSTODY_REVISION in manifest),
+            "WORKFLOW_AUTHORITY_ANCESTOR_CATALOG_CUSTODY_PAIR")
+    if ANCESTOR_CATALOG_CUSTODY_REVISION in manifest:
+        try:
+            fci_names, broad_names = ancestor_catalog_custody.catalog_extensions(
+                root, manifest, yaml_load=_yaml, **_ancestor_custody_validation(managed=managed))
+        except (ValueError,OSError,TypeError,KeyError):
+            raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_ANCESTOR_CATALOG_CUSTODY_DENIED") from None
+    elif A386_CUSTODY_REVISION in manifest:
         try:
             fci_names, broad_names = a386_custody.catalog_extensions(
                 root, manifest, expected_revision_sha256=A386_CUSTODY_REVISION_SHA256,
@@ -2188,7 +2218,14 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             expected_v2_revision_sha256=FCI_NAMESPACE_V2_REVISION_SHA256,managed_stage=managed,yaml_load=_yaml)
     except (ValueError,OSError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_PROMOTE6_NAMESPACE_DENIED") from None
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names | broad_names | promote6_names,
+    try:
+        ancestor_names=ancestor_metadata_authority.catalog_extension(
+            root,manifest,expected_revision_sha256=ANCESTOR_METADATA_REVISION_SHA256,
+            expected_previous_revision_sha256=FCI_PROMOTE6_NAMESPACE_REVISION_SHA256,
+            managed_stage=managed,yaml_load=_yaml)
+    except (ValueError,OSError,TypeError,KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_ANCESTOR_METADATA_DENIED") from None
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names | broad_names | promote6_names | ancestor_names,
             "CATALOG_EXACT_MISMATCH")
     _attested_key_workflow_contract(root)
     attested_pins = dict(attested["files_sha256"])

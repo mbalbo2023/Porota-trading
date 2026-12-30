@@ -31,8 +31,11 @@ def opts(*, managed=True, row=None):
 
 
 def check(root, manifest, **options):
-    return successor.catalog_extensions(root, manifest, yaml_load=guard._yaml,
-                                        **(options or opts()))
+    old = options or opts()
+    validation = guard._ancestor_custody_validation(managed=old["managed_stage"])
+    validation["expected_a386_revision_sha256"] = old["expected_revision_sha256"]
+    return guard.ancestor_catalog_custody.catalog_extensions(
+        root, manifest, yaml_load=guard._yaml, **validation)
 
 
 class ExactA386SourceCustodyTests(unittest.TestCase):
@@ -44,7 +47,11 @@ class ExactA386SourceCustodyTests(unittest.TestCase):
         self.row,pins = successor.validate_row(self.manifest, **opts())
         self.pins = successor.effective_pins(pins,self.row)
         self.pins.update(self.row['new_files_sha256'])
-        for p in self.pins:
+        custody, prior = guard.ancestor_catalog_custody.validate_row(
+            self.manifest, **guard._ancestor_custody_validation(managed=True))
+        self.current_pins = guard.ancestor_catalog_custody.effective_pins(prior,custody)
+        self.current_pins.update(custody["new_files_sha256"])
+        for p in self.current_pins:
             dst = self.root/p
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT/p, dst)
@@ -54,6 +61,8 @@ class ExactA386SourceCustodyTests(unittest.TestCase):
         self.assertEqual(len(old),48)
         self.assertEqual(set(self.pins),set(old) | successor.NEW_PINS)
         self.assertEqual({p for p in old if old[p] != self.pins[p]}, successor.TRANSITION)
+        with self.assertRaisesRegex(first.Hold,'FCI_NAMESPACE_AUTHORITY_SOURCE'):
+            successor.catalog_extensions(self.root,self.manifest,yaml_load=guard._yaml,**opts())
         self.assertEqual(check(self.root,self.manifest),({first.FILENAME,v2.FILENAME},{broad.FILENAME}))
         # Original spent authorities still authenticate their own exact rows,
         # but cannot mistake changed current bytes for their original source.
@@ -124,7 +133,7 @@ class ExactA386SourceCustodyTests(unittest.TestCase):
 
     def test_no_old_workflow_can_be_reintroduced_in_legacy_registry(self):
         self.manifest['workflow_catalog'][first.FILENAME]='PROMOTE'
-        with self.assertRaisesRegex(first.Hold,'A386_CUSTODY_LEGACY_CATALOG'):
+        with self.assertRaisesRegex(first.Hold,'ANCESTOR_CATALOG_CUSTODY_LEGACY_CATALOG'):
             check(self.root,self.manifest)
 
 

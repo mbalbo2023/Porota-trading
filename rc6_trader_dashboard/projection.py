@@ -15,7 +15,6 @@ import re
 import sqlite3
 import stat
 import time
-from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import CASH_CURRENCIES
 from bu_instrument_catalog import PAPER_PPI_IDENTITY_LKG_SECONDS
@@ -23,9 +22,8 @@ from rc6_futures_visor import SOURCE as VISOR_SOURCE
 from rc6_iol_reference_inventory import IOL_CATALOG_UNAMBIGUOUS
 from rc6_iol_catalog_receipt import KEY as CATALOG_KEY, CLOCKS as IOL_CATALOG_CLOCKS, DIGESTS as IOL_CATALOG_DIGESTS
 
-TZ = ZoneInfo("America/Argentina/Buenos_Aires")
-UNKNOWN = "NO_VERIFICADO"
-JSON_LIMIT = 32 * 1024
+# Existing public imports remain aliases; pure renderers can import the leaf.
+from .primitives import UNKNOWN, TZ, JSON_LIMIT, decimal_amount, utc_clock, json_object, age, freshness
 FILE_LIMIT = 1024 * 1024
 ROW_LIMIT = 10
 POSITION_FILTERS = {"q": "symbol", "family": "asset_class", "currency": "currency",
@@ -53,14 +51,6 @@ def contract_labels(metadata):
         if display not in result:
             result[display] = next((result[key] for key in candidates if key in result), None)
     return result
-
-
-def decimal_amount(value):
-    try:
-        amount = Decimal(str(value))
-        return amount if amount.is_finite() and not isinstance(value, bool) else None
-    except (ValueError, InvalidOperation):
-        return None
 
 
 class DecimalSum:
@@ -111,42 +101,6 @@ def reconcile_balance(row, receipt):
     except DecimalException:
         return
     row.update(reconciliation_delta=str(delta), reconciliation_state="Con diferencia" if delta else "Conciliado")
-
-
-def utc_clock(value):
-    try:
-        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return stamp.astimezone(timezone.utc).isoformat(timespec="microseconds") if stamp.utcoffset() is not None else None
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def json_object(value):
-    if isinstance(value, dict):
-        return value
-    if not isinstance(value, str) or len(value.encode("utf-8")) > JSON_LIMIT:
-        return {}
-    try:
-        parsed = json.loads(value)
-        return parsed if isinstance(parsed, dict) else {}
-    except (ValueError, TypeError):
-        return {}
-
-
-def age(value, now):
-    try:
-        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            return None
-        seconds = (now - stamp).total_seconds()
-        return round(seconds, 1) if seconds >= 0 else None
-    except (ValueError, TypeError):
-        return None
-
-
-def freshness(value, now, budget=180):
-    seconds = age(value, now)
-    return UNKNOWN if seconds is None else "FRESH" if seconds <= budget else "STALE"
 
 
 def iol_reference_phase(now):

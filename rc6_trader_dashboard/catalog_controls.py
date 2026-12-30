@@ -8,7 +8,7 @@ from rc6_iol_reference_inventory import IOL_CATALOG_UNAMBIGUOUS
 from rc6_reference_observation_status import is_observed_reference, CURRENT_REFERENCE_READ_STATES
 
 from .components import clock_text
-from .projection import UNKNOWN, age, utc_clock
+from .primitives import UNKNOWN, age, utc_clock
 
 PRIVATE_CIRCUITS = {
     "FCI": "Tesorería controla clase, fecha de cuotaparte y rescate por símbolo y moneda.",

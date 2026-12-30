@@ -756,6 +756,14 @@ class SourceBridgeControlTests(unittest.TestCase):
                 diagnostic.add(promote6_authority.FILENAME)
             else:
                 self.assertNotIn(".github/workflows/rc6-fci-promote6-namespace-diagnostic.yml", paths)
+            ancestor = authority.ANCESTOR_METADATA_REVISION in manifest
+            if ancestor:
+                self.assertTrue(managed and fci_v2 and broad and promote6)
+                self.assertEqual(authority.ancestor_metadata_authority.FILENAME, "rc6-ancestor-metadata-diagnostic.yml")
+                diagnostic.add(authority.ancestor_metadata_authority.FILENAME)
+                self.assertIn(authority.ancestor_metadata_authority.WORKFLOW, paths)
+            else:
+                self.assertNotIn(".github/workflows/rc6-ancestor-metadata-diagnostic.yml", paths)
             self.assertEqual(receipt["catalog_size"], 15 + len(diagnostic))
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)

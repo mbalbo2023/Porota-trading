@@ -7,24 +7,8 @@ from cp_history_ingest_policy_hf6 import LEGACY_HISTORY_FAMILIES, OPERATIONAL_HI
 from cu_history_store_v2_hf6 import IDENTITY, SOURCE_REPORTED
 from .components import e, fields, notice, sanitized
 from .history import BASES, HistoryReadError, INPUT_LIMITS, SERIES_KEY, bars, source
-from .projection import TZ, age
+from .primitives import TZ, age, _unknown, series_label
 from .view_common import render_table
-
-
-def _unknown(value):
-    value = value.strip().upper() if isinstance(value, str) else ""
-    return (value in {"", "N/A", "N/D", "NULL", "NONE", "UNVERIFIED", "SIN_DATO", "UNREPORTED", "DESCONOCIDO"}
-            or value.startswith(("UNKNOWN", "NO_VERIFICADO")))
-
-
-def series_label(field, value):
-    """Render the meaning without changing the primary key or cursor."""
-    if _unknown(value):
-        label = {"symbol": "ticker", "instrument_type": "familia", "market": "mercado",
-                 "currency": "moneda", "settlement": "plazo", "price_basis": "base de precio",
-                 "adjustment_basis": "ajuste"}[field]
-        return label + " sin acreditar"
-    return value
 
 
 def series_labels(key):

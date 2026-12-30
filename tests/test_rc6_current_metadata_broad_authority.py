@@ -50,13 +50,17 @@ def test_exact_broad_scope_both_unmerged_successors_preserve_prior_rows_and_18_c
     old,schedule=a.v2.predecessor_rows(m)
     assert a.digest_row(old)==a.v2.FCI_PIN and a.digest_row(schedule)==a.v2.SCHEDULE_PIN
     with pytest.raises(a.Hold):a.verify_sources(ROOT,m,r,expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,yaml_load=guard._yaml)
-    _,names=guard.a386_custody.catalog_extensions(ROOT,m,expected_revision_sha256=guard.A386_CUSTODY_REVISION_SHA256,
-        expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,
-        expected_broad_revision_sha256=guard.CURRENT_METADATA_BROAD_REVISION_SHA256,
-        managed_stage=True,yaml_load=guard._yaml)
+    # A386's immutable older source pins must reject the new current fixture bytes.
+    with pytest.raises(a.Hold):
+        guard.a386_custody.catalog_extensions(ROOT,m,expected_revision_sha256=guard.A386_CUSTODY_REVISION_SHA256,
+            expected_v2_revision_sha256=guard.FCI_NAMESPACE_V2_REVISION_SHA256,
+            expected_broad_revision_sha256=guard.CURRENT_METADATA_BROAD_REVISION_SHA256,
+            managed_stage=True,yaml_load=guard._yaml)
+    _,names=guard.ancestor_catalog_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
+        **guard._ancestor_custody_validation(managed=True))
     assert names=={a.FILENAME}
     result=guard.verify(ROOT)
-    assert result["catalog_size"]==19 and result["release_admission"] is False and result["runtime"]=="NO_VERIFICADO"
+    assert result["catalog_size"]==20 and result["release_admission"] is False and result["runtime"]=="NO_VERIFICADO"
 
 def test_re_pinned_broad_row_cannot_widen_or_rewrite_predecessors():
     for mutate in (
