@@ -202,7 +202,10 @@ class _Lease:
                 or threading.get_ident() != owner._thread or os.getpid() != owner._pid):
             raise SnapshotError("SCRATCH_OWNER_LEASE_REQUIRED")
         self._parent, self._root_owner = owner, owner._root_owner
-        self.root_fd, self.lock_fd = os.dup(owner.root_fd), os.dup(owner.lock_fd)
+        # Own the first duplicate immediately: if the second hits EMFILE,
+        # the caller's finally/close still releases the first one.
+        self.root_fd = os.dup(owner.root_fd)
+        self.lock_fd = os.dup(owner.lock_fd)
         self.root_identity, self.lock_identity = owner.root_identity, owner.lock_identity
         self.filesystem = owner.filesystem
         self._acquired = True
