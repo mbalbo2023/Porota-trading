@@ -79,11 +79,14 @@ def identity(row):
 
 def payload(receipt, key):
     raw = receipt.get("payload_json")
-    if not isinstance(raw, str) or hashlib.sha256(raw.encode()).hexdigest() != receipt.get("payload_sha256"):
+    if not isinstance(raw, str):
         return {}
     try:
+        if hashlib.sha256(raw.encode()).hexdigest() != receipt.get("payload_sha256"):
+            return {}
         item = json.loads(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        # Invalid signed evidence must not crash the read-only dashboard.
         return {}
     return item if isinstance(item, dict) and item.get("decision_key") == key else {}
 

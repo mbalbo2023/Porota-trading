@@ -265,10 +265,16 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
                         raise ValueError('LOCAL_EOD_BATCH_BYTE_BUDGET')
                     rows.append(row)
                 clocks={}
+                publication_cut = stamp(at)
                 for row in rows:
+                    # Provenance belongs to this immutable HOT version, not
+                    # to every receipt available by the later EOD publication.
+                    # A still-dirty late native sample may precede the copy
+                    # but postdate the version it will eventually supersede.
+                    revision_cut = min(stamp(row['known_at']), publication_cut)
                     clocks[row['id']]=tuple(read.execute('''SELECT MIN(event_at),MAX(event_at),MIN(received_at),MAX(received_at)
                         FROM candle_samples WHERE series_id=? AND event_at>=? AND event_at<?
-                        AND received_at<=?''',(row['series_id'],row['bar_start'],row['bar_end'],stamp(at))).fetchone())
+                        AND received_at<=?''',(row['series_id'],row['bar_start'],row['bar_end'],revision_cut)).fetchone())
                 more=bool(read.execute('SELECT 1 FROM candle_versions WHERE id>? LIMIT 1',
                                       (rows[-1]['id'] if rows else cursor,)).fetchone())
                 if time.monotonic()>deadline:

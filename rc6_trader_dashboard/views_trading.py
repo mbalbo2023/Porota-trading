@@ -296,7 +296,7 @@ def fund_paper_receipt(p):
     """Return a release-bound worker receipt, separating unreadable JSON from absent evidence."""
     import os
     import re
-    from .projection import age
+    from .primitives import utc_clock
 
     rows = p.store.query(FCI_TICK_SQL)
     if not rows:
@@ -308,12 +308,13 @@ def fund_paper_receipt(p):
     at = tick.get("evaluated_at")
     release = [os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")]
     code, state = tick.get("code"), tick.get("state")
-    seen = age(row["event_at"], p.now)
-    elapsed = age(at, p.now)
+    # Display freshness rounds to tenths of a second; it cannot prove
+    # causal ordering between an evaluation, its event and this read cut.
+    evaluated, seen, cut = map(utc_clock, (at, row["event_at"], p.now))
     if (not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in release)
             or tick.get("release") != release or row["source"] != "PRODUCTION_PAPER"
             or tick.get("worker") != "caucion_cash_sweep" or tick.get("real_routes_used") != []
-            or seen is None or elapsed is None or elapsed < seen
+            or None in (evaluated, seen, cut) or not evaluated <= seen <= cut
             or not isinstance(code, str) or not re.fullmatch("[A-Z][A-Z0-9_]{2,100}", code)
             or state not in ("HOLD", "SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "NAV_MARKED", "SETTLED",
                              "REDEEM_REQUESTED", "REDEEMED")):
