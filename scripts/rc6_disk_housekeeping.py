@@ -275,22 +275,12 @@ def execute(mode: str, policy: dict, *, preserve_backups: bool = False) -> tuple
     # object custody, a complete reference graph, or an approved disposition.
     # Never turn the old command into a deletion authority (including auto).
     # The caller must use the separately governed exact-manifest disposer.
-    if effective_mode == "cleanup":
-        return {
-            "schema_version": 1,
-            "requested_mode": mode,
-            "effective_mode": effective_mode,
-            "preserve_backups": preserve_backups,
-            "before": {"free_bytes": before_free, "inode_free_percent": before_inodes, "band": before_band},
-            "status": "RED",
-            "reason": "LEGACY_CLEANUP_REQUIRES_AUTHORIZED_EXACT_DISPOSITION",
-            "deleted": [],
-            "actions": [],
-        }, 50
-    if effective_mode != "audit":
+    if effective_mode not in ("audit", "cleanup"):
         raise ValueError("unsupported disk housekeeping mode")
-    runtime_before = runtime_snapshot()
-    validate_runtime(runtime_before, policy)
+    runtime_before = None
+    if effective_mode == "audit":
+        runtime_before = runtime_snapshot()
+        validate_runtime(runtime_before, policy)
 
     tmp = tmp_candidates(policy)
     plans = all_backup_plans(policy)
@@ -333,10 +323,23 @@ def execute(mode: str, policy: dict, *, preserve_backups: bool = False) -> tuple
         },
         "deleted": [],
         "actions": [],
-        "docker": _docker_observation(),
-        "runtime_before": runtime_before,
     }
+    if effective_mode == "cleanup":
+        # Keep the counterfactual inventory and backup-retention contract
+        # visible, but do not invoke any external command or mutate anything.
+        below_floor = before_free < int(policy["disk"]["post_cleanup_min_free_bytes"])
+        result.update({
+            "status": "RED",
+            "reason": ("LEGACY_CLEANUP_BLOCKED_FREE_BELOW_MINIMUM" if below_floor
+                       else "LEGACY_CLEANUP_REQUIRES_AUTHORIZED_EXACT_DISPOSITION"),
+            "candidate_disposition": "COUNTERFACTUAL_ONLY",
+            "cleanup_executed": False,
+            "runtime_before": "NO_VERIFICADO",
+        })
+        return result, 43 if below_floor else 50
 
+    result["docker"] = _docker_observation()
+    result["runtime_before"] = runtime_before
     after_free = disk_free_bytes("/")
     after_inodes = inode_free_percent("/")
     runtime_after = runtime_snapshot()

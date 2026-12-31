@@ -41,7 +41,8 @@ class FullIdentity:
         return cls(family, str(row.get("ticker") or "").upper(),
                    canonical_market(row.get("market")),
                    str(row.get("currency") or "").upper(),
-                   canonical_settlement(row.get("settlement"), family))
+                   # Normalize a supplied term, never synthesize one from the family.
+                   canonical_settlement(row.get("settlement")))
 
     def valid(self):
         return all(value not in {"", "*", "UNKNOWN", "NO_VERIFICADO"}
@@ -118,8 +119,19 @@ def _first(row, *names):
 
 
 def _ppi_index(ppi_catalog):
-    return {FullIdentity.from_mapping(row): row for row in ppi_catalog
-            if FullIdentity.from_mapping(row).valid() and _primary_ppi(row)}
+    primary, ambiguous = {}, set()
+    for row in ppi_catalog:
+        identity = FullIdentity.from_mapping(row)
+        if not identity.valid() or identity in ambiguous or not _primary_ppi(row):
+            continue
+        if identity in primary and primary[identity] != row:
+            # Distinct primary records that normalize to one key need an
+            # explicit reconciliation; insertion order is not identity proof.
+            del primary[identity]
+            ambiguous.add(identity)
+        else:
+            primary[identity] = row
+    return primary
 
 
 def _fci_records(payload, ppi):

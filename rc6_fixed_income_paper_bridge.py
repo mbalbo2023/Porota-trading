@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -146,9 +147,10 @@ def reconcile_closed_paper_lot(root, fills, seed: PositionSeed,
 def reconcile_closed_paper_store(path, seed, events, *, as_of):
     """Load one PAPER lot and fills read-only; never touch a broker/provider."""
     resolved = Path(path).resolve(strict=True)
-    with sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+    with closing(sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")  # The position and its fills must share one SQLite snapshot.
         root = db.execute("SELECT * FROM paper_positions WHERE paper_id=?", (seed.paper_id,)).fetchone()
         if not root:
             raise ValueError("FIXED_INCOME_PAPER_POSITION_NOT_FOUND")

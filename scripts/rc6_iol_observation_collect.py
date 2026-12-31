@@ -9,7 +9,7 @@ from __future__ import annotations
 from rc6_iol_observation_paths import observation_root, writer_root
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from collections import Counter
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -46,20 +46,24 @@ AUDIT_FAMILIES = frozenset({
     "ETF", "ETFS", "FUTUROS", "OPCIONES", "INDICES", "FCI", "LICITACIONES",
 })
 
+def _catalog_symbols(rows):
+    """Normalize streamed SQLite rows to the existing unique ticker domain."""
+    return {str(row[0]).strip().upper() for row in rows if row and row[0]}
+
+
 def _read_operational_catalog() -> list[str] | None:
     """Read every catalog identity admitted for PAPER observation."""
     try:
-        conn = sqlite3.connect(f"file:{DEFAULT_DB}?mode=ro", uri=True, timeout=10)
-        conn.execute("PRAGMA query_only=ON")
-        rows = conn.execute(
-            "SELECT DISTINCT ticker FROM financial_instrument_catalog "
-            "WHERE status='AVAILABLE' AND upper(instrument_type) IN ("
-            + ",".join("?" for _ in AUDIT_FAMILIES)
-            + ") AND trim(ticker)<>'' ORDER BY ticker",
-            tuple(sorted(AUDIT_FAMILIES)),
-        ).fetchall()
-        conn.close()
-        return sorted({str(row[0]).strip().upper() for row in rows if row and row[0]})
+        with closing(sqlite3.connect(f"file:{DEFAULT_DB}?mode=ro", uri=True, timeout=10)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            rows = conn.execute(
+                "SELECT DISTINCT ticker FROM financial_instrument_catalog "
+                "WHERE status='AVAILABLE' AND upper(instrument_type) IN ("
+                + ",".join("?" for _ in AUDIT_FAMILIES)
+                + ") AND trim(ticker)<>'' ORDER BY ticker",
+                tuple(sorted(AUDIT_FAMILIES)),
+            )
+            return sorted(_catalog_symbols(rows))
     except sqlite3.Error:
         return None
 
@@ -67,37 +71,33 @@ def _read_operational_catalog() -> list[str] | None:
 def _read_auditable_catalog() -> list[str] | None:
     """Read every AVAILABLE family for complementary IOL observation only."""
     try:
-        conn = sqlite3.connect(f"file:{DEFAULT_DB}?mode=ro", uri=True, timeout=10)
-        conn.execute("PRAGMA query_only=ON")
-        rows = conn.execute(
-            "SELECT DISTINCT ticker FROM financial_instrument_catalog "
-            "WHERE status='AVAILABLE' AND upper(instrument_type) IN ("
-            + ",".join("?" for _ in AUDIT_FAMILIES)
-            + ") AND trim(ticker)<>''",
-            tuple(sorted(AUDIT_FAMILIES)),
-        ).fetchall()
-        # Contract evidence can contain families not yet admitted to the
-        # operational catalog. Include those identifiers for IOL observation,
-        # while keeping them fail-closed for trading.
-        evidence_rows = conn.execute(
-            "SELECT DISTINCT ticker FROM contract_evidence "
-            "WHERE trim(ticker)<>'' AND ticker<>'*'"
-        ).fetchall()
-        candidate_rows = conn.execute(
-            "SELECT DISTINCT ticker FROM candidate_universe "
-            "WHERE trim(ticker)<>'' AND upper(instrument_type) IN ("
-            + ",".join("?" for _ in AUDIT_FAMILIES)
-            + ")",
-            tuple(sorted(AUDIT_FAMILIES)),
-        ).fetchall()
-        conn.close()
-        return sorted({
-            str(row[0]).strip().upper()
-            for row in [*rows, *evidence_rows, *candidate_rows]
-            if row and row[0]
-        })
+        with closing(sqlite3.connect(f"file:{DEFAULT_DB}?mode=ro", uri=True, timeout=10)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            symbols = _catalog_symbols(conn.execute(
+                "SELECT DISTINCT ticker FROM financial_instrument_catalog "
+                "WHERE status='AVAILABLE' AND upper(instrument_type) IN ("
+                + ",".join("?" for _ in AUDIT_FAMILIES)
+                + ") AND trim(ticker)<>''",
+                tuple(sorted(AUDIT_FAMILIES)),
+            ))
+            # Contract evidence can contain families not yet admitted to the
+            # operational catalog. Include those identifiers for IOL observation,
+            # while keeping them fail-closed for trading.
+            symbols.update(_catalog_symbols(conn.execute(
+                "SELECT DISTINCT ticker FROM contract_evidence "
+                "WHERE trim(ticker)<>'' AND ticker<>'*'"
+            )))
+            symbols.update(_catalog_symbols(conn.execute(
+                "SELECT DISTINCT ticker FROM candidate_universe "
+                "WHERE trim(ticker)<>'' AND upper(instrument_type) IN ("
+                + ",".join("?" for _ in AUDIT_FAMILIES)
+                + ")",
+                tuple(sorted(AUDIT_FAMILIES)),
+            )))
+            return sorted(symbols)
     except sqlite3.Error:
         return None
+
 
 def _evidence_universe_with_source() -> tuple[list[str], str]:
     configured = sorted({item.strip().upper() for item in
@@ -177,49 +177,65 @@ def _fingerprint(universe: list[str]) -> str:
 def _priority_symbols(universe: list[str]) -> list[str]:
     """Return observed hot/candidate/position symbols without widening scope."""
     allowed = set(universe)
+    if not allowed:
+        return []
     counts: dict[str, int] = {}
     candidates: list[str] = []
     positions: list[str] = []
+    position_seen: set[str] = set()
     try:
-        conn = sqlite3.connect(f"file:{DEFAULT_DB}?mode=ro", uri=True, timeout=3)
-        conn.execute("PRAGMA query_only=ON")
-        tables = {str(row[0]) for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-        if "decision_evidence_snapshots" in tables:
-            rows = conn.execute(
-                "SELECT payload_json FROM decision_evidence_snapshots "
-                "WHERE captured_at >= datetime('now','-390 minutes') "
-                "ORDER BY captured_at DESC LIMIT 3000").fetchall()
-            for (raw,) in rows:
-                try:
-                    payload = json.loads(raw or "{}")
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    continue
-                decision = payload.get("decision") if isinstance(payload, dict) else {}
-                symbol = str(decision.get("symbol") or "").strip().upper()
-                if symbol not in allowed:
-                    continue
-                counts[symbol] = counts.get(symbol, 0) + 1
-                action = str(decision.get("final_result") or decision.get("action") or "").upper()
-                if action in {"BUY", "OPEN", "OPENED_SIMULATED", "ENTER"}:
-                    candidates.append(symbol)
-        if "paper_positions" in tables:
-            for (symbol,) in conn.execute(
-                "SELECT DISTINCT symbol FROM paper_positions "
-                "WHERE upper(COALESCE(status,'')) IN ('OPEN','ACTIVE','OPENED','OPENED_SIMULATED')"):
-                symbol = str(symbol or "").strip().upper()
-                if symbol in allowed:
-                    positions.append(symbol)
-        conn.close()
+        with closing(sqlite3.connect(f"file:{DEFAULT_DB}?mode=ro", uri=True, timeout=3)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            tables = {str(row[0]) for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            # Positions take precedence in the existing scheduling contract.
+            # If they already fill the cap, there is no need to read/decode
+            # up to 3000 historical advisory snapshots on every market tick.
+            if "paper_positions" in tables:
+                for (symbol,) in conn.execute(
+                    "SELECT DISTINCT symbol FROM paper_positions "
+                    "WHERE upper(COALESCE(status,'')) IN ('OPEN','ACTIVE','OPENED','OPENED_SIMULATED')"
+                ):
+                    symbol = str(symbol or "").strip().upper()
+                    if symbol in allowed and symbol not in position_seen:
+                        positions.append(symbol)
+                        position_seen.add(symbol)
+                        if len(positions) == BATCH_SIZE:
+                            return positions
+            if "decision_evidence_snapshots" in tables:
+                # Stream rows rather than materializing every JSON string.
+                for (raw,) in conn.execute(
+                    "SELECT payload_json FROM decision_evidence_snapshots "
+                    "WHERE captured_at >= datetime('now','-390 minutes') "
+                    "ORDER BY captured_at DESC LIMIT 3000"
+                ):
+                    try:
+                        payload = json.loads(raw or "{}")
+                    except (TypeError, ValueError, RecursionError):
+                        continue
+                    decision = payload.get("decision") if isinstance(payload, dict) else None
+                    if not isinstance(decision, dict):
+                        continue  # an advisory legacy/malformed row grants no priority
+                    symbol = str(decision.get("symbol") or "").strip().upper()
+                    if symbol not in allowed:
+                        continue
+                    counts[symbol] = counts.get(symbol, 0) + 1
+                    action = str(decision.get("final_result") or decision.get("action") or "").upper()
+                    if action in {"BUY", "OPEN", "OPENED_SIMULATED", "ENTER"}:
+                        candidates.append(symbol)
     except (sqlite3.Error, OSError):
         return []
-    ordered: list[str] = []
-    for symbol in positions + candidates + [
+    ordered = list(positions)
+    used = set(position_seen)
+    for symbol in candidates + [
         symbol for symbol, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     ]:
-        if symbol in allowed and symbol not in ordered:
+        if symbol in allowed and symbol not in used:
             ordered.append(symbol)
-    return ordered[:BATCH_SIZE]
+            used.add(symbol)
+            if len(ordered) == BATCH_SIZE:
+                break
+    return ordered
 
 
 def _rotation(universe: list[str], fingerprint: str, source: str | None = None) -> tuple[list[str], int, dict[str, Any]]:
@@ -254,12 +270,19 @@ def _rotation(universe: list[str], fingerprint: str, source: str | None = None) 
     start = int(state.get("next_index") or 0) % max(1, len(universe))
     priority = _priority_symbols(universe)
     selected_priority = [symbol for symbol in priority if symbol not in seen][:BATCH_SIZE]
-    background = [
-        universe[(start + offset) % len(universe)]
-        for offset in range(len(universe))
-        if universe[(start + offset) % len(universe)] not in selected_priority
-        and universe[(start + offset) % len(universe)] not in seen
-    ][:max(0, BATCH_SIZE - len(selected_priority))]
+    remaining = max(0, BATCH_SIZE - len(selected_priority))
+    background = []
+    if remaining:
+        excluded = set(selected_priority)
+        # Preserve deterministic wraparound order without creating a catalog-
+        # sized list (or even indexing it when priority already fills the batch).
+        size = len(universe)
+        for offset in range(size):
+            symbol = universe[(start + offset) % size]
+            if symbol not in excluded and symbol not in seen:
+                background.append(symbol)
+                if len(background) == remaining:
+                    break
     selected = selected_priority + background
     state["seen"] = sorted(seen)
     state["background_count"] = len(background)
