@@ -39,7 +39,9 @@ def runtime_truth() -> dict:
     process = str(row.get("process_state") or "UNKNOWN").upper()
     session = str(row.get("session_state") or "UNKNOWN").upper()
     ppi_auth = str(row.get("ppi_auth") or "UNKNOWN").upper()
-    real_orders = int(row.get("real_orders_sent") or 0)
+    real_orders = projection.exact_local_order_count(row.get("real_orders_sent"))
+    counter_state = row.get("real_orders_counter_state") or projection.local_order_counter_state(
+        row.get("real_orders_sent"))
     truth = {
         "source": "observer_state",
         "mode": mode,
@@ -52,6 +54,8 @@ def runtime_truth() -> dict:
         "market_provider": row["market_provider"],
         "market_authentication": row["market_authentication"],
         "real_orders_sent": real_orders,
+        "real_orders_counter_state": counter_state,
+        "real_orders_runtime_verified": False,
         "open_positions": open_count,
         "heartbeat_at": row.get("heartbeat_at"),
         "detail": row.get("detail"),
@@ -91,6 +95,9 @@ def _truth_banner() -> str:
     else:
         session_label = "MERCADO CERRADO / SIN EJECUCIÓN DE MERCADO"
     css = "paper-notice" if truth["real_orders_sent"] == 0 else "paper-warning"
+    order_label = (str(truth["real_orders_sent"]) if truth["real_orders_sent"] is not None
+                   else "NO_VERIFICADO (contador inválido)" if truth["real_orders_counter_state"] == "INVALID_COUNTER"
+                   else "NO_VERIFICADO")
     authentication = truth["market_authentication"]
     provider = authentication.get("provider")
     auth_label = ("Autenticación IOL REST" if provider == "IOL_REST" else
@@ -100,7 +107,8 @@ def _truth_banner() -> str:
         f"<b>Verdad runtime:</b> modo {bg._e(truth['mode'])} · ejecución {bg._e(truth['execution'])} · "
         f"proceso {bg._e(truth['process_state'])} · sesión {bg._e(truth['session_state'])} ({session_label}) · "
         f"{bg._e(auth_label)} {bg._e(authentication['state'])} · posiciones abiertas {truth['open_positions']} · "
-        f"órdenes reales observadas <b>{truth['real_orders_sent']}</b>. "
+        f"contador de órdenes reales en SQLite <b>{bg._e(order_label)}</b> · "
+        "verificación independiente runtime: NO_VERIFICADO. "
         f"<span class='paper-muted'>Fuente: observer_state · pulso {bg._local_time(truth['heartbeat_at'])}.</span>"
         "</div>"
     )
@@ -259,7 +267,8 @@ def install(app, check_auth):
         bg._authorize(check_auth, request, token, authorization)
         truth = runtime_truth()
         truth["invariants"] = {
-            "real_orders_zero": truth["real_orders_sent"] == 0,
+            "real_orders_zero": truth["real_orders_sent"] == 0,  # SQLite local only
+            "real_orders_runtime_verified": False,
             "session_permits_market_activity": truth["market_open"],
             "session_open_is_trade_authorization": False,
             "policy_binding_is_global_mode": False,

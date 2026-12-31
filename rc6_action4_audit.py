@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from zoneinfo import ZoneInfo
 
 from cg_paper_workspace import artifact_root, database_path
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 FILENAME = "rc6_action4_auditoria_latest.json"
@@ -113,9 +114,7 @@ def build(db_path=None, now=None):
             "SELECT mode,real_orders_sent" + (",session_state" if has_session_state else "") +
             " FROM observer_state WHERE id=1"
         ).fetchone()
-        if (observer is None or observer["mode"] != "PRODUCTION_PAPER" or
-                type(observer["real_orders_sent"]) is not int or
-                observer["real_orders_sent"] != 0):
+        if not exact_paper_ledger_zero(connection):
             raise ValueError("ACTION4_PAPER_SAFETY_NOT_VERIFIED")
         session_state = observer["session_state"] if has_session_state else None
         position_columns = _columns(connection, "paper_positions")

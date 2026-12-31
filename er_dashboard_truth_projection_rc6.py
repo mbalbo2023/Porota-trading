@@ -64,6 +64,19 @@ def _int(value: Any) -> int:
         return 0
 
 
+def exact_local_order_count(value: Any) -> int | None:
+    """A local observation is not runtime attestation; never coerce to zero."""
+    return value if type(value) is int and value >= 0 else None
+
+
+def local_order_counter_state(value: Any) -> str:
+    if value is None:
+        return "NO_VERIFICADO"
+    if exact_local_order_count(value) is None:
+        return "INVALID_COUNTER"
+    return "LOCAL_SQLITE_OBSERVED"
+
+
 def _json(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return value
@@ -422,7 +435,9 @@ def build(query: Callable[..., list[dict[str, Any]]],
                 "CONFIGURED_LEGACY_PROFILE" if profile == "PPI" else "NO_VERIFICADO"),
             "market_provider": profile,
             "market_authentication": current_auth,
-            "real_orders_sent": _int(observer.get("real_orders_sent")),
+            "real_orders_sent": exact_local_order_count(observer.get("real_orders_sent")),
+            "real_orders_counter_state": local_order_counter_state(observer.get("real_orders_sent")),
+            "real_orders_runtime_verified": False,
             "heartbeat_at": observer.get("heartbeat_at"),
             "last_market_data_at": observer.get("last_market_data_at"),
             "detail": observer.get("detail"),
@@ -476,8 +491,11 @@ def build(query: Callable[..., list[dict[str, Any]]],
             "exit_supervisor_heartbeat_at": exit_supervisor.get("heartbeat_at"),
             "max_hold_minutes": _int(os.getenv("PAPER_SCALPING_MAX_HOLD_MINUTES", "30")),
             "eod_policy": "SUPERVISOR_SESSION_POLICY",
-            "real_orders_sent": _int(observer.get("real_orders_sent")),
-            "worker_real_orders_sent": _int(scalping_worker.get("real_orders_sent")),
+            "real_orders_sent": exact_local_order_count(observer.get("real_orders_sent")),
+            "real_orders_counter_state": local_order_counter_state(observer.get("real_orders_sent")),
+            "real_orders_runtime_verified": False,
+            "worker_real_orders_sent": exact_local_order_count(scalping_worker.get("real_orders_sent")),
+            "worker_real_orders_counter_state": local_order_counter_state(scalping_worker.get("real_orders_sent")),
             "detail": scalping_worker.get("detail"),
         },
         "caucion": {

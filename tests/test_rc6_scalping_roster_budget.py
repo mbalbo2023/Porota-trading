@@ -287,6 +287,24 @@ class RosterBudgetTests(unittest.TestCase):
         self.assertEqual(parts["_checkpoint_writer"].count(new_line), 1)
         self.assertNotIn("rc6_counterfactual_close", source)
         parts["_checkpoint_writer"] = parts["_checkpoint_writer"].replace(new_line, old_lines)
+        # StageQ successor tightens only the admission guard. Pin the exact
+        # old guard, exact stricter successor and its exact shared predicate;
+        # reverse this one separately reviewed delta for the original #310
+        # projection oracle. The historical projection digests below MUST NOT
+        # be changed. An arbitrary modification or a bypass remains RED.
+        old_guard = 'def _guard(read):\n    dataset = identity_from_connection(read)["dataset_id"]\n    value = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()\n    if value is None or tuple(value) != ("PRODUCTION_PAPER", 0) or type(value[1]) is not int:\n        raise ValueError("SCALPING_RETROSPECTIVE_PAPER_STATE_UNVERIFIED")\n    return dataset\n'
+        new_guard = 'def _guard(read):\n    dataset = identity_from_connection(read)["dataset_id"]\n    if not exact_paper_ledger_zero(read):\n        raise ValueError("SCALPING_RETROSPECTIVE_PAPER_STATE_UNVERIFIED")\n    return dataset\n'
+        self.assertEqual(sha256(old_guard.encode()).hexdigest(), '6d34ddda153cdbdf06f427ca0ea87b2cb7613da01a6fc050d48a41f1a1869183')
+        self.assertEqual(sha256(new_guard.encode()).hexdigest(), '597e48520716ac8a7bc6f2bfd6e55caa145abb892e1693d4a8b49bcfdebc11cd')
+        self.assertEqual(parts["_guard"], new_guard)
+        from rc6_workspace_identity_contract import exact_paper_ledger_zero
+        self.assertIs(retro.exact_paper_ledger_zero, exact_paper_ledger_zero)
+        contract_source = Path(exact_paper_ledger_zero.__code__.co_filename).read_text()
+        predicate_nodes = [n for n in ast.parse(contract_source).body
+                           if isinstance(n, ast.FunctionDef) and n.name == "exact_paper_ledger_zero"]
+        self.assertEqual(len(predicate_nodes), 1)
+        self.assertEqual(sha256(ast.get_source_segment(contract_source, predicate_nodes[0]).encode()).hexdigest(), '1581bf9c471eae0605b7a91e71464ff9a365b262835afb55a87b40611add289f')
+        parts["_guard"] = old_guard
         self.assertEqual(sha256(''.join(v for k, v in parts.items() if k != "_records").encode()).hexdigest(),
                          "65017dd378f88d62ed88fdbf27381a4ba9ff9d5554d317365a8f42a9b42a7c5f")
         self.assertEqual(sha256(''.join(LEGACY_RECORDS_SOURCE if k == "_records" else v
