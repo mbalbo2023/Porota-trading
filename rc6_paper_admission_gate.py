@@ -819,12 +819,21 @@ def _iol_option_official_contract_reason(store, record, contract, now):
             # its provider label is irrelevant. Live native IOL underlying
             # trade/Book1 and same-generation checks remain in the strategy.
             parent = exact[0]
-            available = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status
-                FROM financial_instrument_catalog WHERE ticker=? AND status IN ('AVAILABLE','STALE')
-                AND market NOT IN ('','UNKNOWN','NO_VERIFICADO') AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')""",
-                (parent[0],)).fetchall()
-            if (not any(tuple(row[:5]) == parent and row[5] == "AVAILABLE" for row in available)
-                    or any(tuple(row[:4]) != parent[:4] for row in available)):
+            # Evaluate existence and ambiguity together in one SQLite
+            # statement/snapshot. Do not materialize every settlement variant
+            # or limit the input census (a late conflict must still veto).
+            proof = connection.execute("""SELECT EXISTS(
+                    SELECT 1 FROM financial_instrument_catalog
+                    WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)
+                    AND status='AVAILABLE'
+                ) AS exact_available, EXISTS(
+                    SELECT 1 FROM financial_instrument_catalog WHERE ticker=?
+                    AND status IN ('AVAILABLE','STALE')
+                    AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                    AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                    AND (instrument_type IS NOT ? OR market IS NOT ? OR currency IS NOT ?)
+                ) AS conflicting""", (*parent, *parent[:4])).fetchone()
+            if proof is None or tuple(proof) != (1, 0):
                 return "OPTION_CURRENT_UNDERLYING_UNVERIFIED"
         return ""
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError):

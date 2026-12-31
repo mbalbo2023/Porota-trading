@@ -122,6 +122,13 @@ def single_close_proceeds(p, fills):
     return price*qty*factor-fee
 
 
+def _single_buy_candidates(c, paper_id):
+    # Both administrative paths require exactly one original fill. Do not
+    # hydrate an unbounded invalid history just to reject its cardinality.
+    return c.execute('SELECT * FROM paper_fills WHERE paper_id=? LIMIT 2',
+                     (paper_id,)).fetchall()
+
+
 def _admin_cancel_partition(c, p, at):
     """An administrative PAPER void has no sale, settlement or trade label."""
     if has_fi_sidecar(c, p['paper_id']):
@@ -151,8 +158,8 @@ def _admin_cancel_partition(c, p, at):
             or decimal_value(receipt['original_entry_price'], 'precio original', positive=True) != price
             or decimal_value(receipt['original_entry_cost'], 'costo original', nonnegative=True) != cost):
         raise ValueError('Anulación PAPER alteró los términos originales')
-    fills = c.execute('SELECT * FROM paper_fills WHERE paper_id=?',
-                      (p['paper_id'],)).fetchall()
+    # Exactly one buy is valid; a second row is an overflow witness.
+    fills = _single_buy_candidates(c, p['paper_id'])
     if (len(fills) != 1 or fills[0]['side'] != 'BUY_SIMULATED'
             or fills[0]['source'] != p['source']
             or decimal_value(fills[0]['quantity'], 'cantidad comprada', positive=True) != qty
@@ -172,7 +179,7 @@ def _admin_cancel_partition(c, p, at):
     if not intent or intent['state'] != 'CANCELLED_ADMIN' or intent['cause'] != 'EOD_PAPER':
         raise ValueError('Anulación PAPER sin intención EOD conciliada')
     events = c.execute('''SELECT detail FROM paper_events
-      WHERE paper_id=? AND event_type='PAPER_ADMIN_CANCELLED_NO_MARKET' ''',
+      WHERE paper_id=? AND event_type='PAPER_ADMIN_CANCELLED_NO_MARKET' LIMIT 2''',
       (p['paper_id'],)).fetchall()
     if len(events) != 1 or receipt['authority'] not in events[0]['detail']:
         raise ValueError('Anulación PAPER sin evento auditable')
@@ -210,7 +217,7 @@ def plan_open_paper_admin_cancel(c, paper_id, at):
             or c.execute('SELECT 1 FROM paper_sale_receivables WHERE paper_id=?',
                          (paper_id,)).fetchone()):
         raise ValueError('Anulación PAPER rechaza venta/recibo existente')
-    buy = c.execute('SELECT * FROM paper_fills WHERE paper_id=?', (paper_id,)).fetchall()
+    buy = _single_buy_candidates(c, paper_id)
     if (len(buy) != 1 or buy[0]['side'] != 'BUY_SIMULATED'
             or buy[0]['source'] != p['source']
             or aware_datetime(buy[0]['filled_at']) != aware_datetime(p['opened_at'])
@@ -304,7 +311,11 @@ def _partition(c, p, at=None, *, _batch_inputs=None):
     original_qty, original_cost, entry_price, factor = entry_terms(p)
     if _batch_inputs is None:
         rows = sales(c,p['paper_id'])
-        fills = c.execute("SELECT * FROM paper_fills WHERE paper_id=? AND side='SELL_SIMULATED'",(p['paper_id'],)).fetchall()
+        # No allocations implies a single simple-close fill at most. When
+        # allocations exist the exact unique fill-ID set must agree: one
+        # additional row proves disagreement, without truncating valid sales.
+        fills = c.execute("SELECT * FROM paper_fills WHERE paper_id=? AND side='SELL_SIMULATED' LIMIT ?",
+                          (p['paper_id'], max(2, len(rows) + 1))).fetchall()
     else:
         rows, fills = _batch_inputs
     if not rows:
