@@ -422,3 +422,27 @@ def test_optional_redundancy_inventory_exact_and_non_authorizing(tmp_path):
     assert receipt["deletion_authority"] is receipt["runtime_authority"] is False
     assert receipt == guard.redundancy_inventory(tmp_path)
     assert (tmp_path / "second.py").read_text() == body
+
+
+def test_option_observer_leaf_contracts_retire_exact_cycle_debt():
+    """The one-shot repair runner is not an observer dependency."""
+    policy = guard.load_policy(ROOT)
+    owners, edges, initializers, _ = possible_graph(ROOT, policy)
+    enhanced = edges | initializers
+    observer = "bf_production_paper_observer.py"
+    repair = "scripts/rc6_history_cutoff_repair_once.py"
+    option = "rc6_option_paper_strategy.py"
+    broker = "be_paper_engine.py"
+    quote = "rc6_market_quote_contract.py"
+    cutoff = "rc6_history_cutoff_contract.py"
+    assert owners[cutoff] == "DOMAIN_CONTRACT"
+    assert not {b for a, b in enhanced if a == cutoff}
+    assert {(observer, cutoff), (repair, cutoff), (option, quote)} <= edges
+    assert {(observer, repair), (option, broker)}.isdisjoint(enhanced)
+    removed = {(observer, repair), (option, broker), (repair, observer),
+               (repair, "bl_candle_engine.py"), (repair, "cg_paper_workspace.py")}
+    allowed = {tuple(edge) for group in policy["cycle_debt"] + policy["inherited_control_cycle_debt"]
+               for edge in group["edges"]}
+    actual = {edge for _, group in guard.cyclic_groups(owners, edges) for edge in group}
+    assert removed.isdisjoint(allowed)
+    assert removed.isdisjoint(actual)

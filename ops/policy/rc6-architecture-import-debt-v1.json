@@ -194,7 +194,8 @@
         "rc6_source_authority_contract.py",
         "rc6_fixed_income_terms_contract.py",
         "rc6_iol_identity_primitives.py",
-        "rc6_receipt_primitives.py"
+        "rc6_receipt_primitives.py",
+        "rc6_history_cutoff_contract.py"
       ],
       "root_only": true
     },
@@ -389,7 +390,6 @@
         "scripts/rc6_deploy_host_mutex.py",
         "scripts/rc6_deploy_quiescence.py",
         "scripts/rc6_deploy_scheduler_suspend.py",
-        "scripts/rc6_history_cutoff_repair_once.py",
         "scripts/rc6_installed_runtime_metrics.py",
         "scripts/rc6_iol_installed_inventory.py",
         "scripts/rc6_iol_installed_replay.py",
@@ -461,7 +461,6 @@
         ["bf_production_paper_observer.py", "rc6_ppi_global_budget.py"],
         ["bf_production_paper_observer.py", "rc6_ppi_native_request_receipt.py"],
         ["bf_production_paper_observer.py", "rc6_scanner_login_interlock.py"],
-        ["bf_production_paper_observer.py", "scripts/rc6_history_cutoff_repair_once.py"],
         ["bi_operational_services.py", "bt_caucion_paper.py"],
         ["bi_operational_services.py", "cd_spot_ledger.py"],
         ["bi_operational_services.py", "cg_paper_workspace.py"],
@@ -767,7 +766,6 @@
         ["rc6_operational_alerts.py", "rc6_iol_intraday.py"],
         ["rc6_operational_alerts.py", "rc6_iol_trade_stream.py"],
         ["rc6_operational_alerts.py", "rc6_paper_admission_gate.py"],
-        ["rc6_option_paper_strategy.py", "be_paper_engine.py"],
         ["rc6_option_paper_strategy.py", "rc6_paper_admission_gate.py"],
         ["rc6_paper_admission_gate.py", "bu_instrument_catalog.py"],
         ["rc6_paper_admission_gate.py", "rc6_contract_bridge.py"],
@@ -861,9 +859,6 @@
         ["scripts/rc6_deploy_quiescence.py", "scripts/rc6_paper_admin_cancel.py"],
         ["scripts/rc6_deploy_quiescence.py", "scripts/rc6_paper_deploy_preflight.py"],
         ["scripts/rc6_deploy_scheduler_suspend.py", "scripts/rc6_deploy_quiescence.py"],
-        ["scripts/rc6_history_cutoff_repair_once.py", "bf_production_paper_observer.py"],
-        ["scripts/rc6_history_cutoff_repair_once.py", "bl_candle_engine.py"],
-        ["scripts/rc6_history_cutoff_repair_once.py", "cg_paper_workspace.py"],
         ["scripts/rc6_installed_runtime_metrics.py", "scripts/porota_rootless_host.py"],
         ["scripts/rc6_iol_installed_inventory.py", "rc6_preopen.py"],
         ["scripts/rc6_iol_installed_inventory.py", "scripts/porota_operator_intent.py"],

@@ -361,11 +361,11 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 39,
-      "declared_selector_sha256": "76d746060dc25935ebd5f1786e0602ea48ecea27e63cf4f78b841e3605d00042",
+      "declared_selector_sha256": "94b55dfebce78c569d2e3290233480eceb5bfebe959c6cb5f9ec57ddfbfd6255",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_rootless_setup.py",
-      "source_blob": "276ae23306b7f9463d31d2e901837951432dfb26",
-      "source_sha256": "2dec9d422b19aaea4817db571c7c187e93388e213d0d85465f7b1b2a7533c53a",
+      "source_blob": "db5b30879ab1d1183c98606e2bd63a077abbb59e",
+      "source_sha256": "c44eda3e47892550a377684c8ae5a0306be6885ed8e2d29f597472af5f6a4d98",
       "whole_historical": true
     },
     {
@@ -1030,11 +1030,11 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 51,
-      "declared_selector_sha256": "bc5bdadaf9dbf73adec5e36f79abf12cfb13232a2b39d8a4fdd7b5e9ed7f71dc",
+      "declared_selector_sha256": "cc4f316ebc893708723a5e4b0f3d4290771fafc823feb87a568f9daca27c01ce",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "3cb4b5807d7a0b326e5812daca43bd79aac6815a",
-      "source_sha256": "efc59ecf38199cb5db3ceaf4823c855a3b12578424171f69dc5fd3c2796dcfa4",
+      "source_blob": "2cfaab06799a57c5488011d9c766ae196c5439c7",
+      "source_sha256": "eb08fdea4e09542aa8f2792afc489d5d59422eef00d45abd96bb370803603d36",
       "whole_historical": false
     },
     {
@@ -1351,11 +1351,11 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 97,
-      "declared_selector_sha256": "b687a9a391f6a349ed4ec4970ed819367f8bdfe29c36651ab8ffcd0654fc5ffb",
+      "declared_selector_sha256": "60ee260a069a6ab337b290917a25e63649721527c7ef076f8bbe2d867f2c86d9",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "ba7dcbf7112b57dfcef2decca10aee1951aae870",
-      "source_sha256": "8544f8160163ec05b2a14c234e52224c0bbd5229c44e05189e2dcb178d74e85d",
+      "source_blob": "c112724902352ebe971a7e9680ee8132dc4ca0c5",
+      "source_sha256": "35fe9d59d3e7fdcdb726cdecfc6b78aa572352aa3a92ec3aa07a007645efd5af",
       "whole_historical": false
     },
     {

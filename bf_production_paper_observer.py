@@ -44,7 +44,7 @@ from rc6_paper_admission_gate import paper_admission_guard
 from rc6_scanner_login_interlock import ScannerLoginInterlock
 from rc6_scanner_storage_guard import scanner_with_storage_quarantine
 from co_market_sessions_hf6 import byma_eod_publication_floor
-from scripts.rc6_history_cutoff_repair_once import CUTOFF as HISTORY_CUTOFF
+from rc6_history_cutoff_contract import HISTORY_REPAIR_CUTOFF as HISTORY_CUTOFF
 
 
 # Historical compatibility only. The deployed IOL runtime does not call these
