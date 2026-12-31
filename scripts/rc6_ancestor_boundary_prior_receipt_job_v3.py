@@ -1,7 +1,8 @@
 """Exact prior diagnostic authentication job; observation only, never admission.
 
 This job reads one completed, first-attempt DRAFT PR run. Its only token
-bearing step runs the previously reviewed exact source, not candidate code,
+bearing step runs the previously reviewed exact historical source and one independently pinned
+reviewed verifier file, not candidate code,
 and uses the pinned read-only verifier. Existing canonical jobs and aggregate
 are unchanged. No host, mutation, dispatch, route or release authority.
 """
@@ -13,6 +14,13 @@ JOB="ancestor-boundary-v3-prior-route-receipt"
 NAME="Authenticate prior exact V3 route diagnostics (HOLD)"
 SOURCE=".rc6-v3-receipt-source"
 IMMUTABLE=".rc6-v3-receipt-immutable"
+REVIEWED=".rc6-v3-receipt-reviewed"
+REVIEWED_SHA="1ca0ae8a455fa8938b80c01925ec9571579da05f"
+REVIEWED_TREE="2d5f0ee9f4af5cd180ef2b785b48f87aa86a0ab8"
+REVIEWED_MODULE="scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py"
+REVIEWED_MODULE_SHA256="1b853a2eca01adfd6e8dd2afa617bef116140a4f2e135cd55a0ecd4f8ecee015"
+PRIOR_BASE_SHA="22937d5d15ad3b5c02784cc2e286f34785234cf1"
+PRIOR_PULL_ID=6162143013
 FILE="rc6-v3-prior-route-receipt.json"
 TOKEN="RC6_PRIOR_DIAGNOSTIC_TOKEN"
 PRIOR={
@@ -41,9 +49,12 @@ PRIOR_ARTIFACTS={
 PROGRAM = (
     "PRIOR="+repr(PRIOR)+"\nARTIFACTS="+repr(PRIOR_ARTIFACTS)+
     "\nWORKFLOW_ID="+repr(PRIOR_WORKFLOW_ID)+"\nIMMUTABLE="+repr(IMMUTABLE)+
-    "\nSOURCE="+repr(SOURCE)+"\nFILE="+repr(FILE)+"\nTOKEN="+repr(TOKEN)+"\nJOB="+repr(JOB)+"\n"+
+    "\nSOURCE="+repr(SOURCE)+"\nFILE="+repr(FILE)+"\nTOKEN="+repr(TOKEN)+"\nJOB="+repr(JOB)+
+    "\nREVIEWED="+repr(REVIEWED)+"\nREVIEWED_SHA="+repr(REVIEWED_SHA)+"\nREVIEWED_TREE="+repr(REVIEWED_TREE)+
+    "\nREVIEWED_MODULE="+repr(REVIEWED_MODULE)+"\nREVIEWED_MODULE_SHA256="+repr(REVIEWED_MODULE_SHA256)+
+    "\nPRIOR_BASE_SHA="+repr(PRIOR_BASE_SHA)+"\nPRIOR_PULL_ID="+repr(PRIOR_PULL_ID)+"\n"+
     r'''
-import hashlib,json,os,sys,stat
+import hashlib,json,os,sys,stat,types
 from pathlib import Path
 _INITIAL_TOKEN=os.environ.pop(TOKEN,"") if __name__=="__main__" else ""
 from scripts import rc6_ancestor_boundary_ci_selector_v3 as selector
@@ -57,7 +68,52 @@ from scripts import rc6_ancestor_boundary_contract_v3 as actor
 def need(ok):
     if not ok:raise ValueError("PRIOR_RECEIPT_UNVERIFIED")
 
-def verify_role_pins(result):
+def reviewed_bytes(root):
+    need(selector.checkout_identity(root)==(REVIEWED_SHA,REVIEWED_TREE))
+    raw=catalog._source_bytes(root,REVIEWED_MODULE,frozenset({REVIEWED_MODULE}))
+    need(hashlib.sha256(raw).hexdigest()==REVIEWED_MODULE_SHA256)
+    return raw
+
+def reviewed_module(raw,current):
+    need(type(raw) is bytes and hashlib.sha256(raw).hexdigest()==REVIEWED_MODULE_SHA256)
+    # Historical scripts namespace is the only import source. The separately
+    # pinned reviewed checkout is never added to sys.path or executed as a checkout.
+    root=current/"scripts"
+    import scripts
+    need(tuple(Path(x).resolve(strict=True) for x in scripts.__path__)==(root,))
+    module=types.ModuleType("_rc6_reviewed_prior_receipt")
+    module.__file__=REVIEWED_MODULE
+    exec(compile(raw,REVIEWED_MODULE,"exec"),module.__dict__)
+    need(module.selector is selector and module.catalog is catalog and module.transport is witness and module.rest is rest
+         and all(Path(x.__file__).resolve(strict=True).is_relative_to(root) for x in
+                 (module.selector,module.catalog,module.transport,module.rest,module.quorum,module.routes,module.producer,module.jobs_contract)))
+    need(module.PRIOR_BASE_SHA==PRIOR_BASE_SHA and module.PRIOR_PULL_ID==PRIOR_PULL_ID
+         and module.FALSE==diagnostic.FALSE)
+    return module
+
+def event_bytes():
+    runner=selector._exact_dir(os.environ["RUNNER_TEMP"])
+    relative="_github_workflow/event.json"
+    need(Path(os.environ["GITHUB_EVENT_PATH"])==runner/relative)
+    # Runner-owned descriptor-safe input, not a file in any source checkout.
+    target=runner/relative
+    st=target.lstat()
+    need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+         and stat.S_IMODE(st.st_mode)&0o022==0)
+    raw=catalog._source_bytes(runner,relative,frozenset({relative}))
+    # Tie the independently checked owner/mode to the bounded descriptor
+    # read across this observation. This is not a continuous filesystem fence;
+    # only the trusted hosted runner executes here, no candidate code.
+    need(catalog._stamp(st)==catalog._stamp(target.lstat()))
+    return raw
+
+def verify_role_pins(result,event_pair):
+    need(type(event_pair) is tuple and len(event_pair)==2 and all(selector.sha(v) for v in event_pair))
+    binding=result.get("prior_pull_binding")
+    need(type(binding) is dict and set(binding)=={"kind","pull_id","pull_number","historical_base_sha","event_head_sha","event_base_sha"}
+         and binding["kind"] in ("HISTORICAL_PAIR","RUNNER_EVENT_PAIR")
+         and witness.fields(binding,{"pull_id":PRIOR_PULL_ID,"pull_number":PRIOR["pull_number"],"historical_base_sha":PRIOR_BASE_SHA,
+                                     "event_head_sha":event_pair[0],"event_base_sha":event_pair[1]}))
     need(result["state"]=="OFFICIAL_DIAGNOSTIC_EVIDENCE_MATCH_ONLY"
          and result["remote_authentication"]=="PINNED_GITHUB_READONLY_REST_TRANSPORT"
          and result["run_conclusion"]=="failure" and result["run_id"]==PRIOR["run_id"]
@@ -145,9 +201,11 @@ def main():
         stage="EXACT_CHECKOUTS"
         workspace=selector._exact_dir(os.environ["GITHUB_WORKSPACE"])
         current=selector._exact_dir(Path.cwd());old=selector._exact_dir(workspace/IMMUTABLE)
-        need(current==workspace/SOURCE and current!=old
+        reviewed=selector._exact_dir(workspace/REVIEWED)
+        need(current==workspace/SOURCE and len({current,old,reviewed})==3
              and selector.checkout_identity(current)==(PRIOR["candidate_sha"],PRIOR["candidate_tree"])
-             and selector.checkout_identity(old)==(actor.BASE_SOURCE,actor.BASE_TREE))
+             and selector.checkout_identity(old)==(actor.BASE_SOURCE,actor.BASE_TREE)
+             and selector.checkout_identity(reviewed)==(REVIEWED_SHA,REVIEWED_TREE))
         stage="SOURCE_CUSTODY"
         manifest=json.loads((current/"ops/policy/retired-workflows.json").read_bytes())
         verification=guard._ancestor_boundary_v3_validation(managed=True)
@@ -161,9 +219,14 @@ def main():
             "plan_raw":(current/"ops/policy/rc6-dual-suite-plan-v1.json").read_bytes(),
             "sdk_raw":(current/"ops/policy/sdk-archive-tests.json").read_bytes()}
         workflow_raw=(current/selector.WORKFLOW).read_bytes()
+        stage="REVIEWED_VERIFIER_PIN"
+        raw=reviewed_bytes(reviewed);verified=reviewed_module(raw,current)
+        stage="RUNNER_EVENT_CUSTODY"
+        event_raw=event_bytes();event=rest.load_unique_json(event_raw)
+        event_pair=verified.live_pull_pair(event,PRIOR)
         stage="PRIOR_DIAGNOSTIC_REST"
-        result=verify_role_pins(diagnostic.verify_official_readonly(token,expected=PRIOR,manifest=manifest,
-            verification=verification,sources=sources,policy=policy,workflow_raw=workflow_raw))
+        result=verify_role_pins(verified.verify_official_readonly(token,expected=PRIOR,manifest=manifest,
+            verification=verification,sources=sources,policy=policy,workflow_raw=workflow_raw,prior_live_event=event),event_pair)
         stage="PRIOR_SELECTOR_REST"
         partition=selector.exact_partition_pins(manifest,verification=verification)
         selector_sources={"current":selector.read_partition_sources(current,partition["current"]),
@@ -174,10 +237,12 @@ def main():
         stage="FINAL_CUSTODY"
         need(selector.checkout_identity(current)==(PRIOR["candidate_sha"],PRIOR["candidate_tree"])
              and selector.checkout_identity(old)==(actor.BASE_SOURCE,actor.BASE_TREE)
+             and reviewed_bytes(reviewed)==raw and event_bytes()==event_raw
              and guard.verify(current)==receipt)
         verdict={"schema":"rc6.v3-prior-official-receipt-observation.v1",
             "state":"OFFICIAL_PRIOR_DIAGNOSTICS_OBSERVATION_ONLY","prior":PRIOR,
             "observation_run_id":int(os.environ["GITHUB_RUN_ID"]),"observation_attempt":1,
+            "reviewed_verifier":{"source":REVIEWED_SHA,"tree":REVIEWED_TREE,"module_sha256":REVIEWED_MODULE_SHA256},
             "diagnostics":result,"selector":selection,"runtime":"NO_VERIFICADO",**diagnostic.FALSE}
         output=selector.canonical(verdict)+b"\n";need(0<len(output)<=2*1024*1024)
         target=selector._exact_dir(os.environ["RUNNER_TEMP"])/FILE
@@ -200,7 +265,7 @@ def job():
     return {"name":NAME,"needs":"infrastructure","if":diagnostics.PULL_ONLY_IF,
         "runs-on":"ubuntu-24.04","timeout-minutes":20,
         "permissions":{"contents":"read","actions":"read"},"env":{"PYTHONDONTWRITEBYTECODE":"1"},
-        "steps":[checkout(SOURCE,PRIOR["candidate_sha"]),checkout(IMMUTABLE,actor.BASE_SOURCE),
+        "steps":[checkout(SOURCE,PRIOR["candidate_sha"]),checkout(IMMUTABLE,actor.BASE_SOURCE),checkout(REVIEWED,REVIEWED_SHA),
             {"name":"Select reviewed Python","uses":SETUP,"timeout-minutes":3,"with":{"python-version":"3.12.16"}},
             {"name":"Install exact prior control lock","shell":"bash","working-directory":SOURCE,"timeout-minutes":4,
              "run":"set -Eeuo pipefail\npython3 -B -m scripts.rc6_main_ci_scope validate-control-deps\npython3 -m pip install --disable-pip-version-check -r .github/requirements-control-ci.txt\n"},

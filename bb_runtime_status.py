@@ -5,6 +5,7 @@ salud nunca debe consumir cuota del broker ni provocar una autenticación.
 """
 
 import json
+import math
 import os
 import sqlite3
 import time
@@ -44,15 +45,20 @@ def epoch_iso(epoch: float) -> str:
 def age_seconds(value) -> float | None:
     """Antigüedad de un epoch o ISO persistido; ``None`` si no es legible."""
     try:
-        if isinstance(value, (int, float)):
+        if type(value) in (int, float):
             epoch = float(value)
-        else:
+        elif isinstance(value, str):
             text = str(value or "").strip().replace("Z", "+00:00")
             parsed = datetime.fromisoformat(text)
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=ZoneInfo(SERVER_TIMEZONE))
             epoch = parsed.timestamp()
-        return max(0.0, time.time() - epoch)
+        else:
+            return None
+        age = time.time() - epoch
+        if not math.isfinite(epoch) or not math.isfinite(age) or age < 0:
+            return None
+        return age
     except Exception:
         return None
 
@@ -181,8 +187,10 @@ def read_config_presence() -> dict:
     try:
         with open(CONFIG_PRESENCE_PATH, encoding="utf-8") as stream:
             payload = json.load(stream)
+        if type(payload) is not dict or type(payload.get("schema")) is not int or payload["schema"] != 1:
+            return {}
         configured = payload.get("configured")
-        if payload.get("schema") != 1 or not isinstance(configured, dict):
+        if not isinstance(configured, dict):
             return {}
         if any(not isinstance(value, bool) for value in configured.values()):
             return {}

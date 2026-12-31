@@ -320,24 +320,32 @@ class TestSelectorWitness(unittest.TestCase):
         self.assertEqual(job["steps"][1]["with"]["ref"],a.BASE_SOURCE)
         self.assertFalse(job["steps"][0]["with"]["persist-credentials"])
         self.assertFalse(job["steps"][1]["with"]["persist-credentials"])
+        self.assertEqual(job["steps"][2]["with"]["ref"],P.REVIEWED_SHA)
+        self.assertFalse(job["steps"][2]["with"]["persist-credentials"])
+        self.assertEqual(job["steps"][2]["with"]["path"],P.REVIEWED)
         self.assertEqual([step["env"] for step in job["steps"] if "env" in step],
                          [{P.TOKEN:"${{ github.token }}"}])
-        self.assertEqual(job["steps"][4]["working-directory"],P.SOURCE)
+        self.assertEqual(job["steps"][5]["working-directory"],P.SOURCE)
         self.assertIn("os.environ.pop(TOKEN",P.PROGRAM)
-        self.assertIn("diagnostic.verify_official_readonly(token",P.PROGRAM)
+        self.assertIn("verified.verify_official_readonly(token",P.PROGRAM)
+        self.assertIn("prior_live_event=event",P.PROGRAM)
         self.assertIn('observe("/actions/artifacts/"+str(listed["id"]))',P.PROGRAM)
         self.assertNotIn("secrets.",P.PROGRAM)
         ast.parse(P.PROGRAM)
         for step in job["steps"]:
             if "run" in step:self.assertEqual(subprocess.run(["bash","-n","-c",step["run"]],capture_output=True).returncode,0)
-        for defect in ("ref","credentials","token_scope","rights","aggregate","prior_id","skip"):
+        for defect in ("ref","reviewed_ref","reviewed_credentials","reviewed_hash","event_path","credentials","token_scope","rights","aggregate","prior_id","skip"):
             bad=deepcopy(proposed);j=bad["jobs"][P.JOB]
             if defect=="ref":j["steps"][0]["with"]["ref"]="main"
+            if defect=="reviewed_ref":j["steps"][2]["with"]["ref"]="main"
+            if defect=="reviewed_credentials":j["steps"][2]["with"]["persist-credentials"]=True
+            if defect=="reviewed_hash":j["steps"][5]["run"]=j["steps"][5]["run"].replace(P.REVIEWED_MODULE_SHA256,"0"*64)
+            if defect=="event_path":j["steps"][5]["run"]=j["steps"][5]["run"].replace("_github_workflow/event.json","candidate/event.json")
             if defect=="credentials":j["steps"][0]["with"]["persist-credentials"]=True
             if defect=="token_scope":j["env"][P.TOKEN]="${{ github.token }}"
             if defect=="rights":j["permissions"]["actions"]="write"
             if defect=="aggregate":bad["jobs"]["application"]["needs"].append(P.JOB)
-            if defect=="prior_id":j["steps"][4]["run"]=j["steps"][4]["run"].replace(str(P.PRIOR["run_id"]),"1")
+            if defect=="prior_id":j["steps"][5]["run"]=j["steps"][5]["run"].replace(str(P.PRIOR["run_id"]),"1")
             if defect=="skip":j["continue-on-error"]=True
             with self.subTest(defect=defect),self.assertRaises(ValueError):s.project_previous_ci(bad)
             with self.assertRaises(ValueError):s.verify_ci_extension(base,bad)
@@ -354,9 +362,12 @@ class TestSelectorWitness(unittest.TestCase):
                 "run_conclusion":"failure","run_id":P.PRIOR["run_id"],"run_attempt":1,
                 "candidate_sha":P.PRIOR["candidate_sha"],"candidate_tree":P.PRIOR["candidate_tree"],"workflow_sha":P.PRIOR["workflow_sha"],
                 "roles":roles,**DR.FALSE}
+        event_pair=("a"*40,"b"*40)
+        result["prior_pull_binding"]={"kind":"RUNNER_EVENT_PAIR","pull_id":P.PRIOR_PULL_ID,"pull_number":P.PRIOR["pull_number"],
+                                      "historical_base_sha":P.PRIOR_BASE_SHA,"event_head_sha":event_pair[0],"event_base_sha":event_pair[1]}
         # This is a fabricated *unit fixture*, not authentication or a receipt.
-        self.assertEqual(scope["verify_role_pins"](result),result)
-        for defect in ("new_run","success","artifact","member","authority","missing","immutable_red"):
+        self.assertEqual(scope["verify_role_pins"](result,event_pair),result)
+        for defect in ("new_run","success","artifact","member","authority","missing","immutable_red","binding_missing","event_head","pull_id","historic_base"):
             bad=deepcopy(result)
             if defect=="new_run":bad["run_id"]+=1
             if defect=="success":bad["run_conclusion"]="success"
@@ -365,12 +376,50 @@ class TestSelectorWitness(unittest.TestCase):
             if defect=="authority":bad["roles"]["control"]["automatic_go"]=True
             if defect=="missing":bad["roles"]["product"]["current_missing_declarations"]=["test"]
             if defect=="immutable_red":bad["roles"]["product"]["immutable_failed_or_skipped"]=[{}]
-            with self.subTest(defect=defect),self.assertRaises(ValueError):scope["verify_role_pins"](bad)
+            if defect=="binding_missing":bad.pop("prior_pull_binding")
+            if defect=="event_head":bad["prior_pull_binding"]["event_head_sha"]="c"*40
+            if defect=="pull_id":bad["prior_pull_binding"]["pull_id"]+=1
+            if defect=="historic_base":bad["prior_pull_binding"]["historical_base_sha"]="c"*40
+            with self.subTest(defect=defect),self.assertRaises(ValueError):scope["verify_role_pins"](bad,event_pair)
         err=io.StringIO()
         with patch.dict(os.environ,{P.TOKEN:"SYNTHETIC_UNIT_TEST_TOKEN","GITHUB_ACTIONS":"false"},clear=True),redirect_stderr(err):
             self.assertEqual(scope["main"](),2)
             self.assertNotIn(P.TOKEN,os.environ)
         self.assertEqual(err.getvalue(),"V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage=CONTEXT\n")
+
+    def test_prior_receipt_reviewed_source_and_runner_event_custody(self):
+        from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as P
+        scope={"__name__":"prior_receipt_custody_test"};exec(compile(P.PROGRAM,"<receipt-program>","exec"),scope)
+        with tempfile.TemporaryDirectory() as td:
+            temp=Path(td);root=temp/"reviewed";root.mkdir()
+            source=root/P.REVIEWED_MODULE;source.parent.mkdir()
+            original=(ROOT/P.REVIEWED_MODULE).read_bytes()
+            source.write_bytes(original)
+            with patch.object(scope["selector"],"checkout_identity",return_value=(P.REVIEWED_SHA,P.REVIEWED_TREE)):
+                self.assertEqual(scope["reviewed_bytes"](root),original)
+                source.write_bytes(original+b"\n")
+                with self.assertRaises(ValueError):scope["reviewed_bytes"](root)
+                with self.assertRaises(ValueError):scope["reviewed_module"](b"raise RuntimeError('must not execute')",ROOT)
+            with patch.object(scope["selector"],"checkout_identity",return_value=("a"*40,P.REVIEWED_TREE)):
+                with self.assertRaises(ValueError):scope["reviewed_bytes"](root)
+            runner=temp/"runner";runner.mkdir();parent=runner/"_github_workflow";parent.mkdir()
+            event=parent/"event.json";event.write_bytes(b'{"number":1499}');event.chmod(0o600)
+            env={"RUNNER_TEMP":str(runner),"GITHUB_EVENT_PATH":str(event)}
+            with patch.dict(os.environ,env,clear=True):
+                self.assertEqual(scope["event_bytes"](),b'{"number":1499}')
+                read=scope["catalog"]._source_bytes
+                def after_read(*args):
+                    out=read(*args);event.chmod(0o640);return out
+                with patch.object(scope["catalog"],"_source_bytes",side_effect=after_read),self.assertRaises(ValueError):
+                    scope["event_bytes"]()
+                event.chmod(0o600)
+                event.chmod(0o666)
+                with self.assertRaises(ValueError):scope["event_bytes"]()
+                event.chmod(0o600);other=runner/"other.json";other.write_bytes(b"{}")
+                with patch.dict(os.environ,{"GITHUB_EVENT_PATH":str(other)}),self.assertRaises(ValueError):
+                    scope["event_bytes"]()
+                event.unlink();event.symlink_to(other)
+                with self.assertRaises(ValueError):scope["event_bytes"]()
 
     def test_prior_receipt_context_can_reach_checkout_without_host_credentials(self):
         from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as P
@@ -674,10 +723,13 @@ class DiagnosticTests(unittest.TestCase):
 
 
 class DiagnosticReceiptTests(unittest.TestCase):
-    def fixture(self):
-        expected=ident();expected.pop("job");expected.update(head_branch=D.PULL_BRANCH,pull_number=D.PULL_NUMBER,run_attempt=1);run_id=expected["run_id"];attempt_id=expected["run_attempt"]
+    def fixture(self,prior=False):
+        expected=ident();expected.pop("job");expected.update(head_branch=D.PULL_BRANCH,pull_number=D.PULL_NUMBER,run_attempt=1)
+        if prior:expected.update(DR.PRIOR_EXACT)
+        run_id=expected["run_id"];attempt_id=expected["run_attempt"]
+        workflow_id=DR.PRIOR_WORKFLOW_ID if prior else 9
         manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes());verification=g._ancestor_boundary_v3_validation(managed=True)
-        _,_,_,prior=C.validate_row(manifest,**verification);oldpins=C.legacy_fixture_pins(prior)
+        _,_,_,historical_manifest=C.validate_row(manifest,**verification);oldpins=C.legacy_fixture_pins(historical_manifest)
         source=s.read_partition_sources(ROOT,oldpins);sources={"current":source,"immutable":deepcopy(source)}
         policy={"scope_raw":(ROOT/".github/control-ci-scopes.json").read_bytes(),"plan_raw":(ROOT/"ops/policy/rc6-dual-suite-plan-v1.json").read_bytes(),
                 "sdk_raw":(ROOT/"ops/policy/sdk-archive-tests.json").read_bytes()}
@@ -685,10 +737,14 @@ class DiagnosticReceiptTests(unittest.TestCase):
         opts=dict(expected=expected,manifest=manifest,verification=verification,sources=sources,policy=policy,workflow_raw=workflow_raw)
         declarations=DR.independent_declarations(manifest,verification,sources,policy)
         prefix=f"/actions/runs/{run_id}";ap=prefix+f"/attempts/{attempt_id}";jp=ap+"/jobs?per_page=100";arp=prefix+"/artifacts?per_page=100"
-        repo={"id":R.REPO_ID,"full_name":R.REPOSITORY};run={"id":run_id,"workflow_id":9,"run_attempt":attempt_id,"name":R.WORKFLOW_NAME,
+        repo={"id":R.REPO_ID,"full_name":R.REPOSITORY};run={"id":run_id,"workflow_id":workflow_id,"run_attempt":attempt_id,"name":R.WORKFLOW_NAME,
              "head_sha":expected["candidate_sha"],"head_branch":expected["head_branch"],"event":"pull_request","status":"completed","conclusion":"failure",
              "repository":repo,"head_repository":repo,"path":s.WORKFLOW,"run_started_at":"2026-12-31T12:00:00Z","updated_at":"2026-12-31T12:59:00Z",
              "pull_requests":[{"number":expected["pull_number"],"head":{"sha":expected["candidate_sha"]},"base":{"sha":"d"*40}}]}
+        if prior:
+            pr=PriorDiagnosticMutablePullTests().prior_fixture()
+            run["pull_requests"]=pr[0]["pull_requests"]
+            opts["prior_live_event"]=pr[4]
         def t(minute):return f"2026-12-31T12:{minute:02d}:00Z"
         def base_job(i,name,first,last,outcome):return dict(id=i,name=name,run_id=run_id,run_attempt=attempt_id,head_sha=expected["candidate_sha"],status="completed",conclusion=outcome,started_at=t(first),completed_at=t(last))
         official=[]
@@ -717,10 +773,11 @@ class DiagnosticReceiptTests(unittest.TestCase):
         cirow={'path':s.WORKFLOW,'type':'file','encoding':'base64','content':base64.b64encode(workflow_raw).decode(),'size':len(workflow_raw),
                 'sha':hashlib.sha1(b'blob '+str(len(workflow_raw)).encode()+b'\0'+workflow_raw).hexdigest()}
         data.update({prefix:deepcopy(run),ap:deepcopy(run),jp:{'total_count':len(official),'jobs':official},arp:{'total_count':len(artifacts),'artifacts':artifacts},
-            '/actions/workflows/ci.yml':{'id':9,'name':R.WORKFLOW_NAME,'path':s.WORKFLOW,'state':'active'},
+            '/actions/workflows/ci.yml':{'id':workflow_id,'name':R.WORKFLOW_NAME,'path':s.WORKFLOW,'state':'active'},
             '/git/commits/'+expected['candidate_sha']:{'sha':expected['candidate_sha'],'tree':{'sha':expected['candidate_tree']}},
             '/git/commits/'+expected['workflow_sha']:{'sha':expected['workflow_sha'],'parents':[{'sha':'d'*40},{'sha':expected['candidate_sha']}]},
             '/contents/'+s.WORKFLOW+'?ref='+expected['candidate_sha']:deepcopy(cirow),'/contents/'+s.WORKFLOW+'?ref='+expected['workflow_sha']:deepcopy(cirow)})
+        if prior:data["/git/commits/"+expected["workflow_sha"]]=pr[2]
         return opts,data,zips,reports,declarations,(prefix,ap,jp,arp)
 
     @staticmethod
@@ -748,6 +805,30 @@ class DiagnosticReceiptTests(unittest.TestCase):
         self.assertEqual(set(result['roles']),{'product','control'});self.assertTrue(all(result[k] is False for k in DR.FALSE))
         self.assertEqual(result['roles']['product']['current_nodes'],218);self.assertEqual(result['roles']['control']['current_nodes'],149)
         self.assertEqual(result['legacy_parent_suite_equivalence'],'NO_VERIFICADO');self.assertEqual(len(result['roles']['product']['current_failed_or_skipped']),1)
+
+    def test_prior_diagnostic_full_client_live_projection_and_post_zip_drift(self):
+        opts,data,zips,_,_,paths=self.fixture(prior=True)
+        base=self.client(data,zips)
+        result=DR.verify_with_client(base,**opts)
+        self.assertEqual(result["prior_pull_binding"]["kind"],"RUNNER_EVENT_PAIR")
+        self.assertEqual(result["run_conclusion"],"failure")
+        self.assertTrue(all(result[k] is False for k in DR.FALSE))
+        self.assertEqual(set(result["roles"]),{"product","control"})
+        self.assertEqual(base.calls[paths[1]],2)
+        class Drift:
+            def __init__(self,client):self.client=client;self.archives=0
+            def get_zip(self,aid):self.archives+=1;return self.client.get_zip(aid)
+            def get_json(self,path):
+                value=self.client.get_json(path)
+                if path==R.PREFIX+paths[1] and self.archives==2:
+                    value["pull_requests"][0]["head"]["sha"]="e"*40
+                return value
+        drift=Drift(self.client(data,zips))
+        with self.assertRaisesRegex(DR.Hold,"REST_DRIFT"):DR.verify_with_client(drift,**opts)
+        self.assertEqual(drift.archives,2)
+        # The ordinary same-run entry never accepts changed nested head.
+        ordinary=dict(opts);ordinary.pop("prior_live_event")
+        with self.assertRaisesRegex(DR.Hold,"PULL_IDENTITY"):DR.verify_with_client(self.client(data,zips),**ordinary)
 
     def test_diagnostic_receipt_rejects_drift_and_wrong_role_artifact(self):
         opts,data,zips,_,_,paths=self.fixture();prefix,ap,jp,arp=paths
