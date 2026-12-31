@@ -10,8 +10,11 @@ from scripts import rc6_workflow_authority_guard as guard
 
 ROOT=Path(__file__).resolve().parents[1]
 
-def manifest():
+def full_manifest():
     return json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes())
+
+def manifest():
+    return guard.pre_repair_v2_previous_manifest(full_manifest())
 
 def validated(doc):
     return a.validate_row(doc,expected_revision_sha256=guard.ANCESTOR_PRE_REPAIR_REVISION_SHA256,
@@ -19,9 +22,12 @@ def validated(doc):
 
 def test_exact_actor_manifest_and_workflow():
     doc=manifest();row=validated(doc)
-    a.verify_sources(ROOT,doc,row,yaml_load=guard._yaml)
-    assert a.catalog_extension(ROOT,doc,expected_revision_sha256=guard.ANCESTOR_PRE_REPAIR_REVISION_SHA256,
-        expected_previous_revision_sha256=guard.ANCESTOR_METADATA_REVISION_SHA256,managed_stage=True,yaml_load=guard._yaml)=={a.FILENAME}
+    # The V1 actor is immutable and will reject the reviewed successor fixture
+    # bytes. V2 custody separately validates every remaining V1 source pin.
+    with pytest.raises(a.source_contract.Hold):
+        a.verify_sources(ROOT,doc,row,yaml_load=guard._yaml)
+    assert guard.verify(ROOT)["catalog_size"] == 22
+    assert (ROOT / a.WORKFLOW).is_file()
 
 @pytest.mark.parametrize("name,value",[("one_shot",False),("repair_authority",True),("mutation_authority",0),
                                       ("prior_diagnostic",{}),("new_files_sha256",{})])

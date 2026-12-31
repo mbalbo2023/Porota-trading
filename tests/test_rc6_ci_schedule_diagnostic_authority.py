@@ -68,8 +68,11 @@ class ScheduleAuthorityTest(unittest.TestCase):
         pre_repair = guard.ANCESTOR_PRE_REPAIR_REVISION in self.manifest
         self.assertEqual(guard.ancestor_pre_repair_authority.FILENAME, "rc6-ancestor-pre-repair-proof.yml")
         self.assertEqual((ROOT / guard.ancestor_pre_repair_authority.WORKFLOW).is_file(), pre_repair)
-        self.assertTrue(pre_repair and ancestor and promote6 and broad and v2 and fci)
-        self.assertEqual(evidence["catalog_size"], 15 + int(fci) + int(v2) + int(broad) + int(promote6) + int(ancestor) + int(pre_repair))
+        pre_repair_v2 = guard.ANCESTOR_PRE_REPAIR_V2_REVISION in self.manifest
+        self.assertEqual(guard.ancestor_pre_repair_authority_v2.FILENAME, "rc6-ancestor-pre-repair-proof-v2.yml")
+        self.assertEqual((ROOT / guard.ancestor_pre_repair_authority_v2.WORKFLOW).is_file(), pre_repair_v2)
+        self.assertTrue(pre_repair_v2 and pre_repair and ancestor and promote6 and broad and v2 and fci)
+        self.assertEqual(evidence["catalog_size"], 15 + int(fci) + int(v2) + int(broad) + int(promote6) + int(ancestor) + int(pre_repair) + int(pre_repair_v2))
 
     def test_missing_or_tampered_revision_rejected(self):
         missing = deepcopy(self.manifest)
