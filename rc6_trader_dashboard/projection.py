@@ -389,6 +389,37 @@ class Store(AbstractContextManager):
         finally:
             self.query_seconds += time.perf_counter() - start
 
+    def iter_query(self, sql, params=()):
+        """Stream the full read on the same snapshot, keeping bounded Python rows."""
+        self.query_count += 1
+        if self.connection is None:
+            return
+        cursor = None
+        try:
+            start = time.perf_counter()
+            try:
+                cursor = self.connection.execute(sql, params)
+            finally:
+                self.query_seconds += time.perf_counter() - start
+            while True:
+                start = time.perf_counter()
+                try:
+                    batch = [dict(row) for row in cursor.fetchmany(100)]
+                finally:
+                    self.query_seconds += time.perf_counter() - start
+                if not batch:
+                    break
+                yield from batch
+                del batch
+        except sqlite3.Error:
+            self.errors.append("QUERY_UNAVAILABLE")
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except sqlite3.Error:
+                    self.errors.append("QUERY_UNAVAILABLE")
+
     def columns(self, table):
         if table not in TABLE_FIELDS:
             raise ValueError("UNCLASSIFIED_DATASET")

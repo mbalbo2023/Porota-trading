@@ -1,10 +1,12 @@
 """Session-level PAPER journal details for the visible currency/strategy cohorts."""
-from collections import Counter, defaultdict
+from collections import Counter
+from contextlib import closing
+from itertools import groupby
 from datetime import datetime
 import re
 
 from rc6_action4_audit import published_audit_is_safe
-from rc6_performance.metrics import realized_drawdown
+from rc6_performance.metrics import RealizedDrawdown
 from .primitives import JSON_LIMIT, TZ, age, json_object, utc_clock
 
 
@@ -80,61 +82,116 @@ def hold_reasons(p, session=None):
 
 
 
+def _cohort(item):
+    return item["currency"], item["asset_class"], item["strategy_version"]
+
+
+def _resolve_sales(store, sales, reasons, fi_exit_cause):
+    if not sales:
+        return
+    ids = [item["identifier"] for item in sales]
+    intents = {x["paper_id"]: x for x in store.by_keys("paper_exit_intents", "paper_id", ids)}
+    originals = {x["paper_id"]: x for x in store.by_keys("paper_exit_assessments", "paper_id", ids)
+                 if x.get("phase") == "ORIGINAL"}
+    for item in sales:
+        key = item["identifier"]
+        position = dict(paper_id=key, asset_class=item["asset_class"], opened_at=item["opened"],
+                        closed_at=item["closed"], source="PRODUCTION_PAPER")
+        cause = fi_exit_cause(position, intents.get(key), originals.get(key), store.now)
+        if str(cause or "").strip():
+            reasons[str(cause).strip()] += 1
+    sales.clear()
+
+
+def _summarize(store, items, row, fi_settlement, fi_exit_cause):
+    count = clocks = 0
+    reasons = Counter()
+    sales = []
+    trajectory = RealizedDrawdown()
+    drawdown_valid = bool(row and row["currency"] and row["currency"] not in {"UNKNOWN", "NO_VERIFICADO"}
+                          and row["invalid_amounts"] == 0)
+    drawdown_error = None
+
+    def durations():
+        nonlocal count, clocks, drawdown_valid, drawdown_error
+        for item in items:
+            count += 1
+            if item["reason"] == fi_settlement:
+                sales.append(item)
+                if len(sales) == 100:  # by_keys permits 2 assessments per position
+                    _resolve_sales(store, sales, reasons, fi_exit_cause)
+            elif str(item["reason"] or "").strip():
+                reasons[str(item["reason"]).strip()] += 1
+            drawdown_valid = drawdown_valid and bool(item["closed"] and item["identifier"])
+            if drawdown_valid and drawdown_error is None:
+                try:
+                    trajectory.add(item["net_pnl"])
+                except (ValueError, ArithmeticError) as exc:
+                    # Defer errors until the complete sample is accredited, just
+                    # as the prior list-based drawdown did after its checks.
+                    drawdown_error = exc
+            if item["opened"] and item["closed"] and item["opened"] <= item["closed"]:
+                clocks += 1
+                yield (datetime.fromisoformat(item["closed"]) -
+                       datetime.fromisoformat(item["opened"])).total_seconds()
+
+    # Preserve Python's sum and its evaluation order, including float precision.
+    holding_total = sum(durations())
+    _resolve_sales(store, sales, reasons, fi_exit_cause)
+    return count, clocks, holding_total, reasons, drawdown_valid, trajectory.value, drawdown_error
+
+
 def journal_details(store, groups, condition, params):
     if not groups:
         return
     cohorts = [(r["currency"], r["family"], r["strategy"]) for r in groups]
+    cohort_rows = dict(zip(cohorts, groups))
     columns = store.columns("paper_positions")
     def column(name):
         return name if name in columns else "NULL"
 
     values = ",".join("(?,?,?)" for _ in cohorts)
     before = len(store.errors)
-    # One read snapshot and one copy of each CLOSED position. Its final amounts
-    # already include its prior partial executions (PaperBroker finalization).
-    closed = store.query(f"""WITH visible(ccy,family,strategy) AS (VALUES {values})
+    summaries = {}
+    from rc6_paper_retrospective import FI_SETTLEMENT, fi_exit_cause
+    # One snapshot, one complete ordered scan: group boundaries avoid retaining
+    # all CLOSED positions, their durations or duplicate per-cohort row lists.
+    # Preserve the prior close-clock/identifier order *inside* every cohort.
+    # Native FI sales retain their original intent/assessment lookup semantics,
+    # with an independently bounded batch and no dropped closures.
+    with closing(store.iter_query(f"""WITH visible(ccy,family,strategy) AS (VALUES {values})
         SELECT currency,asset_class,strategy_version,{column('paper_id')} AS identifier,
           utc_clock({column('opened_at')}) AS opened,utc_clock(closed_at) AS closed,
           {column('close_reason')} AS reason, net_pnl
         FROM paper_positions JOIN visible ON currency IS ccy AND asset_class IS family
           AND strategy_version IS strategy WHERE {condition}
-        ORDER BY closed,identifier""", (*[key for cohort in cohorts for key in cohort], *params))
-    from rc6_paper_retrospective import FI_SETTLEMENT, fi_exit_cause
-    # Group the initiating decision, not the accounting operation. Keep the
-    # closed position in the denominator even when its intent is unavailable.
-    sales = [item for item in closed if item["reason"] == FI_SETTLEMENT]
-    for offset in range(0, len(sales), 100):
-        batch = sales[offset:offset+100]  # by_keys returns at most 200 rows, two phases per position
-        ids = [item["identifier"] for item in batch]
-        intents = {x["paper_id"]: x for x in store.by_keys("paper_exit_intents", "paper_id", ids)}
-        originals = {x["paper_id"]: x for x in store.by_keys("paper_exit_assessments", "paper_id", ids)
-                     if x.get("phase") == "ORIGINAL"}
-        for item in batch:
-            key = item["identifier"]
-            position = dict(paper_id=key, asset_class=item["asset_class"], opened_at=item["opened"],
-                            closed_at=item["closed"], source="PRODUCTION_PAPER")
-            item["reason"] = fi_exit_cause(position, intents.get(key), originals.get(key), store.now)
-    records = defaultdict(list)
-    for item in closed:
-        records[(item["currency"], item["asset_class"], item["strategy_version"])].append(item)
+        ORDER BY currency COLLATE BINARY,asset_class COLLATE BINARY,strategy_version COLLATE BINARY,
+          closed,identifier""", (*[key for cohort in cohorts for key in cohort], *params))) as closed:
+        for cohort, items in groupby(closed, _cohort):
+            summary = _summarize(store, items, cohort_rows.get(cohort), FI_SETTLEMENT, fi_exit_cause)
+            if cohort in cohort_rows:
+                summaries[cohort] = summary
+
+    # Publish only after the whole read succeeds; a late SQLite or receipt
+    # read error invalidates all affected details as before.
     for row, cohort in zip(groups, cohorts):
-        items = records[cohort]
+        count, clocks, holding_total, reasons, drawdown_valid, drawdown, error = summaries.get(
+            cohort, (0, 0, 0, Counter(), bool(row["currency"] and
+                row["currency"] not in {"UNKNOWN", "NO_VERIFICADO"} and row["invalid_amounts"] == 0), 0, None))
         size = row["sample_size"]
-        if before != len(store.errors) or len(items) != size:
+        if before != len(store.errors) or count != size:
             reason = "La lectura de los cierres individuales no concuerda con la muestra agrupada."
             row.update(holding_time_reason=reason, drawdown_reason=reason, exit_reasons_reason=reason)
             continue
-        durations = [(datetime.fromisoformat(r["closed"]) - datetime.fromisoformat(r["opened"])).total_seconds()
-                     for r in items if r["opened"] and r["closed"] and r["opened"] <= r["closed"]]
-        reasons = Counter(str(r["reason"]).strip() for r in items if str(r["reason"] or "").strip())
-        row.update(holding_time=sum(durations) / len(durations) if durations else None,
-                   clock_coverage=f"{len(durations)}/{size} cierres con apertura y cierre ordenados",
+        row.update(holding_time=holding_total / clocks if clocks else None,
+                   clock_coverage=f"{clocks}/{size} cierres con apertura y cierre ordenados",
                    holding_time_reason="Ningún cierre de la muestra tiene ambos relojes válidos y ordenados.",
                    exit_reasons=" · ".join(f"{reason} ({n}/{size})" for reason, n in sorted(reasons.items())),
                    exit_reasons_reason="Ninguno de los cierres de esta cohorte tiene un motivo registrado.",
                    reason_coverage=f"{sum(reasons.values())}/{size} cierres con causa registrada")
-        if (row["currency"] and row["currency"] not in {"UNKNOWN", "NO_VERIFICADO"}
-                and row["invalid_amounts"] == 0 and all(r["closed"] and r["identifier"] for r in items)):
-            row["drawdown"] = str(realized_drawdown(r["net_pnl"] for r in items))
+        if drawdown_valid:
+            if error is not None:
+                raise error
+            row["drawdown"] = str(drawdown)
         else:
             row["drawdown_reason"] = "El cálculo requiere moneda, PnL neto, hora e ID de cada cierre para ordenar la trayectoria realizada."
