@@ -139,8 +139,11 @@ def admission_at_snapshot(store, clock_fn, max_silence_seconds=20, *, evidence=N
         if iol_exit_proof_required():
             if why := _iol_reader_proof_error(c, store, reader["detail"], at):
                 return at, why
+        # Match the nonterminal supervision scope; a stale OPEN intent cannot
+        # authorize a position with an unrecognized ledger status.
         if c.execute("""SELECT 1 FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id)
-          WHERE p.status='OPEN' AND (x.state IS NULL OR x.state<>'OPEN') LIMIT 1""").fetchone():
+          WHERE p.status NOT IN ('CLOSED','CANCELLED_ADMIN')
+            AND (p.status<>'OPEN' OR x.state IS NULL OR x.state<>'OPEN') LIMIT 1""").fetchone():
             return at, "OPEN_POSITION_NEEDS_SUPERVISION_OR_EXIT"
         if c.execute("""SELECT 1 FROM paper_future_positions p
           LEFT JOIN paper_future_exit_intents x USING(lifecycle_id)

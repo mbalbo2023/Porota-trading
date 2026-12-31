@@ -72,18 +72,52 @@ def _visible_text(body: bytes) -> str:
     return " ".join(parser.parts)
 
 
+class DecisionBoundaries(HTMLParser):
+    """Find actual HTML tags, not similar text in comments or attributes."""
+
+    _IGNORED_BOUNDARY_CONTAINERS = frozenset({
+        "script", "style", "svg", "noscript", "template",
+        "textarea", "title", "iframe", "xmp", "noembed", "noframes",
+    })
+
+    def __init__(self, raw: str):
+        super().__init__(convert_charrefs=False)
+        self._line_starts = [0] + [match.end() for match in re.finditer("\n", raw)]
+        self._skip: list[str] = []
+        self.heading: int | None = None
+        self.footer: int | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._IGNORED_BOUNDARY_CONTAINERS:
+            self._skip.append(tag)
+        if self._skip:
+            return
+        line, offset = self.getpos()
+        index = self._line_starts[line - 1] + offset
+        if tag == "h1" and self.heading is None:
+            self.heading = index
+        elif tag == "footer" and self.heading is not None and self.footer is None:
+            self.footer = index
+
+    def handle_endtag(self, tag):
+        if self._skip and self._skip[-1] == tag:
+            self._skip.pop()
+
+
 def _decision_body(body: bytes) -> bytes:
     """Exclude BYMA's shared navigation and footer from authority decisions.
 
-Both boundaries are mandatory. A missing heading/footer means a page redesign
-and must fail closed instead of silently accepting a partial page.
+    Both actual HTML boundaries are mandatory. Boundary-like text in comments,
+    attributes or non-visible content cannot truncate the authenticated content.
+    A missing heading/footer fails closed rather than accepting a partial page.
     """
     raw = body.decode("utf-8", errors="replace")
-    heading = re.search(r"<h1(?:\s|>)", raw, re.I)
-    footer = re.search(r"<footer(?:\s|>)", raw[heading.start():], re.I) if heading else None
-    if not heading or not footer:
+    boundaries = DecisionBoundaries(raw)
+    boundaries.feed(raw)
+    boundaries.close()
+    if boundaries.heading is None or boundaries.footer is None:
         raise ValueError("BYMA_DECISION_BOUNDARY_MISSING")
-    return raw[heading.start():heading.start() + footer.start()].encode("utf-8")
+    return raw[boundaries.heading:boundaries.footer].encode("utf-8")
 
 
 def _stable_page_signature(body: bytes) -> dict:
