@@ -413,7 +413,9 @@ def _read_gate(path, *, root_owned):
         parent = os.lstat(path.parent)
         if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022):
             raise ValueError("PAPER_V2_PREOPEN_ROOT_DIRECTORY_UNTRUSTED")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    # A malformed FIFO can block even before fstat; open nonblocking so
+    # the existing regular-file and custody checks can reject it immediately.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         entry = os.fstat(fd)
         if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
@@ -597,15 +599,21 @@ def _pending_identity_material_change(connection, identity):
          AND curr.source_class=ch.source_class AND curr.evidence_hash=ch.current_hash
         WHERE ch.family=? AND ch.ticker=? AND ch.market=? AND ch.currency=?
           AND ch.settlement=? AND ch.status='CHANGED_REVIEW_REQUIRED'
-    """, identity).fetchall()
-    for previous, current in rows:
-        if previous is None or current is None:
-            return True
-        previous, current = json.loads(previous), json.loads(current)
-        if (not isinstance(previous, dict) or not isinstance(current, dict)
-                or material_evidence_hash(previous) != material_evidence_hash(current)):
-            return True
-    return False
+    """, identity)
+    # Unresolved changes are append-only and may recur even between the same
+    # two snapshots. Stream the exact identity to the first durable veto;
+    # no finite result limit may hide a later material change.
+    try:
+        for previous, current in rows:
+            if previous is None or current is None:
+                return True
+            previous, current = json.loads(previous), json.loads(current)
+            if (not isinstance(previous, dict) or not isinstance(current, dict)
+                    or material_evidence_hash(previous) != material_evidence_hash(current)):
+                return True
+        return False
+    finally:
+        rows.close()
 
 
 def _current_option_dependency_contract(connection, record, now):
