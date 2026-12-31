@@ -401,7 +401,15 @@ class TestSelectorWitness(unittest.TestCase):
                 with self.assertRaises(ValueError):scope["reviewed_bytes"](root)
                 with self.assertRaises(ValueError):scope["reviewed_module"](b"raise RuntimeError('must not execute')",ROOT)
             with patch.object(scope["selector"],"checkout_identity",return_value=("a"*40,P.REVIEWED_TREE)):
-                with self.assertRaises(ValueError):scope["reviewed_bytes"](root)
+                with self.assertRaises(scope["ReviewedHold"]) as blocked:scope["reviewed_bytes"](root)
+                self.assertEqual(blocked.exception.reason,"CHECKOUT_IDENTITY")
+            with patch.object(scope["selector"],"checkout_identity",return_value=(P.REVIEWED_SHA,P.REVIEWED_TREE)):
+                with self.assertRaises(scope["ReviewedHold"]) as blocked:scope["reviewed_bytes"](root)
+                self.assertEqual(blocked.exception.reason,"SOURCE_DIGEST")
+            with self.assertRaises(scope["ReviewedHold"]) as blocked:
+                scope["reviewed_check"]("SOURCE_READ",lambda:(_ for _ in ()).throw(ValueError("SECRET_TEST_SENTINEL")))
+            self.assertEqual(blocked.exception.reason,"SOURCE_READ")
+            self.assertNotIn("SECRET_TEST_SENTINEL",str(blocked.exception))
             runner=temp/"runner";runner.mkdir();parent=runner/"_github_workflow";parent.mkdir()
             event=parent/"event.json";event.write_bytes(b'{"number":1499}');event.chmod(0o600)
             env={"RUNNER_TEMP":str(runner),"GITHUB_EVENT_PATH":str(event)}
@@ -420,6 +428,24 @@ class TestSelectorWitness(unittest.TestCase):
                     scope["event_bytes"]()
                 event.unlink();event.symlink_to(other)
                 with self.assertRaises(ValueError):scope["event_bytes"]()
+
+    def test_prior_receipt_duplicate_historical_namespace_and_foreign_denial(self):
+        from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as P
+        import scripts
+        scope={"__name__":"prior_receipt_namespace_test"};exec(compile(P.PROGRAM,"<receipt-program>","exec"),scope)
+        raw=(ROOT/P.REVIEWED_MODULE).read_bytes()
+        root=(ROOT/"scripts").resolve(strict=True)
+        with patch.object(scripts,"__path__",[str(root),str(root)]):
+            verified=scope["reviewed_module"](raw,ROOT)
+            self.assertEqual(verified.PRIOR_EXACT["run_id"],P.PRIOR["run_id"])
+        with tempfile.TemporaryDirectory() as td:
+            for paths in ([],[str(root),td],[td]):
+                with self.subTest(paths_count=len(paths)),patch.object(scripts,"__path__",paths):
+                    with self.assertRaises(scope["ReviewedHold"]) as blocked:scope["reviewed_module"](raw,ROOT)
+                    self.assertEqual(blocked.exception.reason,"NAMESPACE")
+        with self.assertRaises(scope["ReviewedHold"]) as blocked:
+            scope["reviewed_module"](raw+b"\n",ROOT)
+        self.assertEqual(blocked.exception.reason,"RAW_DIGEST")
 
     def test_prior_receipt_context_can_reach_checkout_without_host_credentials(self):
         from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as P

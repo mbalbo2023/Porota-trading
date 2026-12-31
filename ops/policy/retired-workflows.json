@@ -4822,7 +4822,7 @@
     "automatic_go": false,
     "base_manifest_sha256": "0db244a36aedca40214822453308b714832bf774b01e913723b26d9a055ce28b",
     "current_source_sha256": {
-      ".github/workflows/ci.yml": "9418b857c13a46a9081e039f839bbc10f9fb153ba873e44b7981a5c449659259",
+      ".github/workflows/ci.yml": "832537daead07ffbbf8c8fd084ad86181474bd8738a24d6608625ba203d6eb18",
       "ops/policy/rc6-dual-suite-plan-v1.json": "8a8d02d938ef5f7a386a59ea9cdf2748c4f2ef945e0f3fc515f1ea28a3deaa51",
       "tests/test_rc6_main_ci_scope.py": "14e1e26724117e6fc7281c77573d103cfc71f4429f7ce63b6f0157c3163d0453"
     },
@@ -4838,10 +4838,10 @@
       "scripts/rc6_ancestor_boundary_diagnostic_ci_jobs_v3.py": "1dd7f08e4a2dde7450f33845d368b81bad78567a9c91ffa565b62d86d8bd93c7",
       "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py": "1b853a2eca01adfd6e8dd2afa617bef116140a4f2e135cd55a0ecd4f8ecee015",
       "scripts/rc6_ancestor_boundary_node_routes_v3.py": "d709f48e25bcb1d085c32dac97a9d162031c661f7ff47474477aff0c2e3e562f",
-      "scripts/rc6_ancestor_boundary_prior_receipt_job_v3.py": "4fdbe76a7965b7c2992ca2053120b7eb8a08da37e6f8bd007c3f01bc00c01e2b",
+      "scripts/rc6_ancestor_boundary_prior_receipt_job_v3.py": "0aee876c3d2cd8babebfa081e19515d8311402562c1a2c62a0d8001b818be175",
       "scripts/rc6_ancestor_boundary_route_diagnostic_v3.py": "6c0655dfd4364a51b9f232d88c392e812351241a7dec924165f2ac3dae71eb8d",
       "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py": "0859e01780ea4fd70c8ca75659e72440e0ce720f0149e365b4cddad8d70b079a",
-      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "bdee57da7535ddc805bda64b112f4fb79bda4203ebc4858976152c43116517d5"
+      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "9141f05c45f3f781ba3ee5deee90f1bcc18c2842b4c842b8d38c671cb4947ed2"
     },
     "observation_authority": false,
     "previous_custody_revision_sha256": "b33196e5fd266cbc0334bc41e57c2f1c8846530a726b81427edfd83f15602ccd",

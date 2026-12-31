@@ -1037,27 +1037,40 @@ jobs:
         def need(ok):
             if not ok:raise ValueError("PRIOR_RECEIPT_UNVERIFIED")
 
+        class ReviewedHold(ValueError):
+            REASONS=frozenset({"CHECKOUT_IDENTITY","SOURCE_READ","SOURCE_DIGEST","RAW_DIGEST",
+                               "NAMESPACE","MODULE_EXEC","MODULE_ORIGIN","MODULE_CONTRACT"})
+            def __init__(self,reason):
+                self.reason=reason if reason in self.REASONS else "UNEXPECTED"
+                super().__init__("PRIOR_REVIEWED_UNVERIFIED")
+
+        def reviewed_check(reason,action):
+            try:
+                return action()
+            except Exception:
+                raise ReviewedHold(reason) from None
+
         def reviewed_bytes(root):
-            need(selector.checkout_identity(root)==(REVIEWED_SHA,REVIEWED_TREE))
-            raw=catalog._source_bytes(root,REVIEWED_MODULE,frozenset({REVIEWED_MODULE}))
-            need(hashlib.sha256(raw).hexdigest()==REVIEWED_MODULE_SHA256)
+            reviewed_check("CHECKOUT_IDENTITY",lambda:need(selector.checkout_identity(root)==(REVIEWED_SHA,REVIEWED_TREE)))
+            raw=reviewed_check("SOURCE_READ",lambda:catalog._source_bytes(root,REVIEWED_MODULE,frozenset({REVIEWED_MODULE})))
+            reviewed_check("SOURCE_DIGEST",lambda:need(hashlib.sha256(raw).hexdigest()==REVIEWED_MODULE_SHA256))
             return raw
 
         def reviewed_module(raw,current):
-            need(type(raw) is bytes and hashlib.sha256(raw).hexdigest()==REVIEWED_MODULE_SHA256)
-            # Historical scripts namespace is the only import source. The separately
-            # pinned reviewed checkout is never added to sys.path or executed as a checkout.
+            reviewed_check("RAW_DIGEST",lambda:need(type(raw) is bytes and hashlib.sha256(raw).hexdigest()==REVIEWED_MODULE_SHA256))
+            # Duplicate occurrences of the same canonical historical directory do
+            # not add an import source; any foreign or empty namespace still blocks.
             root=current/"scripts"
             import scripts
-            need(tuple(Path(x).resolve(strict=True) for x in scripts.__path__)==(root,))
+            reviewed_check("NAMESPACE",lambda:need({Path(x).resolve(strict=True) for x in scripts.__path__}=={root}))
             module=types.ModuleType("_rc6_reviewed_prior_receipt")
             module.__file__=REVIEWED_MODULE
-            exec(compile(raw,REVIEWED_MODULE,"exec"),module.__dict__)
-            need(module.selector is selector and module.catalog is catalog and module.transport is witness and module.rest is rest
+            reviewed_check("MODULE_EXEC",lambda:exec(compile(raw,REVIEWED_MODULE,"exec"),module.__dict__))
+            reviewed_check("MODULE_ORIGIN",lambda:need(module.selector is selector and module.catalog is catalog and module.transport is witness and module.rest is rest
                  and all(Path(x.__file__).resolve(strict=True).is_relative_to(root) for x in
-                         (module.selector,module.catalog,module.transport,module.rest,module.quorum,module.routes,module.producer,module.jobs_contract)))
-            need(module.PRIOR_BASE_SHA==PRIOR_BASE_SHA and module.PRIOR_PULL_ID==PRIOR_PULL_ID
-                 and module.FALSE==diagnostic.FALSE)
+                         (module.selector,module.catalog,module.transport,module.rest,module.quorum,module.routes,module.producer,module.jobs_contract))))
+            reviewed_check("MODULE_CONTRACT",lambda:need(module.PRIOR_BASE_SHA==PRIOR_BASE_SHA and module.PRIOR_PULL_ID==PRIOR_PULL_ID
+                 and module.FALSE==diagnostic.FALSE))
             return module
 
         def event_bytes():
@@ -1219,6 +1232,9 @@ jobs:
                 with os.fdopen(fd,"wb") as stream:stream.write(output)
                 need(stat.S_IMODE(target.stat().st_mode)==0o600)
                 print("V3_PRIOR_OFFICIAL_RECEIPT=OBSERVATION_ONLY|automatic_go=NO|runtime=NO_VERIFICADO")
+            except ReviewedHold as exc:
+                print("V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage="+stage+"|reason="+exc.reason,file=sys.stderr)
+                return 2
             except Exception:
                 print("V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage="+stage,file=sys.stderr)
                 return 2
