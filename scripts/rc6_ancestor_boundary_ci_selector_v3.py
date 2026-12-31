@@ -367,6 +367,11 @@ def _private_report(path):
     return json.loads(raw,object_pairs_hook=pairs)
 
 
+def control_child_environment(env):
+    """Exact reviewed control-accounting subprocess allowlist; no credential env."""
+    return {k:v for k,v in env.items() if k in ("PATH","HOME","LANG","LC_ALL","TZ","TMPDIR","TMP","TEMP","SYSTEMROOT") or k.startswith("LC_")}
+
+
 def run_partition(root, paths, temp, *, current, sources, pins):
     need(tuple(paths)==(CURRENT_PATHS if current else HISTORICAL_PATHS),"MODULE_SET")
     scratch=Path(temp); scratch.mkdir(mode=0o700)
@@ -381,7 +386,7 @@ def run_partition(root, paths, temp, *, current, sources, pins):
         extra=["--rootdir",str(root),"-c",str(config),"--noconftest"]
     # Tests receive only ordinary local runtime settings, never GitHub or
     # host/cloud credential variables or caller-injected pytest switches.
-    env={k:v for k,v in os.environ.items() if k in ("PATH","HOME","LANG","LC_ALL","TZ","TMPDIR","TMP","TEMP","SYSTEMROOT") or k.startswith("LC_")}
+    env=control_child_environment(os.environ)
     env.update(PYTHONPATH=str(scratch),PYTHONDONTWRITEBYTECODE="1",RC6_V3_ACCOUNTING_REPORT=str(report))
     try:
         result=subprocess.run([sys.executable,"-B","-m","pytest","-q","-p","no:cacheprovider","-p","rc6_v3_private_accounting",*extra,*paths],

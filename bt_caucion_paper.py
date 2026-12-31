@@ -9,6 +9,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -730,8 +731,10 @@ class CaucionBook:
         if own_snapshot:
             connection.execute('SAVEPOINT rc6_caucion_fee_snapshot')
         try:
-            rows = paper_caucion_economic_projection(
-                connection, connection.execute('SELECT * FROM paper_cauciones').fetchall(), as_of=as_of)
+            # The canonical restatement guard rejects oversized ledgers before
+            # consuming this cursor. The same pinned snapshot binds both reads.
+            with closing(connection.execute('SELECT * FROM paper_cauciones')) as originals:
+                rows = paper_caucion_economic_projection(connection, originals, as_of=as_of)
         finally:
             if own_snapshot:
                 connection.execute('RELEASE SAVEPOINT rc6_caucion_fee_snapshot')

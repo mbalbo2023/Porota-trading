@@ -976,3 +976,75 @@ class PriorDiagnosticMutablePullTests(unittest.TestCase):
             elif defect == "event_bad_full_name": event["pull_request"]["head"]["repo"]["full_name"] = "other/repo"
             with self.subTest(defect=defect), self.assertRaises(DR.Hold):
                 DR.verify_prior_pull(run, attempt, merge, expected, event)
+
+
+class TestControlRouteChildEnvironment(unittest.TestCase):
+    """Credential propagation proof uses only names and synthetic fixtures."""
+
+    def test_control_collect_and_execute_use_canonical_environment(self):
+        from scripts import rc6_main_ci_scope as scope
+        allowed={"PATH":os.defpath,"HOME":"/synthetic-home","LANG":"C.UTF-8",
+                 "LC_ALL":"C.UTF-8","LC_MESSAGES":"C","TZ":"UTC",
+                 "TMPDIR":"/synthetic-tmp","TEMP":"/synthetic-temp","SYSTEMROOT":"/synthetic-system"}
+        # None of these names is rejected by the existing CONTROL top-level
+        # check (HOST_ALIASES / GH_TOKEN / GITHUB_TOKEN / pytest overrides).
+        forbidden={"ACTIONS_RUNTIME_TOKEN","AWS_SESSION_TOKEN","IOL_ACCESS_TOKEN",
+                   "PPI_API_SECRET","RC6_PRIOR_DIAGNOSTIC_TOKEN",
+                   "PYTHONPATH","PYTHONHOME","RC6_CI_SDK_SCOPE",
+                   "RC6_CONTROL_HISTORICAL_NODEIDS","EXTERNAL_FIXTURE_PATH"}
+        sentinel="SYNTHETIC_PRIVATE_ENV_FIXTURE"
+        combined={**allowed,**{key:sentinel for key in forbidden}}
+        # The caller-supplied selector must be discarded, then replaced by the
+        # exact reviewed selector in collection only.
+        blocked=forbidden-{"PYTHONPATH","RC6_CONTROL_HISTORICAL_NODEIDS"}
+        old="tests/test_control.py::test_historical"
+        node="tests/test_control.py::test_current"
+        seen=[]
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);(root/".github").mkdir();(root/".github/control-ci-pytest.ini").write_text("[pytest]\n")
+            def child(argv,**kwargs):
+                actual=kwargs["env"];collect="--collect-only" in argv
+                # Never include fixture values in assertion diagnostics, even
+                # on RED. Compare key sets and boolean predicates only.
+                evidence=(collect,bool(set(actual)&blocked),any(sentinel in v for v in actual.values()),
+                          all(actual.get(k)==v for k,v in allowed.items()),
+                          "--noconftest" in argv and "--rootdir" in argv and str(root/".github/control-ci-pytest.ini") in argv,
+                          actual["PYTHONPATH"]==str(root/("collection" if collect else "execution")),
+                          actual.get("PYTHONDONTWRITEBYTECODE")=="1")
+                if collect:
+                    self.assertIn("scripts.rc6_main_ci_scope",argv)
+                    self.assertTrue(json.loads(actual["RC6_CONTROL_HISTORICAL_NODEIDS"])==[old])
+                    self.assertIn("tests/test_control.py",argv)
+                    record=dict(collected=[old,node],selected=[node],deselected=1,
+                                phases=[],logs=[],collect_errors=0,exit_code=0)
+                else:
+                    self.assertNotIn("RC6_CONTROL_HISTORICAL_NODEIDS",actual)
+                    self.assertNotIn("scripts.rc6_main_ci_scope",argv)
+                    self.assertIn(node,argv)
+                    record=dict(collected=[node],selected=[node],deselected=0,
+                                phases=[[node,p,"passed",False] for p in ("setup","call","teardown")],
+                                logs=[],collect_errors=0,exit_code=0)
+                file=Path(actual["RC6_V3_ROUTE_REPORT"])
+                fd=os.open(file,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                with os.fdopen(fd,"w") as stream:json.dump(record,stream)
+                seen.append(evidence)
+                return subprocess.CompletedProcess(argv,0)
+            with patch.dict(os.environ,combined,clear=True),patch.object(scope,"control_scope_inventory",return_value=(["tests/test_control.py"],[])),patch.object(scope,"historical_workflow_cases",return_value=(old,)),patch.object(DIAG.subprocess,"run",side_effect=child):
+                # Capture only the sanitized static hold code on baseline RED.
+                self.assertEqual(DIAG.collect_control(root,root/"historical",root/"collection",label="current"),[node])
+                receipt=DIAG.execute_legacy(root,"control","a"*40,"b"*40,root/"execution",[node])
+                self.assertEqual(receipt["selected"],[node])
+        self.assertEqual([row[0] for row in seen],[True,False])
+        for collect,forbidden_present,sentinel_present,ordinary,profile,plugin_path,bytecode in seen:
+            with self.subTest(mode="collection" if collect else "execution"):
+                self.assertFalse(forbidden_present)
+                self.assertFalse(sentinel_present)
+                self.assertTrue(ordinary and profile and plugin_path and bytecode)
+
+    def test_shared_allowlist_does_not_mutate_input_or_expand_canonical_scope(self):
+        ordinary=("PATH","HOME","LANG","LC_ALL","LC_MESSAGES","TZ","TMPDIR","TMP","TEMP","SYSTEMROOT")
+        original={k:"fixture" for k in (*ordinary,"GITHUB_ACTIONS","PYTHONPATH","ACTIONS_RUNTIME_TOKEN","PYTEST_ADDOPTS","RC6_CONTROL_HISTORICAL_NODEIDS")}
+        baseline=original.copy()
+        filtered=s.control_child_environment(original)
+        self.assertEqual(set(filtered),set(ordinary))
+        self.assertEqual(original,baseline)

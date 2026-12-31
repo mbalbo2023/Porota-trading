@@ -4831,7 +4831,7 @@
     "new_files_sha256": {
       "scripts/rc6_ancestor_boundary_catalog_custody_v3.py": "48743282c2ee515970f57853840d7cfde7cfbe3aebf574b9712c24a68d4509e0",
       "scripts/rc6_ancestor_boundary_ci_constants_v3.py": "647f01c8638fe938b6fad7397a5348fdd1a3257e09b20667aa183c21d320a1ea",
-      "scripts/rc6_ancestor_boundary_ci_selector_v3.py": "821a70cec68671ea1599ec078704f54beba8c9d1a5876400b665abe47de4e5c4",
+      "scripts/rc6_ancestor_boundary_ci_selector_v3.py": "f183385a007c78ec454194ee4fd17fe9be9e00b7f878ed155d9f622499b98835",
       "scripts/rc6_ancestor_boundary_ci_witness_receipt_v3.py": "c25a69830df199d8318d3cc35f2d590a43ba1501286dd9f01eb6beec810a4f83",
       "scripts/rc6_ancestor_boundary_ci_workflow_contract_v3.py": "0fc8875e8840ac7543348f22867366171c97896de34f3781d794811b310a83c7",
       "scripts/rc6_ancestor_boundary_declaration_quorum_v3.py": "00e1c8696881a3de95214dcf6f201960a0ef92d938474a47fc1d79530633ceb5",
@@ -4839,9 +4839,9 @@
       "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py": "1b853a2eca01adfd6e8dd2afa617bef116140a4f2e135cd55a0ecd4f8ecee015",
       "scripts/rc6_ancestor_boundary_node_routes_v3.py": "d709f48e25bcb1d085c32dac97a9d162031c661f7ff47474477aff0c2e3e562f",
       "scripts/rc6_ancestor_boundary_prior_receipt_job_v3.py": "0aee876c3d2cd8babebfa081e19515d8311402562c1a2c62a0d8001b818be175",
-      "scripts/rc6_ancestor_boundary_route_diagnostic_v3.py": "6c0655dfd4364a51b9f232d88c392e812351241a7dec924165f2ac3dae71eb8d",
+      "scripts/rc6_ancestor_boundary_route_diagnostic_v3.py": "aab949d7f052261ca9e1cf91c4ffe7881a622fdcf12463c954199d01779f813d",
       "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py": "0859e01780ea4fd70c8ca75659e72440e0ce720f0149e365b4cddad8d70b079a",
-      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "9141f05c45f3f781ba3ee5deee90f1bcc18c2842b4c842b8d38c671cb4947ed2"
+      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "69f20a3408464745811ff33e6a75bdadf9c47565b8c29bbf75592d4dcaf0b55d"
     },
     "observation_authority": false,
     "previous_custody_revision_sha256": "b33196e5fd266cbc0334bc41e57c2f1c8846530a726b81427edfd83f15602ccd",

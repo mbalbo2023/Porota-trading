@@ -294,7 +294,11 @@ class Ledger:
             changed=self.db.execute("UPDATE attempts SET terminal=?,terminal_sha=? WHERE seq=? AND terminal IS NULL AND terminal_sha IS NULL AND start_sha=?",
                                   (*_encode(value),attempt["sequence"],attempt["attempt_start_sha"]))
             if changed.rowcount!=1:raise ValueError("PAPER_PLANNED_TERMINAL_CONFLICT")
-        return _lookup(self.db,self.meta,attempt["sequence"])
+            # Validate the stored transition and chain inside the transaction;
+            # a rejected terminal must leave the original STARTED marker intact.
+            verified=_lookup(self.db,self.meta,attempt["sequence"])
+            if verified["state"]!=state:raise ValueError("PAPER_PLANNED_TERMINAL_CONFLICT")
+        return verified
 
     def _last(self):
         row=self.db.execute("SELECT seq,start,start_sha,terminal,terminal_sha FROM attempts ORDER BY seq DESC LIMIT 1").fetchone()

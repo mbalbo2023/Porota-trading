@@ -335,8 +335,9 @@ def collect_product(root,source,tree,temp,*,label):
 def collect_control(root,historical_main,temp,*,label):
     from scripts import rc6_main_ci_scope as scope
     paths,_=component('CONTROL_SCOPE_INVENTORY',scope.control_scope_inventory,root,historical_main);moved=component('CONTROL_SCOPE_WORKFLOW',scope.historical_workflow_cases,root,historical_main,paths)
-    config=root/'.github/control-ci-pytest.ini';env=dict(os.environ)
-    env.pop('RC6_CONTROL_HISTORICAL_NODEIDS',None);env['RC6_CONTROL_HISTORICAL_NODEIDS']=json.dumps(list(moved))
+    config=root/'.github/control-ci-pytest.ini';env=selector.control_child_environment(os.environ)
+    # Inject only the exact previously reviewed selector, never a caller value.
+    env['RC6_CONTROL_HISTORICAL_NODEIDS']=json.dumps(list(moved))
     args=['-p','no:cacheprovider','-q','--collect-only','--rootdir',str(root),'-c',str(config),'--noconftest','-p','scripts.rc6_main_ci_scope',*paths]
     report=plugin_run(root,args,env,temp,collect_only=True)
     before,after=(component('CONTROL_NODE_ACCOUNTING',routes.parent_ids,report[k],route='control') for k in ('collected','selected'))
@@ -358,7 +359,7 @@ def execute_legacy(root,route,source,tree,temp,nodes):
         identity=shards._validate_manifest(private_json(temp/'identity.json'))
         need(identity['source_sha']==source and identity['source_tree_sha']==tree and routes.ids(identity['nodeids'])==routes.ids(nodes),'PRODUCT_EXECUTION_IDENTITY')
         return result
-    env=dict(os.environ);env.pop('RC6_CONTROL_HISTORICAL_NODEIDS',None)
+    env=selector.control_child_environment(os.environ)
     return plugin_run(root,['-p','no:cacheprovider','-q','--rootdir',str(root),'-c',str(root/'.github/control-ci-pytest.ini'),'--noconftest',*nodes],env,temp)
 
 
