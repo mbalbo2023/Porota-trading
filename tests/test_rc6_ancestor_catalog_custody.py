@@ -32,10 +32,10 @@ def test_current_catalog_custody_exact_and_non_authorizing():
     assert all(row[k] is False for k in c.FALSE_FIELDS)
     with pytest.raises(c.Hold):
         c.catalog_extensions(ROOT, m, yaml_load=guard._yaml, **validation())
-    assert guard.provisioner_custody.catalog_extensions(ROOT, m, yaml_load=guard._yaml,
-        **guard._provisioner_custody_validation(managed=True)) == (
+    assert guard.pre_repair_catalog_custody.catalog_extensions(ROOT, m, yaml_load=guard._yaml,
+        **guard._pre_repair_custody_validation(managed=True)) == (
         {c.a386.first.FILENAME, c.a386.v2.FILENAME}, {c.a386.broad.FILENAME})
-    assert guard.verify(ROOT)["catalog_size"] == 20
+    assert guard.verify(ROOT)["catalog_size"] == 21
 
 
 @pytest.mark.parametrize("defect", ["old_digest", "actor", "stage", "wrong_predecessor",
@@ -88,12 +88,16 @@ def test_all_current_and_predecessor_bytes_are_checked(tmp_path):
         m, **guard._provisioner_custody_validation(managed=True))
     paths = guard.provisioner_custody.effective_pins(prior, current)
     paths.update(current["new_files_sha256"])
+    latest, prior = guard.pre_repair_catalog_custody.validate_row(
+        m, **guard._pre_repair_custody_validation(managed=True))
+    paths = guard.pre_repair_catalog_custody.effective_pins(prior, latest)
+    paths.update(latest["new_files_sha256"])
     for name in paths:
         destination = tmp_path/name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT/name, destination)
-    check = lambda: guard.provisioner_custody.catalog_extensions(
-        tmp_path, m, yaml_load=guard._yaml, **guard._provisioner_custody_validation(managed=True))
+    check = lambda: guard.pre_repair_catalog_custody.catalog_extensions(
+        tmp_path, m, yaml_load=guard._yaml, **guard._pre_repair_custody_validation(managed=True))
     check()
     for name in sorted(c.TRANSITION | c.NEW_PINS | {c.a386.first.WORKFLOW, c.a386.v2.WORKFLOW, c.a386.broad.WORKFLOW}):
         path = tmp_path/name

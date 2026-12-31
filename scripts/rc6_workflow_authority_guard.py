@@ -455,6 +455,16 @@ ANCESTOR_CATALOG_CUSTODY_REVISION_SHA256 = "cdaac9cd79cbdbd56eaf6c29b06a3172945a
 from scripts import rc6_provisioner_source_custody as provisioner_custody
 PROVISIONER_CUSTODY_REVISION = provisioner_custody.REVISION
 PROVISIONER_CUSTODY_REVISION_SHA256 = "beb881ab79bf992a00d3333db10a7afe496416d9c066082c92d42ef60c8856c3"
+from scripts import rc6_ancestor_pre_repair_authority as pre_repair_authority
+PRE_REPAIR_AUTHORITY_REVISION = pre_repair_authority.REVISION
+PRE_REPAIR_AUTHORITY_REVISION_SHA256 = "c8aa100a428f0618f42c8b1374e05bd516fd24917678c66e83cfdcdacf8c05b3"
+from scripts import rc6_pre_repair_catalog_custody as pre_repair_custody
+PRE_REPAIR_CUSTODY_REVISION = pre_repair_custody.REVISION
+PRE_REPAIR_CUSTODY_REVISION_SHA256 = "d2e8809ec53fcbe154d373b2091cea6bc5a228d7d85f64972593cfd21e70b508"
+ancestor_pre_repair_authority=pre_repair_authority
+ANCESTOR_PRE_REPAIR_REVISION=PRE_REPAIR_AUTHORITY_REVISION
+ANCESTOR_PRE_REPAIR_REVISION_SHA256=PRE_REPAIR_AUTHORITY_REVISION_SHA256
+pre_repair_catalog_custody=pre_repair_custody
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)
@@ -466,6 +476,8 @@ SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(ancestor_metadata_authority.NEW_PATHS)
     | set(ancestor_catalog_custody.NEW_PINS)
     | set(provisioner_custody.FIXTURE_FILES)
+    | set(pre_repair_authority.NEW_PATHS)
+    | set(pre_repair_custody.NEW_PINS)
     | {fci_namespace_authority_v2.PLAN}))
 
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
@@ -1552,6 +1564,13 @@ def _provisioner_custody_validation(*,managed,ancestor_validation=None):
                 managed_stage=managed)
 
 
+def _pre_repair_custody_validation(*,managed,provisioner_validation=None):
+    return dict(expected_revision_sha256=PRE_REPAIR_CUSTODY_REVISION_SHA256,
+                provisioner_validation=provisioner_validation if provisioner_validation is not None else _provisioner_custody_validation(managed=managed),
+                expected_actor_revision_sha256=PRE_REPAIR_AUTHORITY_REVISION_SHA256,
+                managed_stage=managed)
+
+
 def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
     row=_fci_namespace_v2_row(manifest,managed=managed)
     if row is None:return pins
@@ -1572,6 +1591,9 @@ def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
             provisioner, _ = provisioner_custody.validate_row(
                 manifest, **_provisioner_custody_validation(managed=managed))
             pins = provisioner_custody.effective_pins(pins, provisioner)
+        if PRE_REPAIR_CUSTODY_REVISION in manifest:
+            successor, _ = pre_repair_custody.validate_row(manifest, **_pre_repair_custody_validation(managed=managed))
+            pins = pre_repair_custody.effective_pins(pins, successor)
         return pins
     except (ValueError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
@@ -2195,7 +2217,15 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
     preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed)
     require((ANCESTOR_METADATA_REVISION in manifest) == (ANCESTOR_CATALOG_CUSTODY_REVISION in manifest),
             "WORKFLOW_AUTHORITY_ANCESTOR_CATALOG_CUSTODY_PAIR")
-    if PROVISIONER_CUSTODY_REVISION in manifest:
+    require((PRE_REPAIR_AUTHORITY_REVISION in manifest) == (PRE_REPAIR_CUSTODY_REVISION in manifest),
+            "WORKFLOW_AUTHORITY_PRE_REPAIR_CUSTODY_PAIR")
+    if PRE_REPAIR_CUSTODY_REVISION in manifest:
+        try:
+            fci_names, broad_names = pre_repair_custody.catalog_extensions(
+                root, manifest, yaml_load=_yaml, **_pre_repair_custody_validation(managed=managed))
+        except (ValueError,OSError,TypeError,KeyError):
+            raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PRE_REPAIR_CUSTODY_DENIED") from None
+    elif PROVISIONER_CUSTODY_REVISION in manifest:
         try:
             fci_names, broad_names = provisioner_custody.catalog_extensions(
                 root, manifest, yaml_load=_yaml, **_provisioner_custody_validation(managed=managed))
@@ -2253,7 +2283,14 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             managed_stage=managed,yaml_load=_yaml)
     except (ValueError,OSError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_ANCESTOR_METADATA_DENIED") from None
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names | broad_names | promote6_names | ancestor_names,
+    try:
+        pre_repair_names=pre_repair_authority.catalog_extension(
+            root,manifest,expected_revision_sha256=PRE_REPAIR_AUTHORITY_REVISION_SHA256,
+            expected_previous_revision_sha256=ANCESTOR_METADATA_REVISION_SHA256,
+            managed_stage=managed,yaml_load=_yaml)
+    except (ValueError,OSError,TypeError,KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PRE_REPAIR_ACTOR_DENIED") from None
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names | broad_names | promote6_names | ancestor_names | pre_repair_names,
             "CATALOG_EXACT_MISMATCH")
     _attested_key_workflow_contract(root)
     attested_pins = dict(attested["files_sha256"])

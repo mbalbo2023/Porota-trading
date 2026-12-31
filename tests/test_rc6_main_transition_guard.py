@@ -764,6 +764,14 @@ class SourceBridgeControlTests(unittest.TestCase):
                 self.assertIn(authority.ancestor_metadata_authority.WORKFLOW, paths)
             else:
                 self.assertNotIn(".github/workflows/rc6-ancestor-metadata-diagnostic.yml", paths)
+            pre_repair = authority.ANCESTOR_PRE_REPAIR_REVISION in manifest
+            if pre_repair:
+                self.assertTrue(managed and ancestor and promote6 and broad and fci_v2 and fci)
+                self.assertEqual(authority.ancestor_pre_repair_authority.FILENAME, "rc6-ancestor-pre-repair-proof.yml")
+                diagnostic.add(authority.ancestor_pre_repair_authority.FILENAME)
+                self.assertIn(authority.ancestor_pre_repair_authority.WORKFLOW, paths)
+            else:
+                self.assertNotIn(".github/workflows/rc6-ancestor-pre-repair-proof.yml", paths)
             self.assertEqual(receipt["catalog_size"], 15 + len(diagnostic))
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)
