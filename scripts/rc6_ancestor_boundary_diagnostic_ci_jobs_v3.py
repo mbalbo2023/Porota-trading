@@ -1,6 +1,6 @@
 """Exact additive CI job proposal. Never edits or activates existing CI jobs."""
 from copy import deepcopy
-from scripts import rc6_ancestor_boundary_ci_selector_v3 as S
+from scripts import rc6_ancestor_boundary_ci_constants_v3 as S
 from scripts import rc6_ancestor_boundary_contract_v3 as A
 
 PRODUCT='ancestor-boundary-v3-product-route-diagnostic'

@@ -8,6 +8,9 @@ import io
 import zipfile
 import subprocess
 import tempfile
+import os
+import sys
+from unittest.mock import patch
 from scripts import rc6_ancestor_boundary_diagnostic_ci_jobs_v3 as D
 from scripts import rc6_ancestor_boundary_route_diagnostic_v3 as DIAG
 from scripts import rc6_ancestor_boundary_diagnostic_receipt_v3 as DR
@@ -348,6 +351,43 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual((target/'sample.txt').read_text(),'legacy\n')
             self.assertNotEqual(run(fixed,target).returncode,0)
 
+    def test_real_pytest_native_subtests_keep_exact_parent_phases_and_red_logs(self):
+        # Real pinned pytest, not a synthetic dict: makereport fires for each
+        # native unittest subtest. A parent must still have exactly three
+        # phases; non-pass subtest output cannot be discarded.
+        import pytest
+        self.assertEqual(pytest.__version__,"9.1.1")
+        with tempfile.TemporaryDirectory() as td:
+            td=Path(td);root=td/"root";root.mkdir();(root/"tests").mkdir()
+            p=root/"tests/test_subtests.py"
+            for label,body in (("green","self.assertGreater(case,-1)"),
+                               ("red","self.assertEqual(case,0)"),
+                               ("skip","self.skipTest('synthetic skip')")):
+                p.write_text("import unittest\nclass TestNested(unittest.TestCase):\n"
+                    "    def test_nested(self):\n        for case in range(3):\n"
+                    "            with self.subTest(case=case): "+body+"\n")
+                env={**os.environ,"PYTEST_DISABLE_PLUGIN_AUTOLOAD":"1"}
+                env.pop("PYTEST_ADDOPTS",None);env.pop("PYTEST_PLUGINS",None)
+                diag=DIAG.plugin_run(root,["-p","no:cacheprovider","-q","tests/test_subtests.py"],env,td/("d-"+label))
+                self.assertEqual(diag["selected"],diag["collected"])
+                self.assertEqual([r[1] for r in diag["phases"]],["setup","call","teardown"])
+                base="tests/test_subtests.py::TestNested::test_nested"
+                decl={base: {}}
+                result=DIAG.reduce_execution(diag,diag["selected"],decl)
+                self.assertEqual(result["state"],"OBSERVED_ALL_PHASES_PASS" if label=="green" else "OBSERVED_RED")
+                if label=="green":self.assertEqual(diag["logs"],[])
+                else:self.assertTrue(diag["logs"])
+                work=td/("s-"+label);work.mkdir()
+                plugin=work/"private_accounting.py";plugin.write_text(s.PLUGIN)
+                report=work/"report.json";env.update(PYTHONPATH=str(work),RC6_V3_ACCOUNTING_REPORT=str(report))
+                run=subprocess.run([sys.executable,"-B","-m","pytest","-p","no:cacheprovider","-p","private_accounting","-q","tests/test_subtests.py"],
+                    cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+                value=s._private_report(report)
+                self.assertEqual(value["exit_code"],run.returncode)
+                self.assertEqual([r[1] for r in value["phases"]],["setup","call","teardown"])
+                if label=="green":self.assertEqual((value["log_failures"],run.returncode),(0,0))
+                else:self.assertGreater(value["log_failures"],0)
+
     def test_route_and_selector_hold_markers_are_finite_and_red(self):
         secret='example-sensitive-parameter: do not expose'
         def fail(exc):
@@ -368,6 +408,17 @@ class DiagnosticTests(unittest.TestCase):
                          'V3_CI_SELECTOR_HOLD|stage=RUNNER|reason=UNEXPECTED')
         self.assertEqual(s.hold_marker(ValueError(secret)),
                          'V3_CI_SELECTOR_HOLD|stage=RUNNER|reason=UNEXPECTED')
+
+        with self.assertRaises(DIAG.Hold) as component_error:
+            DIAG.component("CONTROL_NODE_ACCOUNTING",fail,RuntimeError(secret))
+        self.assertEqual(DIAG.safe_reason(component_error.exception),"CONTROL_NODE_ACCOUNTING")
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            with patch.object(DIAG.subprocess,"run",return_value=subprocess.CompletedProcess([],4)):
+                with self.assertRaises(DIAG.Hold) as missing:
+                    DIAG.plugin_run(root,["tests"],{},root/"private",collect_only=True)
+            self.assertEqual(DIAG.safe_reason(missing.exception),"REPORT_MISSING_USAGE_RED")
+            self.assertNotIn(secret,DIAG.hold_marker(missing.exception))
 
     def test_additive_ci_jobs_do_not_modify_old_graph(self):
         old=s.project_previous_ci(g._yaml(ROOT/s.WORKFLOW));proposed=D.additive_workflow(old)

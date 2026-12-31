@@ -479,7 +479,7 @@ from scripts import rc6_ancestor_boundary_catalog_custody_v3 as ancestor_boundar
 ANCESTOR_BOUNDARY_V3_REVISION = ancestor_boundary_v3.REVISION
 ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION = ancestor_boundary_v3_custody.REVISION
 ANCESTOR_BOUNDARY_V3_REVISION_SHA256 = "a6d13917932edef1e0709b5717e090a7b80e3b39a19459fd838a6dfa29419fee"
-ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 = "886f40f3c4bc1ce286f49133226dea239dfaef3c43e6efda72a273615b78a083"
+ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 = "9f6f4a6dd8b8eb6ce4cdc95e55d5eeb612490e5c6d29ceefc6a5b404773bb085"
 ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256 = "4ee5e7c4ae408b7ab211e8512424adb0eb6146417e7d55c217fc0a18820be5b2"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
@@ -2696,7 +2696,7 @@ def verify(root=ROOT):
         if has_v3:
             # Reobserve exact new workflow bytes, pinned by independently
             # validated custody row. No manifest-driven path/selectable role.
-            from scripts import rc6_ancestor_boundary_ci_selector_v3 as selector
+            from scripts import rc6_ancestor_boundary_ci_workflow_contract_v3 as selector
             ci_path = ancestor_boundary_v3_custody.CI_WORKFLOW
             ci_raw = ancestor_boundary_v3_custody._source_bytes(root, ci_path, frozenset({ci_path}))
             ci_pin = manifest[ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION]["current_source_sha256"][ci_path]

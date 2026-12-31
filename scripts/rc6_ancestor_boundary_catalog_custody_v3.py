@@ -22,7 +22,8 @@ MODULE = "scripts/rc6_ancestor_boundary_catalog_custody_v3.py"
 SELECTOR_MODULE = "scripts/rc6_ancestor_boundary_ci_selector_v3.py"
 SELECTOR_TEST = "tests/test_rc6_ancestor_boundary_ci_selector_v3.py"
 DECLARATION_MODULE = "scripts/rc6_ancestor_boundary_declaration_quorum_v3.py"
-DIAGNOSTIC_MODULES = frozenset({"scripts/rc6_ancestor_boundary_route_diagnostic_v3.py",
+DIAGNOSTIC_MODULES = frozenset({"scripts/rc6_ancestor_boundary_ci_constants_v3.py",
+    "scripts/rc6_ancestor_boundary_ci_workflow_contract_v3.py","scripts/rc6_ancestor_boundary_route_diagnostic_v3.py",
     "scripts/rc6_ancestor_boundary_node_routes_v3.py", "scripts/rc6_ancestor_boundary_diagnostic_ci_jobs_v3.py",
     "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py"})
 REST_CONSUMER_MODULE = "scripts/rc6_ancestor_boundary_ci_witness_receipt_v3.py"
@@ -216,10 +217,10 @@ def verify_sources(root, manifest, *, yaml_load_bytes, **verification):
         raise
     except Exception:
         raise Hold("ANCESTOR_BOUNDARY_V3_CATALOG_WORKFLOW_PARSE") from None
-    # Local import avoids selector/custody cycle. New CI raw bytes were
+    # Pure source contract has no dependency on selector execution. New CI raw bytes were
     # independently pinned above. Recover exact old raw and full YAML to keep
     # every historical CI guard invariant; the new role is additive only.
-    from scripts import rc6_ancestor_boundary_ci_selector_v3 as selector
+    from scripts import rc6_ancestor_boundary_ci_workflow_contract_v3 as selector
     need(type(ci_raw) is bytes,"CI_RAW_MISSING")
     previous_ci=selector.project_previous_ci_bytes(ci_raw)
     selector.verify_ci_extension(yaml_load_bytes(previous_ci),yaml_load_bytes(ci_raw))

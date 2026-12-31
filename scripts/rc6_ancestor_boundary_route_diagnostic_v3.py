@@ -78,12 +78,21 @@ _PUBLIC_REASONS=frozenset((
     'SOURCE_DRIFT',
     'UNEXPECTED_CONFTEST',
     'UNEXPLAINED_EXIT',
+    'REPORT_SETUP','REPORT_PROCESS','REPORT_MISSING_TEST_RED','REPORT_MISSING_COLLECTION_RED',
+    'REPORT_MISSING_INTERNAL_RED','REPORT_MISSING_USAGE_RED','REPORT_MISSING_NO_TESTS',
+    'REPORT_MISSING_UNKNOWN','REPORT_READ','CONTROL_SCOPE_INVENTORY','CONTROL_SCOPE_WORKFLOW',
+    'CONTROL_NODE_ACCOUNTING','PRODUCT_CHECKOUT','PRODUCT_SCOPE_ENV','PRODUCT_SCOPE_RECEIPT',
+    'PRODUCT_IDENTITY_REPORT','PRODUCT_NODE_ACCOUNTING','PRODUCT_RETIREMENT_READ','PRODUCT_PARTITION',
+    'PRODUCT_TEST_ARGS',
 ))
 _PUBLIC_FOREIGN=frozenset(('CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED',
     'CI_CONTROL_HISTORICAL_GIT_UNVERIFIED','CI_CONTROL_HISTORICAL_WRONG_SOURCE',
     'CI_CONTROL_HISTORICAL_SOURCE_UNVERIFIED','CI_CONTROL_CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED',
     'CI_CONTROL_HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED','CI_CONTROL_HISTORICAL_NODE_COLLECTION_UNVERIFIED',
-    'V3_CI_SELECTOR_GIT_UNVERIFIED','V3_CI_SELECTOR_CHECKOUT_DIR','V3_CI_SELECTOR_CHECKOUT_DIRTY'))
+    'V3_CI_SELECTOR_GIT_UNVERIFIED','V3_CI_SELECTOR_CHECKOUT_DIR','V3_CI_SELECTOR_CHECKOUT_DIRTY',
+    'V3_NODE_ROUTE_NODE_LIST','SDK_SCOPE_RECEIPT_MISSING','SDK_SCOPE_RECEIPT_INVALID',
+    'SDK_SCOPE_PROVIDER_CREDENTIAL','SDK_SCOPE_INVALID','SOURCE_CHECKOUT_DIRTY',
+    'SOURCE_REVISION_MISMATCH','TEST_POLICY_INVALID'))
 _PUBLIC_STAGES=frozenset(('PRODUCT_PREFLIGHT','LEGACY_NATIVE','PROFILE_CHECK','CHECKOUT_CHECK',
     'SOURCE_PINS','SOURCE_AUTHORITY','CURRENT_COLLECTION','IMMUTABLE_COLLECTION',
     'CURRENT_EXECUTION','IMMUTABLE_EXECUTION','EXECUTION_SUMMARY','FINAL_CUSTODY'))
@@ -117,8 +126,18 @@ def phase(stage,fn,*args,**kwargs):
     # admissible receipts, and every phase still fails closed.
     try:return fn(*args,**kwargs)
     except StageHold:raise
-    except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError,AttributeError) as exc:
+    except Exception as exc:
         raise StageHold(stage,safe_reason(exc)) from None
+
+def component(code,fn,*args,**kwargs):
+    # Diagnose location without disclosing arbitrary stderr, paths or test
+    # parameters. Foreign fixed codes are matched to a finite vocabulary;
+    # unknown failures map only to their static component.
+    try:return fn(*args,**kwargs)
+    except Hold:raise
+    except Exception:
+        raise Hold(_REASON_PREFIX+code) from None
+
 
 def need(ok,reason):
     if not ok:raise Hold('V3_ROUTE_DIAGNOSTIC_'+reason)
@@ -214,7 +233,9 @@ def reduce_execution(report,expected,declared):
 
 
 PLUGIN=r'''
-import os,json,pytest
+import os,json
+from _pytest.reports import TestReport
+from _pytest.subtests import SubtestReport
 C=[];S=[];P=[];L=[];D=0;E=0
 
 def pytest_itemcollected(item): C.append(item.nodeid)
@@ -224,10 +245,14 @@ def pytest_deselected(items):
 def pytest_collectreport(report):
     global E
     if report.failed or report.skipped:E+=1
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item,call):
-    outcome=yield;r=outcome.get_result();P.append([item.nodeid,r.when,r.outcome,hasattr(r,'wasxfail')])
 def pytest_runtest_logreport(report):
+    # Native pytest 9.1 subtests also trigger makereport. Count the exact
+    # parent TestReport here, preserving all nonpass subtest log evidence.
+    global E
+    if type(report) is TestReport:
+        P.append([report.nodeid,report.when,report.outcome,hasattr(report,'wasxfail')])
+    elif type(report) is not SubtestReport:
+        E+=1
     if report.outcome!='passed' or hasattr(report,'wasxfail'):L.append([report.nodeid,report.when,report.outcome,hasattr(report,'wasxfail')])
 def pytest_sessionfinish(session,exitstatus):
     raw=json.dumps(dict(collected=C,selected=S,phases=P,deselected=D,collect_errors=E,logs=L,exit_code=int(exitstatus)),sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
@@ -238,13 +263,20 @@ def pytest_sessionfinish(session,exitstatus):
 
 
 def plugin_run(root,argv,env,temp,*,collect_only=False):
-    temp.mkdir(mode=0o700);plugin=temp/'rc6_v3_route_plugin.py';plugin.write_text(PLUGIN);plugin.chmod(0o600)
+    def prepare():
+        temp.mkdir(mode=0o700);plugin=temp/'rc6_v3_route_plugin.py';plugin.write_text(PLUGIN);plugin.chmod(0o600)
+    component('REPORT_SETUP',prepare)
     report=temp/'accounting.json';env=dict(env)
     env['PYTHONPATH']=os.pathsep.join(x for x in (env.get('PYTHONPATH'),str(temp)) if x)
     env['RC6_V3_ROUTE_REPORT']=str(report);env['PYTHONDONTWRITEBYTECODE']='1'
-    result=subprocess.run([sys.executable,'-B','-m','pytest','-p','rc6_v3_route_plugin',*argv],cwd=root,env=env,
+    result=component('REPORT_PROCESS',subprocess.run,[sys.executable,'-B','-m','pytest','-p','rc6_v3_route_plugin',*argv],cwd=root,env=env,
         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=900,check=False)
-    private=private_json(report);need(type(private.get('exit_code')) is int and private['exit_code']==result.returncode,'PROCESS_EXIT')
+    if not report.is_file() and not report.is_symlink():
+        code={1:'REPORT_MISSING_TEST_RED',2:'REPORT_MISSING_COLLECTION_RED',
+            3:'REPORT_MISSING_INTERNAL_RED',4:'REPORT_MISSING_USAGE_RED',
+            5:'REPORT_MISSING_NO_TESTS'}.get(result.returncode,'REPORT_MISSING_UNKNOWN')
+        raise Hold(_REASON_PREFIX+code)
+    private=component('REPORT_READ',private_json,report);need(type(private.get('exit_code')) is int and private['exit_code']==result.returncode,'PROCESS_EXIT')
     if collect_only:need(result.returncode==0 and private.get('phases')==private.get('logs')==[] and private.get('collect_errors')==0,'COLLECT_RED')
     return private
 
@@ -260,30 +292,30 @@ def collect_product(root,source,tree,temp):
     from scripts import rc6_ci_parallel_runner as runner
     from scripts import rc6_ci_sdk_partition as sdk
     from scripts import rc6_dual_suite_plan as dual
-    runner._verify_checkout(root,source,tree);temp.mkdir(mode=0o700)
+    component('PRODUCT_CHECKOUT',runner._verify_checkout,root,source,tree);component('REPORT_SETUP',temp.mkdir,mode=0o700)
     target=temp/'identity.json';env=product_env(root,source,tree)
     env['RC6_CI_MANIFEST_PATH']=str(target);scope=temp/'sdk.json'
-    env=sdk.scope_environment(env,root,'ARCHIVE_DISCOVERY',scope)
-    result=plugin_run(root,['-p','scripts.rc6_ci_pytest_identity','-p','no:cacheprovider','--collect-only','-q',*runner._test_args(root)],env,temp/'private',collect_only=True)
-    sdk.verify_scope_receipt(scope,'ARCHIVE_DISCOVERY')
-    observed=runner.shards._validate_manifest(private_json(target))
+    env=component('PRODUCT_SCOPE_ENV',sdk.scope_environment,env,root,'ARCHIVE_DISCOVERY',scope)
+    result=plugin_run(root,['-p','scripts.rc6_ci_pytest_identity','-p','no:cacheprovider','--collect-only','-q',*component('PRODUCT_TEST_ARGS',runner._test_args,root)],env,temp/'private',collect_only=True)
+    component('PRODUCT_SCOPE_RECEIPT',sdk.verify_scope_receipt,scope,'ARCHIVE_DISCOVERY')
+    observed=component('PRODUCT_IDENTITY_REPORT',runner.shards._validate_manifest,component('PRODUCT_IDENTITY_REPORT',private_json,target))
     need(observed['source_sha']==source and observed['source_tree_sha']==tree
-         and routes.ids(result['collected'])==routes.ids(result['selected'])==routes.ids(observed['nodeids']) and result['deselected']==0,'PRODUCT_IDENTITY')
-    retired=dual.source_engineering_retired(root);all_bases={n.split('[',1)[0] for n in observed['nodeids']}
+         and component('PRODUCT_NODE_ACCOUNTING',routes.ids,result['collected'])==component('PRODUCT_NODE_ACCOUNTING',routes.ids,result['selected'])==component('PRODUCT_NODE_ACCOUNTING',routes.ids,observed['nodeids']) and result['deselected']==0,'PRODUCT_IDENTITY')
+    retired=component('PRODUCT_RETIREMENT_READ',dual.source_engineering_retired,root);all_bases={n.split('[',1)[0] for n in observed['nodeids']}
     need(set(retired)<=all_bases,'PRODUCT_RETIREMENT')
     selected=[n for n in observed['nodeids'] if n.split('[',1)[0] not in set(retired)]
-    active,archive,_=sdk.policy_partition(root,observed['nodeids'],selected)
+    active,archive,_=component('PRODUCT_PARTITION',sdk.policy_partition,root,observed['nodeids'],selected)
     return selected,set(active),set(archive),retired
 
 
 def collect_control(root,historical_main,temp):
     from scripts import rc6_main_ci_scope as scope
-    paths,_=scope.control_scope_inventory(root,historical_main);moved=scope.historical_workflow_cases(root,historical_main,paths)
+    paths,_=component('CONTROL_SCOPE_INVENTORY',scope.control_scope_inventory,root,historical_main);moved=component('CONTROL_SCOPE_WORKFLOW',scope.historical_workflow_cases,root,historical_main,paths)
     config=root/'.github/control-ci-pytest.ini';env=dict(os.environ)
     env.pop('RC6_CONTROL_HISTORICAL_NODEIDS',None);env['RC6_CONTROL_HISTORICAL_NODEIDS']=json.dumps(list(moved))
     args=['-p','no:cacheprovider','-q','--collect-only','--rootdir',str(root),'-c',str(config),'--noconftest','-p','scripts.rc6_main_ci_scope',*paths]
     report=plugin_run(root,args,env,temp,collect_only=True)
-    before,after=routes.ids(report['collected']),routes.ids(report['selected'])
+    before,after=(component('CONTROL_NODE_ACCOUNTING',routes.ids,report[k]) for k in ('collected','selected'))
     need(before-after==set(moved) and report['deselected']==len(moved),'CONTROL_PRIOR_PARTITION')
     return report['selected']
 
@@ -392,7 +424,7 @@ def main():
     try:
         value=run_diagnostic(a.profile,current=Path.cwd(),immutable=a.immutable,historical_main=a.historical_main,source=a.source,tree=a.tree,workflow_sha=a.workflow_sha,event=a.event,job=a.job,run_id=a.run_id,attempt=a.attempt)
         raw=selector.canonical(value);need(0<len(raw)<=2*1024*1024,'OUTPUT_BOUND');sys.stdout.write(raw.decode('ascii')+'\n')
-    except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError,AttributeError) as exc:
+    except Exception as exc:
         print(hold_marker(exc),file=sys.stderr);return 2
     return 0
 

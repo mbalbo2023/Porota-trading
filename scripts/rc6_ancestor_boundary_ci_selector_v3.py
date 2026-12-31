@@ -22,35 +22,26 @@ from scripts import rc6_ancestor_boundary_contract_v3 as actor
 from scripts import rc6_ancestor_boundary_catalog_custody_v3 as catalog
 from scripts import rc6_ancestor_boundary_declaration_quorum_v3 as declarations
 
-MODULE = "scripts/rc6_ancestor_boundary_ci_selector_v3.py"
-TEST = "tests/test_rc6_ancestor_boundary_ci_selector_v3.py"
-JOB = "ancestor-boundary-v3-selector"
-WORKFLOW = ".github/workflows/ci.yml"
-CURRENT_DIR = ".rc6-v3-current-control"
-HISTORICAL_DIR = ".rc6-v3-immutable-v2"
-WITNESS_FILE = "rc6-ancestor-boundary-v3-ci-witness.json"
-PREVIOUS_CI_SHA256 = "8176feff02f4c85076c384b8b42b093d06a69155644cfbcf952c674f30e807f2"
-PREVIOUS_CI_SEMANTIC_SHA256 = "9ad341349c318b19934133eee230222301a9284a90b94ab162a66be9c5598c94"
+from scripts.rc6_ancestor_boundary_ci_constants_v3 import (
+    MODULE, TEST, JOB, WORKFLOW, CURRENT_DIR, HISTORICAL_DIR, WITNESS_FILE,
+    PREVIOUS_CI_SHA256, PREVIOUS_CI_SEMANTIC_SHA256, CHECKOUT, SETUP, UPLOAD,
+    REFERENCE, FALSE_FIELDS, Hold, need, canonical, digest,
+)
+from scripts.rc6_ancestor_boundary_ci_workflow_contract_v3 import (
+    workflow_job, extend_ci_workflow, project_previous_ci_bytes,
+    project_previous_ci, verify_ci_extension,
+)
 CURRENT_PATHS = tuple(sorted(catalog.CURRENT_V3_TEST_PATHS | {TEST}))
 HISTORICAL_PATHS = tuple(sorted(catalog.LEGACY_V2_TEST_PATHS))
-CHECKOUT = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
-SETUP = "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065"
-UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
-REFERENCE = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
 SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 BRANCH = re.compile(r"[A-Za-z0-9_./-]{1,200}\Z")
 MODULE_RE = re.compile(r"tests/test_[A-Za-z0-9_]+[.]py\Z")
 MAX_REPORT = 8 * 1024 * 1024
 MAX_NODES = 10000
-FALSE_FIELDS = ("automatic_go", "runtime_authority", "artifact_admission", "release_authority",
-                "selector_admission", "skip_authority", "delegation_authority")
 HOST_ALIASES = ("DO_HOST","DO_USER","DO_SSH_KEY","DO_KNOWN_HOSTS","RC6_PRODUCTION_HOST",
                 "RC6_PRODUCTION_USER","RC6_PRODUCTION_SSH_KEY","RC6_PRODUCTION_KNOWN_HOSTS",
                 "RC6_EXPECTED_DO_ID","RC6_EXPECTED_DO_REGION","RC6_PRODUCTION_EXPECTED_DO_ID",
                 "RC6_PRODUCTION_EXPECTED_DO_REGION")
-
-class Hold(ValueError):
-    pass
 
 # No arbitrary exception text, traceback, report body, nodeid, path or
 # credentials. Partition markers are finite labels only, never receipts.
@@ -146,12 +137,6 @@ def hold_marker(exc):
             return marker+"|stage=PARTITION|"+"|".join(role+"="+reason for role,reason in pairs)
     return marker+"|stage=RUNNER|reason="+safe_reason(exc)
 
-def need(ok, reason):
-    if not ok:
-        raise Hold("V3_CI_SELECTOR_" + reason)
-
-def canonical(value): return actor.canonical(value)
-def digest(value): return actor.digest_row(value)
 def positive(value): return type(value) is int and 0 < value < 2**63
 def sha(value): return type(value) is str and SHA40.fullmatch(value) and value != "0"*40
 
@@ -295,108 +280,15 @@ def verify_witness(value, *, expected, manifest, verification, sources):
     return {"state":"WITNESS_PINNED_DECLARATIONS_MATCH_ONLY","runtime":"NO_VERIFICADO",**dict.fromkeys(FALSE_FIELDS,False)}
 
 
-def workflow_job():
-    e=lambda x:"${{ "+x+" }}"
-    checkout=lambda ref,path:{"name":"Checkout exact "+path,"uses":CHECKOUT,"timeout-minutes":5,
-        "with":{"ref":ref,"path":path,"fetch-depth":1,"persist-credentials":False}}
-    return {"name":"V3 exact immutable V2 and current selector witness (source only)","needs":"infrastructure",
-        "runs-on":"ubuntu-24.04","timeout-minutes":35,"permissions":{"contents":"read"},
-        "env":{"EXPECTED_CANDIDATE_SHA":REFERENCE,"PYTHONDONTWRITEBYTECODE":"1"},
-        "outputs":{"source_sha":e("steps.witness.outputs.source_sha"),"source_tree":e("steps.witness.outputs.source_tree"),
-                   "witness_sha256":e("steps.witness.outputs.witness_sha256"),"artifact_id":e("steps.archive.outputs.artifact-id"),
-                   "artifact_digest":e("steps.archive.outputs.artifact-digest")},
-        "steps":[checkout(e("env.EXPECTED_CANDIDATE_SHA"),CURRENT_DIR),checkout(actor.BASE_SOURCE,HISTORICAL_DIR),
-            {"name":"Select reviewed Python","uses":SETUP,"timeout-minutes":3,"with":{"python-version":"3.12.16"}},
-            {"name":"Install pinned control dependencies","working-directory":CURRENT_DIR,"shell":"bash","timeout-minutes":4,
-             "run":"set -Eeuo pipefail\npython3 -B -m scripts.rc6_main_ci_scope validate-control-deps\npython3 -m pip install --disable-pip-version-check -r .github/requirements-control-ci.txt\n"},
-            {"name":"Run both exact source fixture partitions","working-directory":CURRENT_DIR,"shell":"bash","timeout-minutes":20,
-             "id":"witness","run":"set -Eeuo pipefail\npython3 -B -m scripts.rc6_ancestor_boundary_ci_selector_v3\n"},
-            {"name":"Preserve sanitized non-authorizing selector witness","uses":UPLOAD,"timeout-minutes":3,"id":"archive",
-             "with":{"name":"rc6-ancestor-boundary-v3-ci-witness-"+e("github.run_id")+"-"+e("github.run_attempt"),
-                     "path":e("runner.temp")+"/"+WITNESS_FILE,"if-no-files-found":"error","retention-days":7,"overwrite":False}}]}
-
-
-def extend_ci_workflow(base):
-    """Only additive witness + aggregate gate; no old job or product selector removal."""
-    need(type(base) is dict and digest(base)==PREVIOUS_CI_SEMANTIC_SHA256,"PREVIOUS_CI_PIN")
-    new=deepcopy(base); jobs=new["jobs"]; need(JOB not in jobs,"JOB_EXISTS")
-    jobs[JOB]=workflow_job()
-    from scripts import rc6_ancestor_boundary_diagnostic_ci_jobs_v3 as diagnostics
-    need(not diagnostics.JOB_KEYS & set(jobs),"DIAGNOSTIC_JOB_EXISTS")
-    jobs.update(diagnostics.diagnostic_jobs(base))
-    app=jobs["application"]
-    app["needs"].append(JOB)
-    step=app["steps"][0]; step["env"].update({"V3_SELECTOR_RESULT":"${{ needs['"+JOB+"'].result }}",
-        "V3_SELECTOR_SHA":"${{ needs['"+JOB+"'].outputs.source_sha }}",
-        "V3_SELECTOR_TREE":"${{ needs['"+JOB+"'].outputs.source_tree }}",
-        "V3_SELECTOR_WITNESS_SHA256":"${{ needs['"+JOB+"'].outputs.witness_sha256 }}",
-        "V3_SELECTOR_ARTIFACT_ID":"${{ needs['"+JOB+"'].outputs.artifact_id }}",
-        "V3_SELECTOR_ARTIFACT_DIGEST":"${{ needs['"+JOB+"'].outputs.artifact_digest }}"})
-    marker='echo \'SOURCE_REGRESSION_QUORUM=GREEN|release=NO_VERIFICADO|runtime=NO_VERIFICADO\''
-    addition=('test "$V3_SELECTOR_RESULT" = success\n'
-        'test "$V3_SELECTOR_SHA" = "$EXPECTED_SHA"\n'
-        'test "$V3_SELECTOR_TREE" = "$PRODUCT_TREE"\n'
-        '[[ "$V3_SELECTOR_WITNESS_SHA256" =~ ^[0-9a-f]{64}$ ]]\n'
-        '[[ "$V3_SELECTOR_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]\n'
-        '[[ "$V3_SELECTOR_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]\n')
-    need(step["run"].count(marker)==1,"AGGREGATE_MARKER")
-    step["run"]=step["run"].replace(marker,addition+marker)
-    return new
-
-
-def project_previous_ci_bytes(raw):
-    """Reconstruct old raw workflow EXACTLY by removing only fixed additive spans."""
-    need(type(raw) is bytes and 0<len(raw)<=2*1024*1024,"CI_RAW_BOUND")
-    try:
-        text=raw.decode("utf-8","strict")
-        start="  "+JOB+":\n"; end="  application:\n"
-        need(text.count(start)==1 and text.count(end)==1 and text.index(start)<text.index(end),"CI_RAW_JOB")
-        prefix,tail=text.split(start,1); _,suffix=tail.split(end,1); text=prefix+end+suffix
-        needs="    needs: [infrastructure, product-source, control-source, "+JOB+"]\n"
-        need(text.count(needs)==1,"CI_RAW_NEEDS");text=text.replace(needs,"    needs: [infrastructure, product-source, control-source]\n")
-        lines=text.splitlines(keepends=True)
-        expected_env=("V3_SELECTOR_RESULT","V3_SELECTOR_SHA","V3_SELECTOR_TREE","V3_SELECTOR_WITNESS_SHA256","V3_SELECTOR_ARTIFACT_ID","V3_SELECTOR_ARTIFACT_DIGEST")
-        for key in expected_env:need(sum(line.startswith("          "+key+": ") for line in lines)==1,"CI_RAW_ENV")
-        filtered=[line for line in lines if not any(line.startswith("          "+key+": ") for key in expected_env)
-                  and not line.startswith(('          test "$V3_SELECTOR_', '          [[ "$V3_SELECTOR_'))]
-        need(len(lines)-len(filtered)==12,"CI_RAW_AGGREGATE")
-        previous="".join(filtered).encode("utf-8");need(hashlib.sha256(previous).hexdigest()==PREVIOUS_CI_SHA256,"CI_OLD_RAW_PIN")
-        return previous
-    except (UnicodeError,ValueError):raise Hold("V3_CI_SELECTOR_CI_RAW_UNVERIFIED") from None
-
-
-def project_previous_ci(proposed):
-    """Only remove the exact witness role/additional aggregate clauses, bind full old digest."""
-    need(type(proposed) is dict,"CI_EXTENSION_SHAPE")
-    base=deepcopy(proposed)
-    try:
-        jobs=base["jobs"]; need(jobs.pop(JOB)==workflow_job(),"CI_JOB_DRIFT")
-        from scripts import rc6_ancestor_boundary_diagnostic_ci_jobs_v3 as diagnostics
-        observed_diagnostics={key:jobs.pop(key) for key in diagnostics.JOB_KEYS}
-        app=jobs["application"]; need(type(app["needs"]) is list and app["needs"].count(JOB)==1 and app["needs"][-1]==JOB,"CI_DEPENDENCY_DRIFT")
-        app["needs"].pop()
-        step=app["steps"][0]
-        for key in ("V3_SELECTOR_RESULT","V3_SELECTOR_SHA","V3_SELECTOR_TREE","V3_SELECTOR_WITNESS_SHA256","V3_SELECTOR_ARTIFACT_ID","V3_SELECTOR_ARTIFACT_DIGEST"):
-            del step["env"][key]
-        new_run=step["run"].splitlines(keepends=True)
-        step["run"]="".join(line for line in new_run if not line.startswith(('test "$V3_SELECTOR_', '[[ "$V3_SELECTOR_')))
-        need(digest(base)==PREVIOUS_CI_SEMANTIC_SHA256,"PREVIOUS_CI_PIN")
-        need(observed_diagnostics==diagnostics.diagnostic_jobs(base),"DIAGNOSTIC_JOB_DRIFT")
-        need(canonical(extend_ci_workflow(base))==canonical(proposed),"CI_EXTENSION_DRIFT")
-        return base
-    except (KeyError,TypeError,IndexError,ValueError):raise Hold("V3_CI_SELECTOR_CI_EXTENSION_UNVERIFIED") from None
-
-
-def verify_ci_extension(base, proposed):
-    need(canonical(proposed)==canonical(extend_ci_workflow(base)),"CI_EXTENSION_DRIFT")
-    return {"state":"ADDITIVE_CI_WITNESS_SOURCE_MATCH_ONLY",**dict.fromkeys(FALSE_FIELDS,False)}
-
 # Private runner-local pytest plugin. It never imports candidate modules into
 # the historical checkout: only this fixed accounting plugin is on PYTHONPATH.
-# Parent phase reports use makereport; extra subtest log reports may add only
-# failure/skip evidence, never substitute for the three parent phases.
+# Pytest 9.1.1 invokes makereport for each native unittest subtest.
+# Use exact parent TestReport log events only; SubtestReport can add red
+# evidence but cannot multiply/substitute the three parent phases.
 PLUGIN = r'''
-import json, os, pytest
+import json, os
+from _pytest.reports import TestReport
+from _pytest.subtests import SubtestReport
 _collected=[]; _selected=[]; _phases=[]; _deselected=0; _collect_errors=0; _log_failures=0
 
 def pytest_itemcollected(item):
@@ -412,14 +304,12 @@ def pytest_collectreport(report):
     global _collect_errors
     if report.failed or report.skipped: _collect_errors+=1
 
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item,call):
-    outcome=yield
-    report=outcome.get_result()
-    _phases.append([item.nodeid,report.when,report.outcome,hasattr(report,"wasxfail")])
-
 def pytest_runtest_logreport(report):
     global _log_failures
+    if type(report) is TestReport:
+        _phases.append([report.nodeid,report.when,report.outcome,hasattr(report,"wasxfail")])
+    elif type(report) is not SubtestReport:
+        _log_failures+=1
     if report.outcome!="passed" or hasattr(report,"wasxfail"):_log_failures+=1
 
 def pytest_sessionfinish(session,exitstatus):
@@ -502,7 +392,7 @@ def run_partition(root, paths, temp, *, current, sources, pins):
             raise Hold("V3_CI_SELECTOR_"+code)
         return summarize_partition(_private_report(report),paths,sources=sources,pins=pins)
     except Hold:raise
-    except (OSError,subprocess.SubprocessError,ValueError):raise Hold("V3_CI_SELECTOR_PARTITION_UNVERIFIED") from None
+    except Exception:raise Hold("V3_CI_SELECTOR_PARTITION_UNVERIFIED") from None
 
 
 def execute_runner():
@@ -559,5 +449,5 @@ def execute_runner():
 
 if __name__=="__main__":
     try:execute_runner()
-    except (ValueError,OSError,TypeError,KeyError) as exc:
+    except Exception as exc:
         print(hold_marker(exc),file=sys.stderr);raise SystemExit(2) from None
