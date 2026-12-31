@@ -365,6 +365,10 @@ class IOLMarketReader:
         evidence = None
         if not exit_only:
             raw, received = self._read("quote", identity)
+            # A cached asset may be older, never from after this fresh read.
+            # These receipt clocks are distinct from provider event clocks.
+            if received < asset_at:
+                raise IOLRestError("IOL_MARKET_CLOCK_UNVERIFIED")
             if not isinstance(raw, dict) or raw.get("currency") != wire_currency:
                 raise IOLRestError("IOL_QUOTE_CURRENCY_UNVERIFIED")
             if (raw.get("symbol"), raw.get("market"), raw.get("settlement_term")) != venue_key:
@@ -406,6 +410,10 @@ class IOLMarketReader:
             last = _positive(prices.get("current") if isinstance(prices, dict) else None)
 
         depth, received = self._read("depth", identity)
+        # A PAPER decision cannot use a quote or asset receipt that is from
+        # after its final book receipt (e.g. a wall-clock correction mid-read).
+        if received < asset_at or (current is not None and received < _instant(current.received_at)):
+            raise IOLRestError("IOL_MARKET_CLOCK_UNVERIFIED")
         book = _capture(depth, received=received, venue_key=venue_key, currency=wire_currency,
                         source_time=depth.get("last_updated") if isinstance(depth, dict) else None)
         if local_etf:

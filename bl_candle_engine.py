@@ -22,6 +22,8 @@ TZ = ZoneInfo('America/Argentina/Buenos_Aires')
 RESOLUTIONS = {'1m':1,'5m':5,'15m':15,'30m':30,'1h':60,'1d':1440}
 SERIES_FIELDS = ('symbol','asset_class','market','currency','settlement','resolution',
                  'source','adjustment','adjustment_basis','price_kind','volume_kind','cash_multiplier')
+# Shared expression-index contract belongs to the archive schema.
+TRADE_SAMPLE_IDENTITY_SQL = "CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.identity') END"
 
 
 class CandleSampleClockError(ValueError):
@@ -138,8 +140,6 @@ class Bar:
 
 
 def init_schema(store):
-    from rc6_iol_intraday import TRADE_SAMPLE_IDENTITY_SQL
-
     with _owned_store_connection(store) as c:
         c.executescript(f'''
         CREATE TABLE IF NOT EXISTS candle_series(

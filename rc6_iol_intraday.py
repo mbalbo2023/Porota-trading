@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 
+from bl_candle_engine import TRADE_SAMPLE_IDENTITY_SQL
 from bs_instrument_contracts import aware_datetime, decimal_value
 from co_market_sessions_hf6 import byma_paper_spot_open
 from rc6_signal_contracts import CONFIRMED_INTERVAL_VOLUME, SCALPING_TEMPORAL_CONTRACT, spaced_event_indices
@@ -14,7 +15,6 @@ WINDOW_ORIGIN = "IOL_WS_SCALPING_WINDOW"
 FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 FRESH_SECONDS = 120
 _TRADE_SAMPLE_FILTER = "origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED'"
-TRADE_SAMPLE_IDENTITY_SQL = "CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.identity') END"
 _TRADE_SAMPLE_ROWS = f"""SELECT row_key,body_hash,recorded_at,body_json
     FROM historical_raw_archive WHERE {_TRADE_SAMPLE_FILTER}
       AND recorded_at BETWEEN ? AND ?"""
