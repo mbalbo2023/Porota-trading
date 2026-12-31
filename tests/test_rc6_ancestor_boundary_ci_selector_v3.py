@@ -7,6 +7,7 @@ import base64
 import io
 import zipfile
 import subprocess
+import tempfile
 from scripts import rc6_ancestor_boundary_diagnostic_ci_jobs_v3 as D
 from scripts import rc6_ancestor_boundary_route_diagnostic_v3 as DIAG
 from scripts import rc6_ancestor_boundary_diagnostic_receipt_v3 as DR
@@ -307,6 +308,66 @@ class DiagnosticTests(unittest.TestCase):
         for event,attempt in (('push',1),('pull_request',2)):
             with self.subTest(event=event,attempt=attempt),self.assertRaises(DIAG.Hold):
                 DIAG.run_diagnostic('product',**params,event=event,attempt=attempt)
+
+    def test_diagnostic_shallow_clone_fetches_exact_legacy_before_checkout(self):
+        # Reproduce the hosted failure using only local synthetic Git commits.
+        # The fixed copy must retain no-hardlink/no-remotes/tree cleanliness
+        # checks. The unchanged canonical body serves as the negative control.
+        def git(where,*args):
+            return subprocess.run(['git','-C',str(where),*args],check=True,
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True).stdout.strip()
+        def copy_function(run):
+            start=run.index('copy_candidate() {')
+            end=run.index('\n}',start)+2
+            return run[start:end]
+        old=s.project_previous_ci(g._yaml(ROOT/s.WORKFLOW))
+        original=copy_function(old['jobs']['product-source']['steps'][3]['run'])
+        fixed=copy_function(D.diagnostic_jobs(old)[D.PRODUCT]['steps'][3]['run'])
+        self.assertNotEqual(original,fixed)
+        with tempfile.TemporaryDirectory() as td:
+            td=Path(td);full=td/'full';full.mkdir();git(full,'init','-q')
+            git(full,'config','user.name','Synthetic Fixture');git(full,'config','user.email','synthetic@example.invalid')
+            (full/'sample.txt').write_text('legacy\n');git(full,'add','sample.txt');git(full,'commit','-qm','legacy')
+            legacy=git(full,'rev-parse','HEAD');tree=git(full,'rev-parse','HEAD^{tree}')
+            (full/'sample.txt').write_text('candidate\n');git(full,'commit','-qam','candidate')
+            source=td/'shallow';git(td,'clone','-q','--depth=1','--no-tags',full.as_uri(),str(source))
+            git(source,'fetch','--no-tags','--depth=1','--',full.as_uri(),legacy)
+            self.assertEqual(git(source,'cat-file','-t',legacy),'commit')
+            scratch=td/'scratch';scratch.mkdir();(scratch/'home').mkdir()
+            def run(function,target):
+                cmd='set -Eeuo pipefail; umask 077; scratch="$1"\n'+function+'\ncopy_candidate "$2" "$3" "$4" "$5" "$4"'
+                return subprocess.run(['bash','-c',cmd,'bash',str(scratch),str(source),str(target),legacy,tree],
+                    capture_output=True,text=True)
+            red=run(original,td/'red');self.assertNotEqual(red.returncode,0)
+            self.assertIn('unable to read tree',red.stderr)
+            target=td/'green';green=run(fixed,target);self.assertEqual(green.returncode,0,green.stderr)
+            self.assertEqual(git(target,'rev-parse','HEAD'),legacy)
+            self.assertEqual(git(target,'rev-parse','HEAD^{tree}'),tree)
+            self.assertEqual(git(target,'remote'),'')
+            self.assertEqual(git(target,'status','--porcelain','--untracked-files=all'),'')
+            self.assertEqual((target/'sample.txt').read_text(),'legacy\n')
+            self.assertNotEqual(run(fixed,target).returncode,0)
+
+    def test_route_and_selector_hold_markers_are_finite_and_red(self):
+        secret='example-sensitive-parameter: do not expose'
+        def fail(exc):
+            raise exc
+        for err,reason in ((DIAG.Hold('V3_ROUTE_DIAGNOSTIC_COLLECT_RED'),'COLLECT_RED'),
+                           (ValueError('CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED'),'CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED'),
+                           (OSError(secret),'UNEXPECTED'),(DIAG.Hold(secret),'UNEXPECTED')):
+            with self.assertRaises(DIAG.StageHold) as caught:
+                DIAG.phase('CURRENT_COLLECTION',fail,err)
+            marker=DIAG.hold_marker(caught.exception)
+            self.assertEqual(marker,'V3_ROUTE_DIAGNOSTIC_HOLD|stage=CURRENT_COLLECTION|reason='+reason)
+            self.assertNotIn(secret,marker)
+        self.assertEqual(DIAG.hold_marker(DIAG.StageHold(secret,secret)),
+                         'V3_ROUTE_DIAGNOSTIC_HOLD|stage=ENTRY|reason=UNEXPECTED')
+        self.assertEqual(s.hold_marker(s.PartitionHold([('historical','PYTEST_COLLECTION_RED'),('current','PHASE_RED')])),
+                         'V3_CI_SELECTOR_HOLD|stage=PARTITION|historical=PYTEST_COLLECTION_RED|current=PHASE_RED')
+        self.assertEqual(s.hold_marker(s.PartitionHold([('historical',secret)])),
+                         'V3_CI_SELECTOR_HOLD|stage=RUNNER|reason=UNEXPECTED')
+        self.assertEqual(s.hold_marker(ValueError(secret)),
+                         'V3_CI_SELECTOR_HOLD|stage=RUNNER|reason=UNEXPECTED')
 
     def test_additive_ci_jobs_do_not_modify_old_graph(self):
         old=s.project_previous_ci(g._yaml(ROOT/s.WORKFLOW));proposed=D.additive_workflow(old)

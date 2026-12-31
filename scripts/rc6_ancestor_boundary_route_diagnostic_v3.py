@@ -36,6 +36,90 @@ PROFILE_PINS={
 
 class Hold(ValueError):pass
 
+# A deliberately finite diagnostic vocabulary: no raw exception, traceback,
+# pytest nodeid, path, parameter, environment value or test stdout is logged.
+_REASON_PREFIX='V3_ROUTE_DIAGNOSTIC_'
+_PUBLIC_REASONS=frozenset((
+    'CHECKOUT_IDENTITY',
+    'CHECKOUT_ROLE',
+    'COLLECT_RED',
+    'CONFTEST_PARITY',
+    'CONTEXT',
+    'CONTROL_MAIN_ROLE',
+    'CONTROL_PRIOR_PARTITION',
+    'CONTROL_PYTHON',
+    'DECLARATION_UNKNOWN',
+    'EXECUTION_COLLECTION',
+    'IDENTITY',
+    'LEGACY_DEPENDENCY_NATIVE',
+    'LEGACY_FIXTURE_DRIFT',
+    'LOG_BOUND',
+    'LOG_ROW',
+    'NESTED_CONFTEST',
+    'OUTPUT_BOUND',
+    'PHASE_COUNT',
+    'PHASE_DUPLICATE',
+    'PHASE_MISSING',
+    'PHASE_ROW',
+    'PRIVATE_CUSTODY',
+    'PRIVATE_DRIFT',
+    'PRIVATE_DUPLICATE_KEY',
+    'PRIVATE_SHAPE',
+    'PROCESS_EXIT',
+    'PRODUCT_EXECUTION_IDENTITY',
+    'PRODUCT_HISTORICAL_ROLE',
+    'PRODUCT_IDENTITY',
+    'PRODUCT_RETIREMENT',
+    'PRODUCT_ROUTE',
+    'PROFILE_SOURCE_PIN',
+    'REPORT_SHAPE',
+    'ROUTE',
+    'SOURCE_AUTHORITY',
+    'SOURCE_DRIFT',
+    'UNEXPECTED_CONFTEST',
+    'UNEXPLAINED_EXIT',
+))
+_PUBLIC_FOREIGN=frozenset(('CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED',
+    'CI_CONTROL_HISTORICAL_GIT_UNVERIFIED','CI_CONTROL_HISTORICAL_WRONG_SOURCE',
+    'CI_CONTROL_HISTORICAL_SOURCE_UNVERIFIED','CI_CONTROL_CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED',
+    'CI_CONTROL_HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED','CI_CONTROL_HISTORICAL_NODE_COLLECTION_UNVERIFIED',
+    'V3_CI_SELECTOR_GIT_UNVERIFIED','V3_CI_SELECTOR_CHECKOUT_DIR','V3_CI_SELECTOR_CHECKOUT_DIRTY'))
+_PUBLIC_STAGES=frozenset(('PRODUCT_PREFLIGHT','LEGACY_NATIVE','PROFILE_CHECK','CHECKOUT_CHECK',
+    'SOURCE_PINS','SOURCE_AUTHORITY','CURRENT_COLLECTION','IMMUTABLE_COLLECTION',
+    'CURRENT_EXECUTION','IMMUTABLE_EXECUTION','EXECUTION_SUMMARY','FINAL_CUSTODY'))
+
+class StageHold(Hold):
+    def __init__(self,stage,reason):
+        super().__init__(_REASON_PREFIX+'STAGE')
+        self.stage=stage
+        self.reason=reason
+
+
+def safe_reason(error):
+    # Never stringify arbitrary input or a foreign exception object.
+    value=error.args[0] if len(error.args)==1 and type(error.args[0]) is str else None
+    if type(error) is Hold and value and value.startswith(_REASON_PREFIX):
+        reason=value[len(_REASON_PREFIX):]
+        if reason in _PUBLIC_REASONS:return reason
+    if isinstance(error,ValueError) and value in _PUBLIC_FOREIGN:return value
+    return 'UNEXPECTED'
+
+
+def hold_marker(error):
+    if type(error) is StageHold and type(error.stage) is str and error.stage in _PUBLIC_STAGES:
+        reason=error.reason if type(error.reason) is str and error.reason in _PUBLIC_REASONS|_PUBLIC_FOREIGN|{'UNEXPECTED'} else 'UNEXPECTED'
+        return 'V3_ROUTE_DIAGNOSTIC_HOLD|stage='+error.stage+'|reason='+reason
+    return 'V3_ROUTE_DIAGNOSTIC_HOLD|stage=ENTRY|reason='+safe_reason(error)
+
+
+def phase(stage,fn,*args,**kwargs):
+    # Preserve nested stage only if generated here; exceptions are not
+    # admissible receipts, and every phase still fails closed.
+    try:return fn(*args,**kwargs)
+    except StageHold:raise
+    except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError,AttributeError) as exc:
+        raise StageHold(stage,safe_reason(exc)) from None
+
 def need(ok,reason):
     if not ok:raise Hold('V3_ROUTE_DIAGNOSTIC_'+reason)
 
@@ -246,13 +330,13 @@ def run_diagnostic(profile, *, current, immutable, historical_main, source, tree
     if profile=='product':
         from scripts import rc6_ci_source_product as product
         from scripts import rc6_ci_parallel_runner as runner
-        parent=product.preflight(current,source,tree)
+        parent=phase("PRODUCT_PREFLIGHT",product.preflight,current,source,tree)
         need(immutable==parent/'legacy','PRODUCT_HISTORICAL_ROLE')
-        runner._verify_checkout(immutable,actor.BASE_SOURCE,actor.BASE_TREE)
+        phase("CHECKOUT_CHECK",runner._verify_checkout,immutable,actor.BASE_SOURCE,actor.BASE_TREE)
         # Exact reviewed old dependencies/native ABI must verify inside old root
         # with the same UID, venv, offline namespace and immutable SDK overlay.
         code='from pathlib import Path;from scripts.rc6_ci_source_product import verify_dependencies,verify_native;verify_dependencies(Path.cwd());verify_native(Path.cwd())'
-        rc=subprocess.run([sys.executable,'-B','-c',code],cwd=immutable,env=dict(os.environ),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=180,check=False)
+        rc=phase("LEGACY_NATIVE",subprocess.run,[sys.executable,'-B','-c',code],cwd=immutable,env=dict(os.environ),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=180,check=False)
         need(rc.returncode==0,'LEGACY_DEPENDENCY_NATIVE')
         identify=lambda root,sha,tr:runner._verify_checkout(root,sha,tr)
     else:
@@ -262,38 +346,38 @@ def run_diagnostic(profile, *, current, immutable, historical_main, source, tree
         need(historical_main.parent==current.parent and historical_main not in (current,immutable),'CONTROL_MAIN_ROLE')
         parent=selector._exact_dir(os.environ.get('RUNNER_TEMP',''))
         def identify(root,sha,tr):need(selector.checkout_identity(root)==(sha,tr),'CHECKOUT_IDENTITY')
-    conftest=checked_profile(current);need(conftest==checked_profile(immutable),'CONFTEST_PARITY')
-    identify(current,source,tree);identify(immutable,actor.BASE_SOURCE,actor.BASE_TREE)
+    conftest=phase("PROFILE_CHECK",checked_profile,current);need(conftest==phase("PROFILE_CHECK",checked_profile,immutable),'CONFTEST_PARITY')
+    phase("CHECKOUT_CHECK",identify,current,source,tree);phase("CHECKOUT_CHECK",identify,immutable,actor.BASE_SOURCE,actor.BASE_TREE)
     old_manifest=json.loads((immutable/'ops/policy/retired-workflows.json').read_bytes())
-    all_pins=catalog.legacy_fixture_pins(old_manifest)
+    all_pins=phase("SOURCE_PINS",catalog.legacy_fixture_pins,old_manifest)
     scope_raw=(current/'.github/control-ci-scopes.json').read_bytes()
     plan_raw=(current/'ops/policy/rc6-dual-suite-plan-v1.json').read_bytes()
     sdk_raw=(current/'ops/policy/sdk-archive-tests.json').read_bytes()
-    paths=routes.fixed_routes(scope_raw,plan_raw,sdk_raw)[profile];pins={p:all_pins[p] for p in paths}
-    old_sources=selector.read_partition_sources(immutable,pins);cur_sources=selector.read_partition_sources(current,pins)
-    need(old_sources==cur_sources,'LEGACY_FIXTURE_DRIFT');declared,_=quorum.declaration_inventory(old_sources,pins)
+    paths=phase("SOURCE_PINS",routes.fixed_routes,scope_raw,plan_raw,sdk_raw)[profile];pins={p:all_pins[p] for p in paths}
+    old_sources=phase("SOURCE_PINS",selector.read_partition_sources,immutable,pins);cur_sources=phase("SOURCE_PINS",selector.read_partition_sources,current,pins)
+    need(old_sources==cur_sources,'LEGACY_FIXTURE_DRIFT');declared,_=phase("SOURCE_PINS",quorum.declaration_inventory,old_sources,pins)
     from scripts import rc6_workflow_authority_guard as guard
-    current_guard=guard.verify(current);need(current_guard.get('automatic_go') is False,'SOURCE_AUTHORITY')
+    current_guard=phase("SOURCE_AUTHORITY",guard.verify,current);need(current_guard.get('automatic_go') is False,'SOURCE_AUTHORITY')
     collections={};executions={};parents={}
     with tempfile.TemporaryDirectory(prefix='v3rd-',dir=parent) as work:
         work=Path(work)
         for label,root,sha,tr in (('current',current,source,tree),('immutable',immutable,actor.BASE_SOURCE,actor.BASE_TREE)):
             if profile=='product':
-                selected,active,archive,retired=collect_product(root,sha,tr,work/(label+'-collection'))
+                selected,active,archive,retired=phase(label.upper()+"_COLLECTION",collect_product,root,sha,tr,work/(label+'-collection'))
                 nodes=[n for n in selected if n.partition('::')[0] in paths]
                 need(set(nodes)<=active and not set(nodes)&archive and not any(n.split('[',1)[0] in retired for n in nodes),'PRODUCT_ROUTE')
             else:
-                selected=collect_control(root,historical_main,work/(label+'-collection'))
+                selected=phase(label.upper()+"_COLLECTION",collect_control,root,historical_main,work/(label+'-collection'))
                 nodes=[n for n in selected if n.partition('::')[0] in paths]
             routes.ids(nodes);collections[label]=nodes
             parents[label]={'selected_count':len(selected),'selected_sha256':quorum.digest(sorted(selected)),
                             'legacy_declarations_observed':len({quorum.declaration_id(n) for n in nodes})}
-            executions[label]=execute_legacy(root,profile,sha,tr,work/(label+'-execution'),nodes)
-            identify(root,sha,tr)
-        result=diagnostic_summary(profile,collections,executions,declared)
-    identify(current,source,tree);identify(immutable,actor.BASE_SOURCE,actor.BASE_TREE)
-    need(conftest==checked_profile(current)==checked_profile(immutable),'CONFTEST_PARITY')
-    need(guard.verify(current)==current_guard,'SOURCE_DRIFT')
+            executions[label]=phase(label.upper()+"_EXECUTION",execute_legacy,root,profile,sha,tr,work/(label+'-execution'),nodes)
+            phase("CHECKOUT_CHECK",identify,root,sha,tr)
+        result=phase("EXECUTION_SUMMARY",diagnostic_summary,profile,collections,executions,declared)
+    phase("CHECKOUT_CHECK",identify,current,source,tree);phase("CHECKOUT_CHECK",identify,immutable,actor.BASE_SOURCE,actor.BASE_TREE)
+    need(conftest==phase("FINAL_CUSTODY",checked_profile,current)==phase("FINAL_CUSTODY",checked_profile,immutable),'CONFTEST_PARITY')
+    need(phase("FINAL_CUSTODY",guard.verify,current)==current_guard,'SOURCE_DRIFT')
     return {**result,'candidate_sha':source,'candidate_tree':tree,'immutable_sha':actor.BASE_SOURCE,'immutable_tree':actor.BASE_TREE,
             'run_id':run_id,'run_attempt':attempt,'workflow_sha':workflow_sha,'event':event,'job':job,'source_has_v3_custody':current_guard.get('ancestor_boundary_v3_source_custody') is True,
             'profile_pins_sha256':quorum.digest(PROFILE_PINS),'parent_collection':parents}
@@ -308,8 +392,8 @@ def main():
     try:
         value=run_diagnostic(a.profile,current=Path.cwd(),immutable=a.immutable,historical_main=a.historical_main,source=a.source,tree=a.tree,workflow_sha=a.workflow_sha,event=a.event,job=a.job,run_id=a.run_id,attempt=a.attempt)
         raw=selector.canonical(value);need(0<len(raw)<=2*1024*1024,'OUTPUT_BOUND');sys.stdout.write(raw.decode('ascii')+'\n')
-    except (Hold,ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError,AttributeError):
-        print('V3_ROUTE_DIAGNOSTIC_HOLD',file=sys.stderr);return 2
+    except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError,AttributeError) as exc:
+        print(hold_marker(exc),file=sys.stderr);return 2
     return 0
 
 if __name__=='__main__':raise SystemExit(main())

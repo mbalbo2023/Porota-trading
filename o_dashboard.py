@@ -873,8 +873,10 @@ def _parse_env_values(raw: str) -> dict:
 
 
 def _paper_profile_read_only() -> bool:
-    return (os.getenv("DASHBOARD_OPERATION_MODE", "").strip().upper() == "PRODUCTION_PAPER"
-            or os.getenv("POROTA_RC6_MARKET_PROVIDER", "").strip().upper() == "IOL_REST")
+    # RC6 is PAPER ONLY. Missing, malformed or legacy profile values must
+    # never re-enable the historical mutable editor or restart requests.
+    # Configuration changes are exclusively applied through Deploy V2.
+    return True
 
 
 def _is_frozen_provider_setting(key: str) -> bool:

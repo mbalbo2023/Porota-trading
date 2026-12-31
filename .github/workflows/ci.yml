@@ -757,7 +757,6 @@ jobs:
             HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
             /usr/bin/git -c core.hooksPath=/dev/null)
           "${git_clean[@]}" clone --local --no-hardlinks --no-checkout --no-tags --template= --no-recurse-submodules -- "$original" "$target"
-          "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"
           # A shallow clone may omit disconnected commits despite --local.
           for pin in "$@"; do
             [[ "$pin" =~ ^[a-f0-9]{40}$ ]] || return 2
@@ -769,6 +768,7 @@ jobs:
             test "$("${git_clean[@]}" -C "$target" rev-parse "refs/rc6-custody/$pin")" = "$pin" || return 2
             test "$("${git_clean[@]}" -C "$target" cat-file -t "$pin")" = commit || return 2
           done
+          "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"
           "${git_clean[@]}" -C "$target" remote remove origin
           actual="$("${git_clean[@]}" -C "$target" rev-parse HEAD)"
           test "$actual" = "$expected_sha"

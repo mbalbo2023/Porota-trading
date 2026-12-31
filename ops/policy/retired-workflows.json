@@ -4827,21 +4827,21 @@
     "actor_revision_sha256": "a6d13917932edef1e0709b5717e090a7b80e3b39a19459fd838a6dfa29419fee",
     "new_files_sha256": {
       "scripts/rc6_ancestor_boundary_catalog_custody_v3.py": "3f6b1e1f79ce5f99bf412aa14dfc9fc04031690fdf28e43c0bd5f9b25d0484c3",
-      "scripts/rc6_ancestor_boundary_ci_selector_v3.py": "bc0e0f73ec6792223b60a508c8f45fad9e773366eca9c4bf35e37ab84f43f92a",
+      "scripts/rc6_ancestor_boundary_ci_selector_v3.py": "e75c1efeb9015aed6e036a61f7d9ec1a9f534effa5a9d0ba105bbbfd692308f9",
       "scripts/rc6_ancestor_boundary_ci_witness_receipt_v3.py": "c25a69830df199d8318d3cc35f2d590a43ba1501286dd9f01eb6beec810a4f83",
       "scripts/rc6_ancestor_boundary_declaration_quorum_v3.py": "00e1c8696881a3de95214dcf6f201960a0ef92d938474a47fc1d79530633ceb5",
-      "scripts/rc6_ancestor_boundary_diagnostic_ci_jobs_v3.py": "aaf62fdfb56d7eda416c2f79d3e786115a776f5cec4a25580706a70c508d1ca0",
+      "scripts/rc6_ancestor_boundary_diagnostic_ci_jobs_v3.py": "42c9ae0688858bca73d4b607367d1d6d69c1a4d091261b3ed893a4889194b959",
       "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py": "b0e663f3ad80513147e1b69c0c9c6a6e901ffca164b797cac41d33ccda14c947",
       "scripts/rc6_ancestor_boundary_node_routes_v3.py": "bbfb33d6740d311d50abc48d6964d9f801d3742647288ac59b5e75dd5aa14596",
-      "scripts/rc6_ancestor_boundary_route_diagnostic_v3.py": "cef4626da0ed26ace301c0a54c78a00436e41815934f7654524a8f6b2c38bdb7",
+      "scripts/rc6_ancestor_boundary_route_diagnostic_v3.py": "9ac097656abb0b463fc58bd1fde41cf12574d9b3c679ddb211520f7d364c0c00",
       "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py": "91d7f7e574f34d0442a462be307766767cd1f7e29e7320fbcd93d85b09a4336e",
-      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "6067295f15f2cd07837667856a8753a80dbd2032dc659b0e09c5dbd47000184c"
+      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "0a362223d314c2157b018665bc13f5443062bdfc1f6a5dd43d163103e791238e"
     },
     "prior_source_sha256": {
       ".github/workflows/ci.yml": "8176feff02f4c85076c384b8b42b093d06a69155644cfbcf952c674f30e807f2"
     },
     "current_source_sha256": {
-      ".github/workflows/ci.yml": "c34dd75e37a6fd1d9d1539174cdec5c86d70a659a0db2c045d1b8c6164be9bda"
+      ".github/workflows/ci.yml": "fa085cd27d57543f16ed42b11037332418dd6ed319b80d0ddbe78e24791a6f5d"
     },
     "selector_scope": {
       "state": "HISTORICAL_FIXTURE_EXECUTION_AND_CURRENT_CONTROL_RECEIPT_REQUIRED",

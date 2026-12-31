@@ -52,6 +52,100 @@ HOST_ALIASES = ("DO_HOST","DO_USER","DO_SSH_KEY","DO_KNOWN_HOSTS","RC6_PRODUCTIO
 class Hold(ValueError):
     pass
 
+# No arbitrary exception text, traceback, report body, nodeid, path or
+# credentials. Partition markers are finite labels only, never receipts.
+_PUBLIC_HOLD_REASONS=frozenset((
+    'AGGREGATE_MARKER',
+    'BRANCH',
+    'CHECKOUT_DIR',
+    'CHECKOUT_DIRTY',
+    'CHECKOUT_ROLE',
+    'CI_DEPENDENCY_DRIFT',
+    'CI_EXTENSION_DRIFT',
+    'CI_EXTENSION_SHAPE',
+    'CI_JOB_DRIFT',
+    'CI_OLD_RAW_PIN',
+    'CI_RAW_AGGREGATE',
+    'CI_RAW_BOUND',
+    'CI_RAW_ENV',
+    'CI_RAW_JOB',
+    'CI_RAW_NEEDS',
+    'COLLECTION_QUORUM',
+    'CONTEXT',
+    'CONTROL_TEST_CONFIG',
+    'CURRENT_CHECKOUT_DRIFT',
+    'CURRENT_SOURCE',
+    'DECLARATION_SCOPE',
+    'DIAGNOSTIC_JOB_DRIFT',
+    'DIAGNOSTIC_JOB_EXISTS',
+    'EXECUTION_RED',
+    'EXTRA_MODULE',
+    'GIT_BOUND',
+    'HISTORICAL_CHECKOUT_DRIFT',
+    'HISTORICAL_FIXTURE_DRIFT',
+    'HISTORICAL_SOURCE',
+    'IDENTITY',
+    'JOB_EXISTS',
+    'MISSING_MODULE',
+    'MODULE_SET',
+    'NODE',
+    'NODE_SCOPE',
+    'PARTITION_RED',
+    'PHASE_COUNT',
+    'PHASE_RED',
+    'PHASE_SET',
+    'PREVIOUS_CI_PIN',
+    'PULL_REF',
+    'PUSH_REF',
+    'REPORT_CUSTODY',
+    'REPORT_DRIFT',
+    'REPORT_DUPLICATE_KEY',
+    'REPORT_SHAPE',
+    'RUNNER_OUTPUT',
+    'RUN_COORDINATE',
+    'SELECTOR_SOURCE_PIN',
+    'SUMMARY_QUORUM',
+    'SUMMARY_SHAPE',
+    'UNEXPECTED_CREDENTIAL',
+    'WITNESS',
+    'WITNESS_BINDING',
+    'WORKFLOW_REF',
+    'WORKFLOW_SHA',
+    'GIT_UNVERIFIED',
+    'PARTITION_UNVERIFIED',
+    'PYTEST_TEST_RED',
+    'PYTEST_COLLECTION_RED',
+    'PYTEST_INTERNAL_RED',
+    'PYTEST_USAGE_RED',
+    'PYTEST_NO_TESTS',
+))
+class PartitionHold(Hold):
+    def __init__(self,failed):
+        super().__init__("V3_CI_SELECTOR_PARTITION_RED")
+        self.failed=tuple(failed)
+
+
+def safe_reason(exc):
+    value=exc.args[0] if len(exc.args)==1 and type(exc.args[0]) is str else None
+    prefix="V3_CI_SELECTOR_"
+    if type(exc) is Hold and value and value.startswith(prefix):
+        code=value[len(prefix):]
+        if code in _PUBLIC_HOLD_REASONS:return code
+    return "UNEXPECTED"
+
+
+def hold_marker(exc):
+    marker="V3_CI_SELECTOR_HOLD"
+    if type(exc) is PartitionHold:
+        pairs=exc.failed
+        if (type(pairs) is tuple and 0<len(pairs)<=2
+                and all(type(p) is tuple and len(p)==2 and type(p[0]) is str
+                        and p[0] in ("historical","current") and type(p[1]) is str
+                        and p[1] in _PUBLIC_HOLD_REASONS|{"UNEXPECTED"} for p in pairs)
+                and len({p[0] for p in pairs})==len(pairs)):
+            return marker+"|stage=PARTITION|"+"|".join(role+"="+reason for role,reason in pairs)
+    return marker+"|stage=RUNNER|reason="+safe_reason(exc)
+
 def need(ok, reason):
     if not ok:
         raise Hold("V3_CI_SELECTOR_" + reason)
@@ -402,8 +496,12 @@ def run_partition(root, paths, temp, *, current, sources, pins):
     try:
         result=subprocess.run([sys.executable,"-B","-m","pytest","-q","-p","no:cacheprovider","-p","rc6_v3_private_accounting",*extra,*paths],
             cwd=root,env=env,timeout=420,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False)
-        need(result.returncode==0,"PARTITION_RED")
+        if result.returncode!=0:
+            code={1:"PYTEST_TEST_RED",2:"PYTEST_COLLECTION_RED",3:"PYTEST_INTERNAL_RED",
+                  4:"PYTEST_USAGE_RED",5:"PYTEST_NO_TESTS"}.get(result.returncode,"PARTITION_RED")
+            raise Hold("V3_CI_SELECTOR_"+code)
         return summarize_partition(_private_report(report),paths,sources=sources,pins=pins)
+    except Hold:raise
     except (OSError,subprocess.SubprocessError,ValueError):raise Hold("V3_CI_SELECTOR_PARTITION_UNVERIFIED") from None
 
 
@@ -438,11 +536,11 @@ def execute_runner():
             need(hashlib.sha256(catalog._source_bytes(old,path,frozenset(old_pins))).hexdigest()==pin,"HISTORICAL_FIXTURE_DRIFT")
     old_check()
     with tempfile.TemporaryDirectory(prefix="rc6-v3-ci-selector-",dir=rt) as tmp:
-        r={}; failed=False
+        r={}; failed=[]
         for label,root,paths,is_current in (("historical",old,HISTORICAL_PATHS,False),("current",current,CURRENT_PATHS,True)):
             try:r[label]=run_partition(root,paths,Path(tmp)/label,current=is_current,sources=sources[label],pins=partition_pins[label])
-            except Hold:failed=True
-        need(not failed,"PARTITION_RED")
+            except Hold as exc:failed.append((label,safe_reason(exc)))
+        if failed:raise PartitionHold(failed)
     old_check();need(checkout_identity(current)==(source,tree) and require_source()==result,"CURRENT_CHECKOUT_DRIFT")
     record=witness(ident,r["historical"],r["current"],sources=sources,pins=partition_pins)
     verify_witness(record,expected=ident,manifest=manifest,verification=opts,sources=sources)
@@ -461,5 +559,5 @@ def execute_runner():
 
 if __name__=="__main__":
     try:execute_runner()
-    except (Hold,ValueError,OSError,TypeError,KeyError):
-        print("V3_CI_SELECTOR_HOLD",file=sys.stderr);raise SystemExit(2) from None
+    except (ValueError,OSError,TypeError,KeyError) as exc:
+        print(hold_marker(exc),file=sys.stderr);raise SystemExit(2) from None

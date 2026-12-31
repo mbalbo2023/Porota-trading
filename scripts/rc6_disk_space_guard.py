@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 
@@ -11,6 +12,22 @@ def load_policy(path: str | Path) -> dict:
     if int(data.get("schema_version", 0)) != 1:
         raise ValueError("unsupported disk policy schema")
     return data
+
+
+def _nonnegative_int(value, label: str) -> int:
+    # Artifact sizes and storage measurements are integer byte counts.
+    # Never truncate a float or convert a boolean into apparent capacity.
+    if type(value) is not int or value < 0:
+        raise ValueError("INVALID_DISK_NUMERIC:" + label)
+    return value
+
+
+def _percentage(value, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("INVALID_DISK_NUMERIC:" + label)
+    if not 0 <= value <= 100 or not math.isfinite(value):
+        raise ValueError("INVALID_DISK_NUMERIC:" + label)
+    return float(value)
 
 
 def required_pretransfer_free(
@@ -22,12 +39,15 @@ def required_pretransfer_free(
     deploy = policy["deploy"]["pretransfer_formula"]
     disk = policy["disk"]
     calculated = (
-        int(image_tar_bytes) * int(deploy["image_tar_multiplier"])
-        + int(image_unpacked_bytes) * int(deploy["image_unpacked_multiplier"])
-        + int(bundle_bytes) * int(deploy["bundle_multiplier"])
-        + int(deploy["fixed_headroom_bytes"])
+        _nonnegative_int(image_tar_bytes, "image_tar_bytes")
+        * _nonnegative_int(deploy["image_tar_multiplier"], "image_tar_multiplier")
+        + _nonnegative_int(image_unpacked_bytes, "image_unpacked_bytes")
+        * _nonnegative_int(deploy["image_unpacked_multiplier"], "image_unpacked_multiplier")
+        + _nonnegative_int(bundle_bytes, "bundle_bytes")
+        * _nonnegative_int(deploy["bundle_multiplier"], "bundle_multiplier")
+        + _nonnegative_int(deploy["fixed_headroom_bytes"], "fixed_headroom_bytes")
     )
-    return max(int(disk["deploy_pretransfer_min_free_bytes"]), calculated)
+    return max(_nonnegative_int(disk["deploy_pretransfer_min_free_bytes"], "deploy_pretransfer_min_free_bytes"), calculated)
 
 
 def evaluate(
@@ -36,9 +56,12 @@ def evaluate(
     required_bytes: int,
     policy: dict,
 ) -> tuple[bool, dict]:
-    min_inode = float(policy["disk"]["min_inode_free_percent"])
-    ok_space = int(available_bytes) >= int(required_bytes)
-    ok_inode = float(inode_free_percent) >= min_inode
+    min_inode = _percentage(policy["disk"]["min_inode_free_percent"], "min_inode_free_percent")
+    available_bytes = _nonnegative_int(available_bytes, "available_bytes")
+    required_bytes = _nonnegative_int(required_bytes, "required_bytes")
+    inode_free_percent = _percentage(inode_free_percent, "inode_free_percent")
+    ok_space = available_bytes >= required_bytes
+    ok_inode = inode_free_percent >= min_inode
     payload = {
         "available_bytes": int(available_bytes),
         "required_bytes": int(required_bytes),
@@ -63,25 +86,35 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    policy = load_policy(args.policy)
-    required = (
-        int(policy["disk"]["post_cleanup_min_free_bytes"])
-        if args.phase == "postload"
-        else required_pretransfer_free(
-            args.image_tar_bytes, args.image_unpacked_bytes, args.bundle_bytes, policy
+    try:
+        policy = load_policy(args.policy)
+        required = (
+            _nonnegative_int(policy["disk"]["post_cleanup_min_free_bytes"], "post_cleanup_min_free_bytes")
+            if args.phase == "postload"
+            else required_pretransfer_free(
+                args.image_tar_bytes, args.image_unpacked_bytes, args.bundle_bytes, policy
+            )
         )
-    )
 
-    if args.available_bytes is None or args.inode_free_percent is None:
-        print(f"RC6_DISK_REQUIRED_PRETRANSFER_FREE={required}")
-        return 0
+        # Both absent is an explicitly calculation-only call. One absent is
+        # incomplete measurement and must not use the successful calculator.
+        if args.available_bytes is None and args.inode_free_percent is None:
+            print(f"RC6_DISK_REQUIRED_PRETRANSFER_FREE={required}")
+            return 0
+        if args.available_bytes is None or args.inode_free_percent is None:
+            raise ValueError("INCOMPLETE_DISK_MEASUREMENT")
 
-    ok, payload = evaluate(
-        args.available_bytes,
-        args.inode_free_percent,
-        required,
-        policy,
-    )
+        ok, payload = evaluate(
+            args.available_bytes,
+            args.inode_free_percent,
+            required,
+            policy,
+        )
+    except (ValueError, TypeError, KeyError, OSError):
+        if args.json:
+            print(json.dumps({"status": "RED", "reason": "INVALID_DISK_MEASUREMENT_OR_POLICY"}, sort_keys=True))
+        print("RC6_DISK_MEASUREMENT=RED|INVALID_DISK_MEASUREMENT_OR_POLICY")
+        return 42
     if args.json:
         print(json.dumps(payload, sort_keys=True))
     prefix = "RC6_DISK_POSTLOAD_RESERVE" if args.phase == "postload" else "RC6_DISK_PRETRANSFER_PREFLIGHT"

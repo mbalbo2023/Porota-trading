@@ -41,6 +41,13 @@ def build_product(base):
     r=step['run']
     old='custody_pins=(dd22a1b0761cc4f231813edb6b502d1dd21bb8de 5116bd6a51f06c34d5d238bc8ab5fae019e026ee)'
     r=replace_once(r,old,old[:-1]+' '+A.BASE_SOURCE+')')
+    # A shallow source checkout may not transport a disconnected fetched
+    # commit/tree during clone. The exact pinned fetches must precede the
+    # historical checkout, not follow it. Canonical product remains unchanged.
+    old='  "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"\n'
+    r=replace_once(r,old,'')
+    old='  "${git_clean[@]}" -C "$target" remote remove origin'
+    r=replace_once(r,old,'  "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"\n'+old)
     old='copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"'
     r=replace_once(r,old,old+'\ncopy_candidate "$repo" "$scratch/legacy" '+A.BASE_SOURCE+' '+A.BASE_TREE+' "${custody_pins[@]}"')
     old='launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so'
