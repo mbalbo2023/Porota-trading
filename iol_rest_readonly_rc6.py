@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
+from http.client import IncompleteRead
 import json
 import math
 import os
@@ -315,6 +316,13 @@ class IOLRestReadOnly:
                     status = str(code) if type(code) is int else "HTTP_STATUS_UNAVAILABLE"
                     raw = response.read(RESPONSE_LIMIT + 1)
                     body_bytes = len(raw)
+                    # HTTPResponse.read(amt) can return early at EOF without
+                    # raising on Content-Length truncation. A valid JSON
+                    # prefix is not a complete receipt. Preserve the existing
+                    # oversize guard when the read hit our deliberate limit.
+                    remaining = getattr(response, "length", None)
+                    if body_bytes <= RESPONSE_LIMIT and type(remaining) is int and remaining > 0:
+                        raise IncompleteRead(b"", remaining)
                 wire_ended = time.monotonic()
             except HTTPError as exc:
                 with exc:
@@ -324,7 +332,11 @@ class IOLRestReadOnly:
                         self.governor.trip(retry_after)
                     raise IOLRestError("IOL_REST_HTTP_ERROR", status_code=exc.code,
                                        retry_after=retry_after) from None
-            except (URLError, TimeoutError, OSError):
+            except (URLError, TimeoutError, OSError, IncompleteRead) as error:
+                if isinstance(error, IncompleteRead):
+                    # A rejected/incomplete HTTP envelope cannot establish
+                    # the clean local-grant transition.
+                    self._local_grant_window = None
                 status = "TRANSPORT_ERROR"
                 raise IOLRestError("IOL_REST_TRANSPORT_UNAVAILABLE", failure_class="TRANSPORT") from None
             try:
