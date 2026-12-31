@@ -4836,12 +4836,12 @@
       "scripts/rc6_ancestor_boundary_ci_workflow_contract_v3.py": "0fc8875e8840ac7543348f22867366171c97896de34f3781d794811b310a83c7",
       "scripts/rc6_ancestor_boundary_declaration_quorum_v3.py": "00e1c8696881a3de95214dcf6f201960a0ef92d938474a47fc1d79530633ceb5",
       "scripts/rc6_ancestor_boundary_diagnostic_ci_jobs_v3.py": "1dd7f08e4a2dde7450f33845d368b81bad78567a9c91ffa565b62d86d8bd93c7",
-      "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py": "9c20be8d1f38cd9a836aec779972ab73ba5f9acd65df767eb0205ff7321e88df",
+      "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py": "1b853a2eca01adfd6e8dd2afa617bef116140a4f2e135cd55a0ecd4f8ecee015",
       "scripts/rc6_ancestor_boundary_node_routes_v3.py": "d709f48e25bcb1d085c32dac97a9d162031c661f7ff47474477aff0c2e3e562f",
       "scripts/rc6_ancestor_boundary_prior_receipt_job_v3.py": "6a5ce217d84f6974b5310db68bb22fcdaca1435313ecc216c2213ce7b4071ddb",
       "scripts/rc6_ancestor_boundary_route_diagnostic_v3.py": "6c0655dfd4364a51b9f232d88c392e812351241a7dec924165f2ac3dae71eb8d",
       "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py": "0859e01780ea4fd70c8ca75659e72440e0ce720f0149e365b4cddad8d70b079a",
-      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "e7bc77f47134955843bb6e2ad3e78fc29d55136312b9e183c989c4f7d6cd509d"
+      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "003b9f22aee6054350b1a0f3ad74aee10961c4cf907d278f1bc427f4234d9eff"
     },
     "observation_authority": false,
     "previous_custody_revision_sha256": "b33196e5fd266cbc0334bc41e57c2f1c8846530a726b81427edfd83f15602ccd",

@@ -1,5 +1,8 @@
 """Read-only V3 route diagnostic receipt. RED accepted solely as observation.
 
+Historical run SHA and merge parents are immutable. Nested PR details in
+GitHub run REST are a mutable live projection. RED is observation only.
+
 Not the CI selector witness/admission verifier. No actor lease, host access,
 release authority or test delegation is possible from this module. Raw pytest
 parameter values/tracebacks are neither retained nor fetched.
@@ -21,6 +24,78 @@ ROLES={"product":(jobs_contract.PRODUCT,jobs_contract.PRODUCT_FILE),
        "control":(jobs_contract.CONTROL,jobs_contract.CONTROL_FILE)}
 FALSE={**dict.fromkeys(selector.FALSE_FIELDS,False),**routes.FALSE,
        "mutation_authority":False,"dispatch_authority":False,"root_authority":False}
+# Independently reviewed immutable coordinates and stable PR identity. Only
+# explicit prior-observation mode uses these coordinates.
+PRIOR_EXACT = {
+    "candidate_sha": "c5d37e95ca89a77c6171a21d4e50ea40492c9647",
+    "candidate_tree": "bd48333d2618fd89fe9316ec39a5503ac6bbf6f8",
+    "workflow_sha": "fbccf04212b2ec89a21c0956197b1a412fdc8150",
+    "run_id": 52982247380, "run_attempt": 1,
+}
+PRIOR_BASE_SHA = "22937d5d15ad3b5c02784cc2e286f34785234cf1"
+PRIOR_PULL_ID = 6162143013
+PRIOR_WORKFLOW_ID = 339026861
+PRIOR_PULL_URL = "https://api.github.com/repos/mbalbo2023/Porota-trading/pulls/1499"
+PRIOR_REPO_URL = "https://api.github.com/repos/mbalbo2023/Porota-trading"
+
+
+def pull_pair(row, expected):
+    """Validate exact PR identity; its branch SHA pair is not historical proof."""
+    need(fields(row, {"id": PRIOR_PULL_ID, "number": expected["pull_number"],
+                      "url": PRIOR_PULL_URL}), "PULL_IDENTITY")
+    pair = []
+    for side, ref in (("head", expected["head_branch"]), ("base", "main")):
+        branch = row.get(side)
+        need(fields(branch, {"ref": ref}) and selector.sha(branch.get("sha"))
+             and fields(branch.get("repo"), {"id": expected["repository_id"],
+                        "url": PRIOR_REPO_URL, "name": "Porota-trading"}), "PULL_BRANCH_REPO")
+        pair.append(branch["sha"])
+    return tuple(pair)
+
+
+def live_pull_pair(event, expected):
+    """Validate the independently obtained current runner pull_request event.
+
+    The caller MUST establish runner event-file custody without executing
+    current candidate code. This pure verifier never confers token authority
+    on caller-supplied fixtures.
+    """
+    expected_identity(expected)
+    need(fields(expected, PRIOR_EXACT), "EXACT_PRIOR_ONLY")
+    need(fields(event, {"number": expected["pull_number"]})
+         and transport.repo(event.get("repository")), "LIVE_PULL_CONTEXT")
+    row = event.get("pull_request")
+    need(fields(row, {"draft": True, "state": "open"}), "LIVE_DRAFT_PULL")
+    pair = pull_pair(row, expected)
+    for side in ("head", "base"):
+        need(transport.repo(row[side]["repo"]), "LIVE_PULL_REPO")
+    return pair
+
+
+def verify_prior_pull(run, attempt, merge, expected, live_event):
+    """Bind immutable history and stable nested PR metadata independently."""
+    expected_identity(expected)
+    live_pair = live_pull_pair(live_event, expected)
+    historical = (expected["candidate_sha"], PRIOR_BASE_SHA)
+    def snapshot(row):
+        pulls = row.get("pull_requests")
+        need(type(pulls) is list and len(pulls) == 1, "PULL_CARDINALITY")
+        pair = pull_pair(pulls[0], expected)
+        need(pair in (historical, live_pair), "PULL_SNAPSHOT_PAIR")
+        return pulls[0]
+    nested = snapshot(run)
+    need(nested == snapshot(attempt), "PULL_SNAPSHOT")
+    parents = merge.get("parents")
+    need(fields(merge, {"sha": expected["workflow_sha"]}) and type(parents) is list
+         and len(parents) == 2 and fields(parents[0], {"sha": PRIOR_BASE_SHA})
+         and fields(parents[1], {"sha": expected["candidate_sha"]})
+         and fields(merge.get("tree"), {"sha": expected["candidate_tree"]}), "PULL_MERGE")
+    observed_pair = pull_pair(nested, expected)
+    return {"kind": "HISTORICAL_PAIR" if observed_pair == historical else "RUNNER_EVENT_PAIR",
+            "pull_id": PRIOR_PULL_ID, "pull_number": expected["pull_number"],
+            "historical_base_sha": PRIOR_BASE_SHA,
+            "event_head_sha": live_pair[0], "event_base_sha": live_pair[1]}
+
 PHASES={"setup","call","teardown"}
 OUTCOMES={"passed","failed","skipped"}
 
@@ -193,12 +268,15 @@ def artifact_member(raw,member):
     return payload,value
 
 
-def verify_with_client(client, *, expected, manifest, verification, sources, policy, workflow_raw):
+def verify_with_client(client, *, expected, manifest, verification, sources, policy, workflow_raw, prior_live_event=None):
     """Pure verification of API-shaped records; injected clients are untrusted.
 
     The caller must independently establish candidate/run coordinates and
-    reviewed source pins. Only verify_official_readonly instantiates the exact
-    pinned GitHub REST transport. No source or runtime authority is returned.
+    reviewed source pins. Explicit prior_live_event is accepted only for the
+    exact historical run and must come from the independently authenticated
+    current runner pull_request event. The default same-run contract is
+    unchanged. Only verify_official_readonly instantiates the exact pinned
+    GitHub REST transport. No source or runtime authority is returned.
     """
     try:
         expected_identity(expected);declared=independent_declarations(manifest,verification,sources,policy)
@@ -208,11 +286,13 @@ def verify_with_client(client, *, expected, manifest, verification, sources, pol
         actual=guard._ancestor_boundary_v3_yaml_bytes(workflow_raw);base=selector.project_previous_ci(actual)
         need(selector.project_previous_ci_bytes(workflow_raw) and actual["jobs"].keys()>=jobs_contract.JOB_KEYS,"SOURCE_GRAPH")
         fixed=jobs_contract.diagnostic_jobs(base);need(all(actual["jobs"][k]==v for k,v in fixed.items()),"DIAGNOSTIC_GRAPH")
-        snapshots={}
+        snapshots={};prior_binding={}
         def observe(path):
             data=transport.record(client,path);snapshots[path]=data;return data
         workflow=observe("/actions/workflows/ci.yml")
         need(selector.positive(workflow.get("id")) and fields(workflow,{"name":transport.WORKFLOW_NAME,"path":selector.WORKFLOW,"state":"active"}),"WORKFLOW")
+        if prior_live_event is not None:
+            need(fields(expected,PRIOR_EXACT) and fields(workflow,{"id":PRIOR_WORKFLOW_ID}),"EXACT_PRIOR_ONLY")
         run_path=f'/actions/runs/{expected["run_id"]}';attempt_path=run_path+f'/attempts/{expected["run_attempt"]}'
         run,attempt=observe(run_path),observe(attempt_path)
         result,run_window=verify_run(run,expected,workflow["id"]);attempt_result,window=verify_run(attempt,expected,workflow["id"])
@@ -221,14 +301,18 @@ def verify_with_client(client, *, expected, manifest, verification, sources, pol
         need(fields(commit,{"sha":expected["candidate_sha"]}) and fields(commit.get("tree"),{"sha":expected["candidate_tree"]}),"TREE")
         transport.workflow_bytes(client,expected["candidate_sha"],ci_pin)
         if expected["event"]=="pull_request":
-            def pull(snapshot):
-                pr=[p for p in snapshot.get("pull_requests",[]) if fields(p,{"number":expected["pull_number"]})]
-                need(len(pr)==1 and fields(pr[0].get("head"),{"sha":expected["candidate_sha"]}) and type(pr[0].get("base")) is dict
-                     and selector.sha(pr[0]["base"].get("sha")),"PULL_IDENTITY");return pr[0]["base"]["sha"]
-            base_sha=pull(attempt);need(pull(run)==base_sha,"PULL_SNAPSHOT")
-            merge=observe("/git/commits/"+expected["workflow_sha"]);parents=merge.get("parents")
-            need(fields(merge,{"sha":expected["workflow_sha"]}) and type(parents) is list and len(parents)==2
-                 and fields(parents[0],{"sha":base_sha}) and fields(parents[1],{"sha":expected["candidate_sha"]}),"PULL_MERGE")
+            if prior_live_event is None:
+                def pull(snapshot):
+                    pr=[p for p in snapshot.get("pull_requests",[]) if fields(p,{"number":expected["pull_number"]})]
+                    need(len(pr)==1 and fields(pr[0].get("head"),{"sha":expected["candidate_sha"]}) and type(pr[0].get("base")) is dict
+                         and selector.sha(pr[0]["base"].get("sha")),"PULL_IDENTITY");return pr[0]["base"]["sha"]
+                base_sha=pull(attempt);need(pull(run)==base_sha,"PULL_SNAPSHOT")
+                merge=observe("/git/commits/"+expected["workflow_sha"]);parents=merge.get("parents")
+                need(fields(merge,{"sha":expected["workflow_sha"]}) and type(parents) is list and len(parents)==2
+                     and fields(parents[0],{"sha":base_sha}) and fields(parents[1],{"sha":expected["candidate_sha"]}),"PULL_MERGE")
+            else:
+                merge=observe("/git/commits/"+expected["workflow_sha"])
+                prior_binding={"prior_pull_binding":verify_prior_pull(run,attempt,merge,expected,prior_live_event)}
             transport.workflow_bytes(client,expected["workflow_sha"],ci_pin)
         rows=transport.listing(observe(attempt_path+"/jobs?per_page=100"),"jobs")
         def one(name):
@@ -264,7 +348,7 @@ def verify_with_client(client, *, expected, manifest, verification, sources, pol
         return {"schema":"rc6.v3-route-diagnostic-receipt.v2","state":"SAME_RUN_DIAGNOSTIC_EVIDENCE_MATCH_ONLY","run_conclusion":result,
             "parent_job_conclusions":originals,"roles":role_results,"run_id":expected["run_id"],"run_attempt":expected["run_attempt"],
             "candidate_sha":expected["candidate_sha"],"candidate_tree":expected["candidate_tree"],"workflow_sha":expected["workflow_sha"],
-            "remote_authentication":"CALLER_CLIENT_MUST_BE_TRUSTED","legacy_parent_suite_equivalence":"NO_VERIFICADO","runtime":"NO_VERIFICADO",**FALSE}
+            "remote_authentication":"CALLER_CLIENT_MUST_BE_TRUSTED","legacy_parent_suite_equivalence":"NO_VERIFICADO","runtime":"NO_VERIFICADO",**prior_binding,**FALSE}
     except Hold:raise
     except Exception:raise Hold("V3_DIAGNOSTIC_RECEIPT_UNVERIFIED") from None
 

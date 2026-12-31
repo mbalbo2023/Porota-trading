@@ -789,3 +789,83 @@ class DiagnosticReceiptTests(unittest.TestCase):
             if defect=='authority':bad['selector_admission']=True
             if defect=='v3_false':bad['source_has_v3_custody']=False
             with self.subTest(defect=defect),self.assertRaises(DR.Hold):DR.verify_role(bad,role='product',expected=exp,declared=dec['product'])
+
+class PriorDiagnosticMutablePullTests(unittest.TestCase):
+    """Synthetic runner event + prior run records; no API/session authority."""
+
+    def prior_fixture(self):
+        expected = {
+            "repository": R.REPOSITORY, "repository_id": R.REPO_ID,
+            "workflow": s.WORKFLOW, "event": "pull_request",
+            "head_branch": D.PULL_BRANCH, "pull_number": D.PULL_NUMBER,
+            "candidate_sha": "c5d37e95ca89a77c6171a21d4e50ea40492c9647",
+            "candidate_tree": "bd48333d2618fd89fe9316ec39a5503ac6bbf6f8",
+            "workflow_sha": "fbccf04212b2ec89a21c0956197b1a412fdc8150",
+            "run_id": 52982247380, "run_attempt": 1,
+        }
+        repo = {"id": R.REPO_ID, "url": "https://api.github.com/repos/mbalbo2023/Porota-trading",
+                "name": "Porota-trading"}
+        historical_base = "22937d5d15ad3b5c02784cc2e286f34785234cf1"
+        current_head = "dac9c302b5ead47f66d604740560997011bdc375"
+        pr = {"id": 6162143013, "number": 1499, "url": repo["url"] + "/pulls/1499",
+              "head": {"sha": current_head, "ref": D.PULL_BRANCH, "repo": deepcopy(repo)},
+              "base": {"sha": historical_base, "ref": "main", "repo": deepcopy(repo)}}
+        event = {"number": 1499, "repository": {**repo, "full_name": R.REPOSITORY},
+                 "pull_request": {**deepcopy(pr), "draft": True, "state": "open"}}
+        for side in ("head", "base"):
+            event["pull_request"][side]["repo"]["full_name"] = R.REPOSITORY
+        run = {"pull_requests": [deepcopy(pr)]}
+        attempt = deepcopy(run)
+        merge = {"sha": expected["workflow_sha"], "tree": {"sha": expected["candidate_tree"]},
+                 "parents": [{"sha": historical_base}, {"sha": expected["candidate_sha"]}]}
+        return run, attempt, merge, expected, event
+
+    def test_prior_diagnostic_nested_live_projection_and_historical_projection(self):
+        run, attempt, merge, expected, event = self.prior_fixture()
+        observed = DR.verify_prior_pull(run, attempt, merge, expected, event)
+        self.assertEqual(observed["kind"], "RUNNER_EVENT_PAIR")
+        self.assertEqual(observed["historical_base_sha"], merge["parents"][0]["sha"])
+        for row in (run, attempt):
+            row["pull_requests"][0]["head"]["sha"] = expected["candidate_sha"]
+        self.assertEqual(DR.verify_prior_pull(run, attempt, merge, expected, event)["kind"], "HISTORICAL_PAIR")
+
+    def test_prior_diagnostic_rejects_scope_pair_snapshot_and_merge_drift(self):
+        for defect in ("other_id", "other_number", "other_url", "head_ref", "base_ref",
+                       "head_repo", "base_repo", "mixed_pair", "unknown_head", "split_snapshot",
+                       "extra_pr", "null_repo", "bad_sha", "mutable_parent", "wrong_merge_tree",
+                       "wrong_merge", "wrong_historical_head", "reversed", "three_parents",
+                       "current_run", "event_foreign_repo", "event_not_draft", "event_closed",
+                       "event_foreign_number", "event_foreign_pr_id", "event_bad_full_name"):
+            run, attempt, merge, expected, event = self.prior_fixture()
+            if defect in ("other_id", "other_number", "other_url", "head_ref", "base_ref", "head_repo", "base_repo",
+                          "mixed_pair", "unknown_head", "extra_pr", "null_repo", "bad_sha"):
+                for row in (run, attempt):
+                    pr = row["pull_requests"][0]
+                    if defect == "other_id": pr["id"] += 1
+                    if defect == "other_number": pr["number"] += 1
+                    if defect == "other_url": pr["url"] += "0"
+                    if defect == "head_ref": pr["head"]["ref"] = "wrong"
+                    if defect == "base_ref": pr["base"]["ref"] = "wrong"
+                    if defect == "head_repo": pr["head"]["repo"]["id"] += 1
+                    if defect == "base_repo": pr["base"]["repo"]["url"] = "wrong"
+                    if defect == "mixed_pair": pr["base"]["sha"] = "d"*40
+                    if defect == "unknown_head": pr["head"]["sha"] = "d"*40
+                    if defect == "extra_pr": row["pull_requests"].append(deepcopy(pr))
+                    if defect == "null_repo": pr["head"]["repo"] = None
+                    if defect == "bad_sha": pr["head"]["sha"] = "x"
+            elif defect == "split_snapshot": attempt["pull_requests"][0]["head"]["sha"] = expected["candidate_sha"]
+            elif defect == "mutable_parent": merge["parents"][0]["sha"] = "d"*40
+            elif defect == "wrong_merge_tree": merge["tree"]["sha"] = "d"*40
+            elif defect == "wrong_merge": merge["sha"] = "d"*40
+            elif defect == "wrong_historical_head": merge["parents"][1]["sha"] = "d"*40
+            elif defect == "reversed": merge["parents"].reverse()
+            elif defect == "three_parents": merge["parents"].append({"sha": "d"*40})
+            elif defect == "current_run": expected["run_id"] += 1
+            elif defect == "event_foreign_repo": event["repository"]["id"] += 1
+            elif defect == "event_not_draft": event["pull_request"]["draft"] = False
+            elif defect == "event_closed": event["pull_request"]["state"] = "closed"
+            elif defect == "event_foreign_number": event["number"] += 1
+            elif defect == "event_foreign_pr_id": event["pull_request"]["id"] += 1
+            elif defect == "event_bad_full_name": event["pull_request"]["head"]["repo"]["full_name"] = "other/repo"
+            with self.subTest(defect=defect), self.assertRaises(DR.Hold):
+                DR.verify_prior_pull(run, attempt, merge, expected, event)

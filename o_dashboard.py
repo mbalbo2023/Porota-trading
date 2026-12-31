@@ -1602,7 +1602,7 @@ def testing_estado(token: str = Query(default=""),
 
 # Extensiones v16.3: seguridad, Telegram y diagnósticos sin red.
 import bc_dashboard_v163
-bc_dashboard_v163.install(app, _check_auth)
+bc_dashboard_v163.install(app, _check_auth, diagnostics_database_path=lambda: bg_paper_dashboard.DB_PATH)
 
 # v16.3.4 — modo de simulacion productiva aislado.
 import bg_paper_dashboard
