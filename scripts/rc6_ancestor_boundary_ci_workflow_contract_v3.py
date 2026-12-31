@@ -37,6 +37,9 @@ def extend_ci_workflow(base):
     from scripts import rc6_ancestor_boundary_diagnostic_ci_jobs_v3 as diagnostics
     need(not diagnostics.JOB_KEYS & set(jobs),"DIAGNOSTIC_JOB_EXISTS")
     jobs.update(diagnostics.diagnostic_jobs(base))
+    from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as prior
+    need(prior.JOB not in jobs,"PRIOR_RECEIPT_JOB_EXISTS")
+    jobs[prior.JOB]=prior.job()
     app=jobs["application"]
     app["needs"].append(JOB)
     step=app["steps"][0]; step["env"].update({"V3_SELECTOR_RESULT":"${{ needs['"+JOB+"'].result }}",
@@ -86,6 +89,8 @@ def project_previous_ci(proposed):
         jobs=base["jobs"]; need(jobs.pop(JOB)==workflow_job(),"CI_JOB_DRIFT")
         from scripts import rc6_ancestor_boundary_diagnostic_ci_jobs_v3 as diagnostics
         observed_diagnostics={key:jobs.pop(key) for key in diagnostics.JOB_KEYS}
+        from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as prior
+        need(jobs.pop(prior.JOB)==prior.job(),"PRIOR_RECEIPT_JOB_DRIFT")
         app=jobs["application"]; need(type(app["needs"]) is list and app["needs"].count(JOB)==1 and app["needs"][-1]==JOB,"CI_DEPENDENCY_DRIFT")
         app["needs"].pop()
         step=app["steps"][0]

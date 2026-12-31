@@ -279,6 +279,10 @@ PREOPEN_BYMA_RED_REASONS = frozenset((
 PREOPEN_CAPTURE_LIMIT = 1024 * 1024
 PREOPEN_T10_FILE = "preopen-last-t10.json"
 PREOPEN_T10_SCHEMA = "porota.rc6.scheduled-t10.v1"
+# Reviewed porota-preopen-rc6.service TimeoutStartSec=5min. Charge the
+# whole rootless turn, and reserve time for child termination and receipt.
+PREOPEN_SERVICE_BUDGET_SECONDS = 5 * 60
+PREOPEN_SERVICE_RESERVE_SECONDS = 10
 PREOPEN_T10_COORDINATES = ("source_sha", "source_tree", "image_id", "attempt")
 
 
@@ -1327,21 +1331,33 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                 # Keep its complete output private; journal only allowlisted metadata.
                 with tempfile.TemporaryFile(dir=identity.state) as output:
                     started = datetime.now(timezone.utc)
-                    try:
-                        result = run(command, cwd=root, env=env, check=False, stdout=output,
-                                     stderr=subprocess.DEVNULL, timeout=600)
-                    except subprocess.TimeoutExpired:
+                    deadline = started_at + PREOPEN_SERVICE_BUDGET_SECONDS - PREOPEN_SERVICE_RESERVE_SECONDS
+                    remaining = deadline - monotonic()
+                    result, failure_reason, receipt_code = None, None, None
+                    if remaining <= 0:
+                        failure_reason = "PREOPEN_SERVICE_BUDGET_EXHAUSTED"
+                    else:
                         try:
-                            persist_scheduled_t10(identity, current, started, None, 124)
-                        except (OSError, Hold):
-                            pass  # The diagnostic cannot change the admission result.
-                        raise
-                    child = _read_preopen_child(output)
+                            result = run(command, cwd=root, env=env, check=False, stdout=output,
+                                         stderr=subprocess.DEVNULL, timeout=remaining)
+                            receipt_code = result.returncode
+                        except subprocess.TimeoutExpired:
+                            failure_reason, receipt_code = "PREOPEN_CHILD_TIMEOUT", 124
+                        else:
+                            if monotonic() >= deadline:
+                                failure_reason, receipt_code = "PREOPEN_SERVICE_BUDGET_EXHAUSTED", 124
+                    # Partial or late output must never become a scheduled
+                    # T-10 GREEN diagnostic, even if the child emitted JSON.
+                    child = _read_preopen_child(output) if failure_reason is None else None
                     try:
-                        persist_scheduled_t10(identity, current, started, child, result.returncode)
+                        persist_scheduled_t10(identity, current, started, child, receipt_code)
                     except (OSError, Hold):
-                        pass
-                    if result.returncode != 0:
+                        pass  # The diagnostic cannot change the admission result.
+                    if failure_reason is not None:
+                        preopen_failure = {"failure_signature": failure_reason, "preopen_red_checks": [],
+                                           "child_exit_code": result.returncode if result is not None else receipt_code,
+                                           "exit_code": 1}
+                    elif result.returncode != 0:
                         receipt = _preopen_red_summary(child) if result.returncode == 2 else None
                         signature = ("PREOPEN_RED_CHECKS" if receipt is not None else
                                      "PREOPEN_CHILD_RECEIPT_UNVERIFIED" if result.returncode == 2 else

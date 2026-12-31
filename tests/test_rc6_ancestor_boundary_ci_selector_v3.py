@@ -237,6 +237,141 @@ class TestSelectorWitness(unittest.TestCase):
                 for n,v in members.items():archive.writestr(n,v)
             with self.assertRaises(ValueError):R.artifact_member(badzip.getvalue())
 
+    def test_actual_current_aggregate_shell_requires_every_exact_context_and_selector(self):
+        # Execute the actual workflow shell, not a reimplemented model. Its
+        # predecessor test intentionally lacked the additive V3 selector
+        # outputs; preserve all old denial cases plus new selector custody.
+        raw=(ROOT/s.WORKFLOW).read_bytes()
+        current=g._ancestor_boundary_v3_yaml_bytes(raw)
+        command=current["jobs"]["application"]["steps"][0]["run"]
+        good={"INFRA_RESULT":"success","PRODUCT_RESULT":"success","CONTROL_RESULT":"success",
+              "PRODUCT_SCOPE":"APPLICATION","CONTROL_SCOPE":"APPLICATION",
+              "EXPECTED_SHA":"a"*40,"PRODUCT_SHA":"a"*40,"CONTROL_SHA":"a"*40,
+              "PRODUCT_TREE":"b"*40,"CONTROL_TREE":"b"*40,
+              "V3_SELECTOR_RESULT":"success","V3_SELECTOR_SHA":"a"*40,"V3_SELECTOR_TREE":"b"*40,
+              "V3_SELECTOR_WITNESS_SHA256":"c"*64,"V3_SELECTOR_ARTIFACT_ID":"123",
+              "V3_SELECTOR_ARTIFACT_DIGEST":"d"*64}
+        cases=[({},True),({"PRODUCT_SCOPE":"CONTROL_PLANE_ONLY","CONTROL_SCOPE":"CONTROL_PLANE_ONLY"},True)]
+        cases += [({key:value},False) for key in ("INFRA_RESULT","PRODUCT_RESULT","CONTROL_RESULT","V3_SELECTOR_RESULT")
+                  for value in ("failure","cancelled","skipped","")]
+        cases += [({key:value},False) for key,value in (
+            ("PRODUCT_SCOPE",""),("CONTROL_SCOPE","CONTROL_PLANE_ONLY"),("EXPECTED_SHA",""),
+            ("PRODUCT_SHA","c"*40),("CONTROL_SHA","c"*40),("PRODUCT_TREE",""),("CONTROL_TREE","c"*40),
+            ("V3_SELECTOR_SHA","c"*40),("V3_SELECTOR_TREE","c"*40),("V3_SELECTOR_WITNESS_SHA256",""),
+            ("V3_SELECTOR_WITNESS_SHA256","z"*64),("V3_SELECTOR_ARTIFACT_ID","0"),("V3_SELECTOR_ARTIFACT_ID","01"),
+            ("V3_SELECTOR_ARTIFACT_ID","-7"),("V3_SELECTOR_ARTIFACT_DIGEST","f"*63),("V3_SELECTOR_ARTIFACT_DIGEST","x"*64),
+        )]
+        with tempfile.TemporaryDirectory() as td:
+            summary=Path(td)/"summary"
+            for changes,expected in cases:
+                with self.subTest(changed=tuple(changes),expected=expected):
+                    summary.unlink(missing_ok=True)
+                    env={"PATH":os.defpath,"GITHUB_STEP_SUMMARY":str(summary),**good,**changes}
+                    result=subprocess.run(["bash","-c",command],env=env,capture_output=True,timeout=10)
+                    self.assertEqual(result.returncode==0,expected)
+                    self.assertEqual(summary.is_file(),expected)
+                    if expected:self.assertEqual(summary.read_text(),"SOURCE_REGRESSION_QUORUM=GREEN|release=NO_VERIFICADO|runtime=NO_VERIFICADO\n")
+            for key in good:
+                with self.subTest(missing=key):
+                    summary.unlink(missing_ok=True)
+                    env={"PATH":os.defpath,"GITHUB_STEP_SUMMARY":str(summary),**good};del env[key]
+                    result=subprocess.run(["bash","-c",command],env=env,capture_output=True,timeout=10)
+                    self.assertNotEqual(result.returncode,0);self.assertFalse(summary.exists())
+
+    def test_current_catalog_and_legacy_projection_both_fail_closed(self):
+        # Both actual-source contracts remain live: candidate and immutable
+        # predecessor graph. No historical row is rewritten to claim 23.
+        observed=g.verify(ROOT)
+        self.assertEqual(observed["catalog_size"],23)
+        self.assertTrue(observed["ancestor_boundary_v3_source_custody"])
+        for key in ("automatic_go","release_admission","ancestor_boundary_v3_selector_admitted"):
+            self.assertIs(observed[key],False)
+        self.assertEqual(observed["runtime"],"NO_VERIFICADO")
+        raw=(ROOT/s.WORKFLOW).read_bytes();old=s.project_previous_ci_bytes(raw)
+        previous=g._ancestor_boundary_v3_yaml_bytes(old)
+        g._control_custody_observation_contract(previous)
+        g._inspect_jobs("CI_OFFHOST",previous,compact=True)
+        manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes())
+        actual={p.name for p in (ROOT/g.WORKFLOWS).iterdir() if p.suffix.lower() in {".yml",".yaml"}}
+        hist,names,has_v3=g._ancestor_boundary_v3_projection(ROOT,manifest,actual,managed=True)
+        self.assertTrue(has_v3);self.assertEqual(len(names),22)
+        self.assertTrue(a.FILENAME in actual and a.FILENAME not in names)
+        self.assertEqual(hist,g.ancestor_boundary_v3_previous_manifest(manifest))
+        for defect in ("drop_actor_row","drop_custody_row","drop_actor_workflow","predecessor_row_drift"):
+            changed=deepcopy(manifest);untrusted=set(actual)
+            if defect=="drop_actor_row":del changed[a.REVISION]
+            if defect=="drop_custody_row":del changed[C.REVISION]
+            if defect=="drop_actor_workflow":untrusted.remove(a.FILENAME)
+            if defect=="predecessor_row_drift":changed[a.PREVIOUS_CUSTODY_REVISION]["automatic_go"]=True
+            with self.subTest(defect=defect),self.assertRaises(g.WorkflowAuthorityRed):
+                g._ancestor_boundary_v3_projection(ROOT,changed,untrusted,managed=True)
+
+    def test_exact_prior_receipt_job_offhost_token_step_and_no_aggregate_authority(self):
+        from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as P
+        import ast
+        proposed=g._yaml(ROOT/s.WORKFLOW);base=s.project_previous_ci(proposed)
+        job=proposed["jobs"][P.JOB]
+        self.assertEqual(job,P.job())
+        self.assertEqual(job["permissions"],{"contents":"read","actions":"read"})
+        self.assertEqual(job["if"],D.PULL_ONLY_IF)
+        self.assertNotIn("outputs",job);self.assertNotIn("environment",job)
+        self.assertNotIn(P.JOB,proposed["jobs"]["application"]["needs"])
+        self.assertEqual(job["steps"][0]["with"]["ref"],P.PRIOR["candidate_sha"])
+        self.assertEqual(job["steps"][1]["with"]["ref"],a.BASE_SOURCE)
+        self.assertFalse(job["steps"][0]["with"]["persist-credentials"])
+        self.assertFalse(job["steps"][1]["with"]["persist-credentials"])
+        self.assertEqual([step["env"] for step in job["steps"] if "env" in step],
+                         [{P.TOKEN:"${{ github.token }}"}])
+        self.assertEqual(job["steps"][4]["working-directory"],P.SOURCE)
+        self.assertIn("os.environ.pop(TOKEN",P.PROGRAM)
+        self.assertIn("diagnostic.verify_official_readonly(token",P.PROGRAM)
+        self.assertIn('observe("/actions/artifacts/"+str(listed["id"]))',P.PROGRAM)
+        self.assertNotIn("secrets.",P.PROGRAM)
+        ast.parse(P.PROGRAM)
+        for step in job["steps"]:
+            if "run" in step:self.assertEqual(subprocess.run(["bash","-n","-c",step["run"]],capture_output=True).returncode,0)
+        for defect in ("ref","credentials","token_scope","rights","aggregate","prior_id","skip"):
+            bad=deepcopy(proposed);j=bad["jobs"][P.JOB]
+            if defect=="ref":j["steps"][0]["with"]["ref"]="main"
+            if defect=="credentials":j["steps"][0]["with"]["persist-credentials"]=True
+            if defect=="token_scope":j["env"][P.TOKEN]="${{ github.token }}"
+            if defect=="rights":j["permissions"]["actions"]="write"
+            if defect=="aggregate":bad["jobs"]["application"]["needs"].append(P.JOB)
+            if defect=="prior_id":j["steps"][4]["run"]=j["steps"][4]["run"].replace(str(P.PRIOR["run_id"]),"1")
+            if defect=="skip":j["continue-on-error"]=True
+            with self.subTest(defect=defect),self.assertRaises(ValueError):s.project_previous_ci(bad)
+            with self.assertRaises(ValueError):s.verify_ci_extension(base,bad)
+
+    def test_prior_receipt_program_pin_checks_without_network_or_authority(self):
+        from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as P
+        from unittest.mock import patch
+        from contextlib import redirect_stderr
+        scope={"__name__":"prior_receipt_test_only"};exec(compile(P.PROGRAM,"<receipt-program>","exec"),scope)
+        roles={role:{**{k:v for k,v in P.PRIOR_ARTIFACTS[role].items() if k!="size"},**DR.FALSE,
+                      "same_full_node_set":True,"current_missing_declarations":[],"immutable_missing_declarations":[],
+                      "immutable_failed_or_skipped":[]} for role in ("product","control")}
+        result={"state":"OFFICIAL_DIAGNOSTIC_EVIDENCE_MATCH_ONLY","remote_authentication":"PINNED_GITHUB_READONLY_REST_TRANSPORT",
+                "run_conclusion":"failure","run_id":P.PRIOR["run_id"],"run_attempt":1,
+                "candidate_sha":P.PRIOR["candidate_sha"],"candidate_tree":P.PRIOR["candidate_tree"],"workflow_sha":P.PRIOR["workflow_sha"],
+                "roles":roles,**DR.FALSE}
+        # This is a fabricated *unit fixture*, not authentication or a receipt.
+        self.assertEqual(scope["verify_role_pins"](result),result)
+        for defect in ("new_run","success","artifact","member","authority","missing","immutable_red"):
+            bad=deepcopy(result)
+            if defect=="new_run":bad["run_id"]+=1
+            if defect=="success":bad["run_conclusion"]="success"
+            if defect=="artifact":bad["roles"]["product"]["artifact_id"]+=1
+            if defect=="member":bad["roles"]["control"]["member_sha256"]="f"*64
+            if defect=="authority":bad["roles"]["control"]["automatic_go"]=True
+            if defect=="missing":bad["roles"]["product"]["current_missing_declarations"]=["test"]
+            if defect=="immutable_red":bad["roles"]["product"]["immutable_failed_or_skipped"]=[{}]
+            with self.subTest(defect=defect),self.assertRaises(ValueError):scope["verify_role_pins"](bad)
+        err=io.StringIO()
+        with patch.dict(os.environ,{P.TOKEN:"SYNTHETIC_UNIT_TEST_TOKEN","GITHUB_ACTIONS":"false"},clear=True),redirect_stderr(err):
+            self.assertEqual(scope["main"](),2)
+            self.assertNotIn(P.TOKEN,os.environ)
+        self.assertEqual(err.getvalue(),"V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage=CONTEXT\n")
+
     def test_additive_exact_workflow_no_old_job_mutation(self):
         raw=(ROOT/s.WORKFLOW).read_bytes();proposed=g._yaml(ROOT/s.WORKFLOW);base=s.project_previous_ci(proposed)
         self.assertEqual(__import__("hashlib").sha256(s.project_previous_ci_bytes(raw)).hexdigest(),s.PREVIOUS_CI_SHA256)

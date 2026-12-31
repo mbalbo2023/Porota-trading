@@ -249,7 +249,9 @@ def _fields(row, quote):
     if spread is not None:
         fields["spread_bps"] = spread
     elif bid is not None and ask is not None and ask >= bid:
-        fields["spread_bps"] = (ask - bid) / bid * 10000
+        spread = _numeric((ask - bid) / bid * 10000)
+        if spread is not None:
+            fields["spread_bps"] = spread
     quantity_unit = str(values.get("depth_unit") or values.get("quantity_unit") or "").upper()
     depth = _numeric(values.get("depth"))
     if quantity_unit in VOLUME_UNITS:

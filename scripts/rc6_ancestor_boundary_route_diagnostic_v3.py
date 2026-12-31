@@ -35,7 +35,7 @@ PROFILE_PINS={
     'scripts/rc6_ci_source_product.py':'375e13979a2812469df24cf5d2218ba795c7144b',
 }
 
-CURRENT_PLAN_BLOB = "85ee348f2abb36d8e83ebd3d7ebe8605a9d27044"
+CURRENT_PLAN_BLOB = "8e8fa60346d1aed5b084c8ec1064c901a33fb37d"
 
 class Hold(ValueError):pass
 

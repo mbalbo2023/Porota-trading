@@ -25,7 +25,7 @@ DECLARATION_MODULE = "scripts/rc6_ancestor_boundary_declaration_quorum_v3.py"
 DIAGNOSTIC_MODULES = frozenset({"scripts/rc6_ancestor_boundary_ci_constants_v3.py",
     "scripts/rc6_ancestor_boundary_ci_workflow_contract_v3.py","scripts/rc6_ancestor_boundary_route_diagnostic_v3.py",
     "scripts/rc6_ancestor_boundary_node_routes_v3.py", "scripts/rc6_ancestor_boundary_diagnostic_ci_jobs_v3.py",
-    "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py"})
+    "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py","scripts/rc6_ancestor_boundary_prior_receipt_job_v3.py"})
 REST_CONSUMER_MODULE = "scripts/rc6_ancestor_boundary_ci_witness_receipt_v3.py"
 REST_DEPENDENCY_MODULE = "scripts/rc6_r163_trusted_postrun_byte_audit.py"
 REST_DEPENDENCY_SHA256 = "dbb155348c00288c5d634ced26782d23fa60fc03fb55e35feac2ae0fe24c3ebe"
@@ -40,7 +40,7 @@ CURRENT_SCOPE_TEST_PRIOR_SHA="62b3a9ab64280b800859631169fe79acb6994343a68199594e
 CURRENT_SCOPE_TEST_PRIOR_ROW="source_hold_hosted_toolchain_measurement_revision_20261227"
 DUAL_PLAN="ops/policy/rc6-dual-suite-plan-v1.json"
 DUAL_PLAN_PRIOR_SHA="5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf"
-DUAL_PLAN_CURRENT_SHA="3ea05869e7b026f7464def1622e9b90f3a5bdb92df23bd32f5be417a278a8af2"
+DUAL_PLAN_CURRENT_SHA="8a8d02d938ef5f7a386a59ea9cdf2748c4f2ef945e0f3fc515f1ea28a3deaa51"
 _DUAL_PLAN_PRIOR_SCOPE_ROW={
     "classification":"CONTROL_ONLY_SOURCE_BOUND","declared_selector_count":60,
     "declared_selector_sha256":"420220d7288f6be95f07c36137a177b34aa062da5827280501fa7ee8647e97f0",
@@ -89,6 +89,9 @@ def exact_selector_fields():
             "declaration_quorum_schema": "rc6.v3-declaration-quorum.v2",
             "route_diagnostics": ["ancestor-boundary-v3-control-route-diagnostic", "ancestor-boundary-v3-product-route-diagnostic"],
             "route_diagnostic_authority": False,
+            "prior_route_receipt_role":"OBSERVATION_ONLY",
+            "prior_route_receipt_job":"ancestor-boundary-v3-prior-route-receipt",
+            "prior_route_receipt_authority":False,
             "selector_identity_source_sha256": {IDENTITY_MODULE: IDENTITY_SHA256, REST_DEPENDENCY_MODULE: REST_DEPENDENCY_SHA256},
             "delegation_authority": False, "skip_authority": False, "selector_activation": False}
 

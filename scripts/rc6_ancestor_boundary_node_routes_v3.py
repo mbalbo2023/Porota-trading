@@ -12,7 +12,7 @@ from scripts import rc6_ancestor_boundary_catalog_custody_v3 as custody
 from scripts import rc6_ancestor_boundary_declaration_quorum_v3 as quorum
 
 SCOPE_SHA = "ef9512c26f5e0ca3fbac6720a0605035568022f1db4ed81824fe238d131174ea"
-PLAN_SHA = "3ea05869e7b026f7464def1622e9b90f3a5bdb92df23bd32f5be417a278a8af2"
+PLAN_SHA = "8a8d02d938ef5f7a386a59ea9cdf2748c4f2ef945e0f3fc515f1ea28a3deaa51"
 SDK_SHA = "9b995ed0698f5d04f7a4b9ecdee11d5ae8337b2a86233a223950e62bd1fc63c3"
 ROUTES = {
     "product": "PRODUCT_OFFLINE_UID1000_PYTHON3_12_16_ACTIVE_SDK_ABSENT",

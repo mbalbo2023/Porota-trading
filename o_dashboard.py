@@ -1506,18 +1506,10 @@ def sre_propuestas(token: str = Query(default=""),
 @app.post("/api/sre/encolar/{propuesta_id}")
 def sre_encolar(propuesta_id: str, token: str = Query(default=""),
                 authorization: Optional[str] = Header(default=None)):
-    """Lo que hace el botón "Implementar": NO aplica nada, encola y manda el
-    pedido de confirmación a Telegram. La aplicación real solo ocurre cuando
-    respondés con el código en el chat."""
+    """Historical proposal action retained as an authenticated denial."""
     _check_auth(token, authorization)
-    import an_sre_deploy as sre
-    todas = {p["id"]: p for p in sre.listar()}
-    if propuesta_id not in todas:
-        return {"ok": False, "motivo": "No existe esa propuesta."}
-    propuesta = sre.Propuesta(**todas[propuesta_id])
-    resultado = sre.encolar_para_confirmacion(propuesta, globals().get("_notifier_ref"))
-    return {"ok": True, "mensaje": "Te mandé el pedido de confirmación por Telegram.",
-            **resultado}
+    return {"ok": False, "reason": "LEGACY_SRE_DEPLOY_DISABLED_USE_GITHUB_DEPLOY_V2",
+            "motivo": "Propuestas históricas de solo lectura. Usá branch, PR y Deploy V2."}
 
 
 

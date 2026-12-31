@@ -58,16 +58,19 @@ def test_health_refresh_uses_only_dated_obligations_after_market(monkeypatch, tm
     monkeypatch.setattr(dispatch, "source_cycle_lock", lambda path: nullcontext())
     identity = SimpleNamespace(state=tmp_path)
     manager, current = object(), {}
+    monkeypatch.setattr(host, "monotonic", lambda: 100.0)
+    deadline = 155.0
 
     assert host.refresh_pending_fund_nav(manager, current, tmp_path, identity,
-        now=datetime.fromisoformat("2026-12-11T13:00:00-03:00")) is None
+        now=datetime.fromisoformat("2026-12-11T13:00:00-03:00"), automatic_deadline=deadline) is None
     due.assert_not_called()
     observer.assert_not_called()
     assert host.refresh_pending_fund_nav(manager, current, tmp_path, identity,
-        now=datetime.fromisoformat("2026-12-11T19:15:00-03:00")) == {"receipt": "RECEIPT"}
+        now=datetime.fromisoformat("2026-12-11T19:15:00-03:00"), automatic_deadline=deadline) == {"receipt": "RECEIPT"}
     assert due.call_args.kwargs["pending_only"] is True
     observer.assert_called_once_with(manager, current,
-        ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"), timeout=45)
+        ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"),
+        timeout=45, automatic_deadline=deadline)
 
 
 def test_production_warmup_replans_two_funds_after_actual_native_receipt_clock():
