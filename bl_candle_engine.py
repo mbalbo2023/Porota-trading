@@ -407,27 +407,63 @@ class SampleMaterializer:
               WHERE d.bar_end<=? ORDER BY d.bar_end,d.series_id LIMIT ?''',(now,batch_size)).fetchall()
             for pending in dirty:
                 series=Series(**json.loads(pending['identity_json']))
-                samples=c.execute('''SELECT * FROM candle_samples WHERE series_id=? AND event_at>=?
+                # batch_size bounds dirty bars, not the samples in a bar.
+                # Stream the existing ordered index range: OHLC, count and
+                # duplicate event detection need only constant Python state.
+                first=high=low=last=previous_event=None
+                conversion_error=high_error=low_error=None
+                count=0
+                conflict=False
+                with closing(c.execute('''SELECT * FROM candle_samples WHERE series_id=? AND event_at>=?
                   AND event_at<? ORDER BY event_at,received_at,snapshot_id''',
-                  (series.key,pending['bar_start'],pending['bar_end'])).fetchall()
-                # A native writer can have committed a late receipt before
-                # this explicit/locked cut is evaluated. Never publish that
-                # receipt early or clear its dirty marker. Reject the entire
-                # transaction, preserving cursor, queue and prior versions;
-                # the next legitimate cut may consume exactly the same rows.
-                for sample in samples:
-                    try:
-                        event, received = stamp(sample['event_at']), stamp(sample['received_at'])
-                    except (TypeError, ValueError, OverflowError):
-                        raise CandleSampleClockError("CANDLE_SAMPLE_CLOCK_UNVERIFIED") from None
-                    if event > received:
-                        raise CandleSampleClockError("CANDLE_SAMPLE_CLOCK_UNVERIFIED")
-                    if received > now:
-                        raise CandleSampleClockError("CANDLE_SAMPLE_RECEIPT_AFTER_CUT")
-                values=[Decimal(s['price']) for s in samples]
-                conflict=len({s['event_at'] for s in samples})!=len(samples)
-                bar=Bar(pending['bar_start'],values[0],max(values),min(values),values[-1],
-                        samples=len(samples),quality='CONFLICT' if conflict else 'SAMPLED')
+                  (series.key,pending['bar_start'],pending['bar_end']))) as samples:
+                    # A native writer can have committed a late receipt before
+                    # this explicit/locked cut is evaluated. Never publish it
+                    # early or clear its dirty marker. Validate every clock
+                    # before exposing any price error, as in the old walk.
+                    for sample in samples:
+                        try:
+                            event, received = stamp(sample['event_at']), stamp(sample['received_at'])
+                        except (TypeError, ValueError, OverflowError):
+                            raise CandleSampleClockError("CANDLE_SAMPLE_CLOCK_UNVERIFIED") from None
+                        if event > received:
+                            raise CandleSampleClockError("CANDLE_SAMPLE_CLOCK_UNVERIFIED")
+                        if received > now:
+                            raise CandleSampleClockError("CANDLE_SAMPLE_RECEIPT_AFTER_CUT")
+                        raw_event=sample['event_at']
+                        conflict=conflict or (raw_event==previous_event)
+                        previous_event=raw_event
+                        count+=1
+                        if conversion_error is not None:
+                            continue
+                        try:
+                            last=Decimal(sample['price'])
+                        except (TypeError, ValueError, ArithmeticError) as exc:
+                            conversion_error=exc.with_traceback(None)
+                            continue
+                        if first is None:
+                            first=high=low=last
+                            continue
+                        # Preserve the former list conversion -> max -> min
+                        # exception precedence, even across corrupted rows.
+                        # Do not retain exception frames or their local rows.
+                        if high_error is None:
+                            try:
+                                high=max(high,last)
+                            except (TypeError, ValueError, ArithmeticError) as exc:
+                                high_error=exc.with_traceback(None)
+                        if high_error is None and low_error is None:
+                            try:
+                                low=min(low,last)
+                            except (TypeError, ValueError, ArithmeticError) as exc:
+                                low_error=exc.with_traceback(None)
+                for error in (conversion_error,high_error,low_error):
+                    if error is not None:
+                        raise error
+                if not count:
+                    raise IndexError('list index out of range')
+                bar=Bar(pending['bar_start'],first,high,low,last,
+                        samples=count,quality='CONFLICT' if conflict else 'SAMPLED')
                 written+=int(self.archive.put(series,bar,known_at=now,connection=c))
                 c.execute('DELETE FROM candle_dirty WHERE series_id=? AND bar_start=?',
                           (series.key,pending['bar_start']))
