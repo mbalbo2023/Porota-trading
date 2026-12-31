@@ -7,17 +7,22 @@ executed at historical V2 instead of current V3. No global skip or retirement.
 from __future__ import annotations
 import hashlib
 import json
+import unicodedata
 from scripts import rc6_ancestor_boundary_catalog_custody_v3 as custody
 from scripts import rc6_ancestor_boundary_declaration_quorum_v3 as quorum
 
 SCOPE_SHA = "ef9512c26f5e0ca3fbac6720a0605035568022f1db4ed81824fe238d131174ea"
-PLAN_SHA = "5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf"
+PLAN_SHA = "3ea05869e7b026f7464def1622e9b90f3a5bdb92df23bd32f5be417a278a8af2"
 SDK_SHA = "9b995ed0698f5d04f7a4b9ecdee11d5ae8337b2a86233a223950e62bd1fc63c3"
 ROUTES = {
     "product": "PRODUCT_OFFLINE_UID1000_PYTHON3_12_16_ACTIVE_SDK_ABSENT",
     "control": "CONTROL_PYTHON3_11_EXACT_INI_NO_CONFTEST",
 }
 MAX_NODES = 50000
+# The control collector invokes modules, never whole parent names as argv.
+# Its private JSON report already has this byte ceiling; retain exact names
+# solely for coverage comparison and private digest accounting.
+CONTROL_REPORT_MAX_BYTES = 32 * 1024 * 1024
 PARENT_ID_REASON_CODES=frozenset({
     "NODEID_COLLECTION_INVALID","NODEID_EMPTY_OR_UNBOUNDED","NODEID_NOT_STRING","NODEID_EMPTY",
     "NODEID_CHAR_LENGTH","NODEID_UTF8_ENCODING","NODEID_UTF8_BYTES","NODEID_NONPRINTABLE",
@@ -58,7 +63,7 @@ def fixed_routes(scope_raw, plan_raw, sdk_raw):
     return {"product":sorted(product),"control":sorted(control)}
 
 
-def parent_ids(value):
+def parent_ids(value, *, route="product"):
     """Validate the full parent collection with its canonical identity rules.
 
     Parent discovery may contain unrelated long printable parameter IDs or
@@ -66,6 +71,8 @@ def parent_ids(value):
     using the already-reviewed product identity validator. The narrower
     legacy declaration/node validator below remains unchanged.
     """
+    need(route in ROUTES,"ROUTE")
+    if route=="control":return _control_parent_ids(value)
     from scripts import rc6_ci_shard_quorum as shards
     need(type(value) is list and 0<len(value)<=MAX_NODES,"PARENT_PARENT_LIST")
     # _nodeids rejects unprintable/control/BIDI/surrogate, duplicate or
@@ -80,8 +87,33 @@ def parent_ids(value):
         raise RouteHold("V3_NODE_ROUTE_PARENT_LIST") from None
 
 
-def parent_geometry(value):
-    checked=parent_ids(value)
+def _control_parent_ids(value):
+    """Exact control report identities; no product argv constraint applies.
+
+    The private report reader already enforces the finite 32 MiB whole-report
+    ceiling. Independently bound aggregate UTF-8 bytes here, not a speculative
+    single-node character limit. No names are dispatched or publicly emitted.
+    """
+    from scripts import rc6_ci_shard_quorum as shards
+    need(type(value) is list and 0<len(value)<=MAX_NODES,"PARENT_PARENT_LIST")
+    total=0;seen=set()
+    for node in value:
+        need(type(node) is str,"PARENT_NODEID_NOT_STRING")
+        need(bool(node),"PARENT_NODEID_EMPTY")
+        try:encoded=node.encode("utf-8",errors="strict")
+        except UnicodeEncodeError:raise RouteHold("V3_NODE_ROUTE_PARENT_NODEID_UTF8_ENCODING") from None
+        total+=len(encoded)
+        need(total<=CONTROL_REPORT_MAX_BYTES,"PARENT_NODEID_TOTAL_BYTES_UNBOUNDED")
+        need(node.isprintable(),"PARENT_NODEID_NONPRINTABLE")
+        need(not any(unicodedata.category(char) in {"Cc","Cf","Cs"}
+                     or unicodedata.bidirectional(char) in shards._BIDI_CONTROLS
+                     for char in node),"PARENT_NODEID_CONTROL_OR_BIDI")
+        need(node not in seen,"PARENT_NODEID_DUPLICATE");seen.add(node)
+    return seen
+
+
+def parent_geometry(value, *, route="product"):
+    checked=parent_ids(value,route=route)
     return {"count":len(checked),"max_node_chars":max(len(n) for n in checked),
             "over_legacy_char_limit":sum(len(n)>4096 for n in checked),
             "no_legacy_separator":sum("::" not in n for n in checked)}
@@ -107,7 +139,7 @@ def build_private_route(route, *, current, immutable, current_sources, sources, 
     both exact source/tree checkouts and actual original pytest reports.
     """
     routes=fixed_routes(scope_raw,plan_raw,sdk_raw);need(route in routes,"ROUTE")
-    current_set,immutable_set=parent_ids(current),ids(immutable)
+    current_set,immutable_set=parent_ids(current,route=route),ids(immutable)
     modules=set(routes[route]); old_locus=[n for n in current if n.partition("::")[0] in modules]
     need(bool(old_locus) and set(old_locus)==immutable_set and len(old_locus)==len(immutable),"FULL_NODE_EQUIVALENCE")
     need(type(sources) is dict and type(current_sources) is dict and type(pins) is dict
@@ -142,10 +174,10 @@ def verify_completed(plan, current_report, immutable_report, *, expected_origina
          and plan.get("route") in ROUTES and plan.get("profile")==ROUTES[plan["route"]]
          and all(plan.get(k) is False for k in FALSE),"PLAN")
     need(plan.get("original")==expected_original and set(plan.get("immutable",[]))==ids(expected_moved)
-         and parent_ids(plan["original"])==parent_ids(expected_original),"INDEPENDENT_PLAN_BINDING")
+         and parent_ids(plan["original"],route=plan["route"])==parent_ids(expected_original,route=plan["route"]),"INDEPENDENT_PLAN_BINDING")
     seen=set()
     for label,report in (("current",current_report),("immutable",immutable_report)):
-        expected=(parent_ids(plan[label]) if label=="current" else ids(plan[label]));need(not expected&seen,"DUPLICATE_ROUTE");seen|=expected
+        expected=(parent_ids(plan[label],route=plan["route"]) if label=="current" else ids(plan[label]));need(not expected&seen,"DUPLICATE_ROUTE");seen|=expected
         need(type(report) is dict and set(report)=={"collected","selected","phases","deselected","collect_errors","log_failures","exit_code"}
             and all(type(report[k]) is int and report[k]==0 for k in ("deselected","collect_errors","log_failures","exit_code"))
             and report["collected"]==report["selected"]==plan[label],"EXECUTION_COLLECTION")
@@ -156,7 +188,7 @@ def verify_completed(plan, current_report, immutable_report, *, expected_origina
                  and r[2]=="passed" and r[3] is False,"EXECUTION_RED")
             pair=(r[0],r[1]);need(pair in wanted and pair not in actual,"EXECUTION_PHASE_DUPLICATE");actual.add(pair)
         need(actual==wanted,"EXECUTION_PHASES")
-    need(seen==parent_ids(plan["original"]),"GLOBAL_COVERAGE")
+    need(seen==parent_ids(plan["original"],route=plan["route"]),"GLOBAL_COVERAGE")
     return {"schema":"rc6.v3-node-route-coverage.v1","route":plan["route"],"profile":plan["profile"],
             "original_count":len(plan["original"]),"current_count":len(plan["current"]),"immutable_count":len(plan["immutable"]),
             "original_sha256":quorum.digest(sorted(plan["original"])),"covered_sha256":quorum.digest(sorted(seen)),

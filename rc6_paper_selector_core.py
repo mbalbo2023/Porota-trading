@@ -448,7 +448,8 @@ class PaperSelectionCore:
                     "sources": {k: v for k, v in sources.items() if k != "IOL_FAMILY_REFERENCE"}}
                 result = plan_observations(bundle, previous=compatible)
                 from rc6_paper_selection_native_evidence import enrich_pipeline
-                result = enrich_pipeline(self.database, result, as_of=at, compact_missing=True)
+                result = enrich_pipeline(self.database, result, as_of=at, compact_missing=True,
+                                         expected_source_identity=source_id)
                 report = {**result, **base, "status": "OBSERVATION_PLAN_READY",
                     "preopen_quality": frozen["quality"],
                     "preopen_immutable": True, "preopen_file": freeze_name,

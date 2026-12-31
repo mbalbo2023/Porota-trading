@@ -107,7 +107,7 @@ def verify_role(value,*,role,expected,declared):
         "state":"SOURCE_ONLY_DIAGNOSTIC_HOLD","declared_count":len(declared),"candidate_sha":expected["candidate_sha"],"candidate_tree":expected["candidate_tree"],
         "immutable_sha":producer.actor.BASE_SOURCE,"immutable_tree":producer.actor.BASE_TREE,"run_id":expected["run_id"],"run_attempt":expected["run_attempt"],
         "workflow_sha":expected["workflow_sha"],"event":expected["event"],"job":job,"source_has_v3_custody":True,
-        "profile_pins_sha256":quorum.digest(producer.PROFILE_PINS)}) and all(value[k] is False for k in routes.FALSE),"ROLE_BINDING")
+        "profile_pins_sha256":producer.profile_pins_digest()}) and all(value[k] is False for k in routes.FALSE),"ROLE_BINDING")
     current,current_failed=verify_execution(value["current"],declared);old,old_failed=verify_execution(value["immutable"],declared)
     need(all(current[k]==old[k] for k in current.keys()&old.keys()),"NODE_HASH_ALIAS")
     left={k:current[k] for k in current.keys()-old.keys()};right={k:old[k] for k in old.keys()-current.keys()}

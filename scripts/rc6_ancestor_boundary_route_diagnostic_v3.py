@@ -13,7 +13,7 @@ from scripts import rc6_ancestor_boundary_ci_selector_v3 as selector
 from scripts import rc6_ancestor_boundary_declaration_quorum_v3 as quorum
 from scripts import rc6_ancestor_boundary_node_routes_v3 as routes
 
-MAX_PRIVATE=32*1024*1024
+MAX_PRIVATE=routes.CONTROL_REPORT_MAX_BYTES
 PROFILE_PINS={
     'requirements.lock.txt':'03c171a82143478347887d9967ea9e5a1cb9c5ac',
     'requirements.txt':'0d460c2193e9f4412d5dc216ef9f3325a86c4028',
@@ -34,6 +34,8 @@ PROFILE_PINS={
     'ops/policy/retired-release-tests.json':'ee347ce58f9e6e1af23e2956450cec80df22023c',
     'scripts/rc6_ci_source_product.py':'375e13979a2812469df24cf5d2218ba795c7144b',
 }
+
+CURRENT_PLAN_BLOB = "85ee348f2abb36d8e83ebd3d7ebe8605a9d27044"
 
 class Hold(ValueError):pass
 
@@ -93,7 +95,7 @@ _PUBLIC_FOREIGN=frozenset(('CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED',
     'V3_CI_SELECTOR_GIT_UNVERIFIED','V3_CI_SELECTOR_CHECKOUT_DIR','V3_CI_SELECTOR_CHECKOUT_DIRTY',
     'V3_NODE_ROUTE_NODE_LIST','SDK_SCOPE_RECEIPT_MISSING','SDK_SCOPE_RECEIPT_INVALID',
     'SDK_SCOPE_PROVIDER_CREDENTIAL','SDK_SCOPE_INVALID','SOURCE_CHECKOUT_DIRTY',
-    'SOURCE_REVISION_MISMATCH','TEST_POLICY_INVALID'))
+    'SOURCE_REVISION_MISMATCH','TEST_POLICY_INVALID','DUAL_SUITE_PLAN_MISMATCH'))
 _PUBLIC_STAGES=frozenset(('PRODUCT_PREFLIGHT','LEGACY_NATIVE','PROFILE_CHECK','CHECKOUT_CHECK',
     'SOURCE_PINS','SOURCE_AUTHORITY','CURRENT_COLLECTION','IMMUTABLE_COLLECTION',
     'CURRENT_EXECUTION','IMMUTABLE_EXECUTION','EXECUTION_SUMMARY','FINAL_CUSTODY'))
@@ -151,11 +153,15 @@ def need(ok,reason):
     if not ok:raise Hold('V3_ROUTE_DIAGNOSTIC_'+reason)
 
 
-def checked_profile(root):
+def profile_pins_digest():
+    return quorum.digest({"immutable":PROFILE_PINS,"current":{**PROFILE_PINS,catalog.DUAL_PLAN:CURRENT_PLAN_BLOB}})
+
+def checked_profile(root, *, role):
+    need(role in ("current","immutable"),"CHECKOUT_ROLE")
     for p,pin in PROFILE_PINS.items():
         raw=catalog._source_bytes(root,p,frozenset(PROFILE_PINS))
         blob=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
-        need(blob==pin,'PROFILE_SOURCE_PIN')
+        need(blob==(CURRENT_PLAN_BLOB if role=="current" and p==catalog.DUAL_PLAN else pin),'PROFILE_SOURCE_PIN')
     for p in ('conftest.py','tests/conftest.py'):
         path=root/p;need(not path.exists() and not path.is_symlink(),'UNEXPECTED_CONFTEST')
     # Every nested tracked conftest must also match both exact source trees.
@@ -298,7 +304,7 @@ def product_env(root,source,tree):
 
 def observe_parent_geometry(profile,label,collection):
     need(profile in ("product","control") and label in ("current","immutable"),"IDENTITY")
-    stats=routes.parent_geometry(collection)
+    stats=routes.parent_geometry(collection,route=profile)
     print("V3_ROUTE_PARENT_GEOMETRY|profile="+profile+"|checkout="+label+
           "|count="+str(stats["count"])+"|max_node_chars="+str(stats["max_node_chars"])+
           "|over_legacy_char_limit="+str(stats["over_legacy_char_limit"])+
@@ -333,7 +339,7 @@ def collect_control(root,historical_main,temp,*,label):
     env.pop('RC6_CONTROL_HISTORICAL_NODEIDS',None);env['RC6_CONTROL_HISTORICAL_NODEIDS']=json.dumps(list(moved))
     args=['-p','no:cacheprovider','-q','--collect-only','--rootdir',str(root),'-c',str(config),'--noconftest','-p','scripts.rc6_main_ci_scope',*paths]
     report=plugin_run(root,args,env,temp,collect_only=True)
-    before,after=(component('CONTROL_NODE_ACCOUNTING',routes.parent_ids,report[k]) for k in ('collected','selected'))
+    before,after=(component('CONTROL_NODE_ACCOUNTING',routes.parent_ids,report[k],route='control') for k in ('collected','selected'))
     need(before-after==set(moved) and report['deselected']==len(moved),'CONTROL_PRIOR_PARTITION')
     observe_parent_geometry('control',label,report['collected'])
     return report['selected']
@@ -397,7 +403,7 @@ def run_diagnostic(profile, *, current, immutable, historical_main, source, tree
         need(historical_main.parent==current.parent and historical_main not in (current,immutable),'CONTROL_MAIN_ROLE')
         parent=selector._exact_dir(os.environ.get('RUNNER_TEMP',''))
         def identify(root,sha,tr):need(selector.checkout_identity(root)==(sha,tr),'CHECKOUT_IDENTITY')
-    conftest=phase("PROFILE_CHECK",checked_profile,current);need(conftest==phase("PROFILE_CHECK",checked_profile,immutable),'CONFTEST_PARITY')
+    conftest=phase("PROFILE_CHECK",checked_profile,current,role="current");need(conftest==phase("PROFILE_CHECK",checked_profile,immutable,role="immutable"),'CONFTEST_PARITY')
     phase("CHECKOUT_CHECK",identify,current,source,tree);phase("CHECKOUT_CHECK",identify,immutable,actor.BASE_SOURCE,actor.BASE_TREE)
     old_manifest=json.loads((immutable/'ops/policy/retired-workflows.json').read_bytes())
     all_pins=phase("SOURCE_PINS",catalog.legacy_fixture_pins,old_manifest)
@@ -427,11 +433,11 @@ def run_diagnostic(profile, *, current, immutable, historical_main, source, tree
             phase("CHECKOUT_CHECK",identify,root,sha,tr)
         result=phase("EXECUTION_SUMMARY",diagnostic_summary,profile,collections,executions,declared)
     phase("CHECKOUT_CHECK",identify,current,source,tree);phase("CHECKOUT_CHECK",identify,immutable,actor.BASE_SOURCE,actor.BASE_TREE)
-    need(conftest==phase("FINAL_CUSTODY",checked_profile,current)==phase("FINAL_CUSTODY",checked_profile,immutable),'CONFTEST_PARITY')
+    need(conftest==phase("FINAL_CUSTODY",checked_profile,current,role="current")==phase("FINAL_CUSTODY",checked_profile,immutable,role="immutable"),'CONFTEST_PARITY')
     need(phase("FINAL_CUSTODY",guard.verify,current)==current_guard,'SOURCE_DRIFT')
     return {**result,'candidate_sha':source,'candidate_tree':tree,'immutable_sha':actor.BASE_SOURCE,'immutable_tree':actor.BASE_TREE,
             'run_id':run_id,'run_attempt':attempt,'workflow_sha':workflow_sha,'event':event,'job':job,'source_has_v3_custody':current_guard.get('ancestor_boundary_v3_source_custody') is True,
-            'profile_pins_sha256':quorum.digest(PROFILE_PINS),'parent_collection':parents}
+            'profile_pins_sha256':profile_pins_digest(),'parent_collection':parents}
 
 
 def main():

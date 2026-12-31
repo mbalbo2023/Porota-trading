@@ -599,7 +599,16 @@ def read_release_revalidation(output, code):
     return summary
 
 
-def _observer_iol_job(manager, current, arguments, *, timeout):
+class _PendingFundHealthBudgetExhausted(Exception):
+    """No child work can fit before the parent health deadline."""
+
+
+def _observer_iol_job(manager, current, arguments, *, timeout, automatic_deadline=None):
+    if automatic_deadline is not None:
+        # Only the bounded pending-only NAV turn shares the health budget.
+        require("--pending-funds-only" in arguments, "FCI_HEALTH_DEADLINE_SCOPE")
+        if automatic_deadline - monotonic() < 1:
+            raise _PendingFundHealthBudgetExhausted
     require(manager.check_role(current, "observer")["State"].get("Running") is True,
             "SCHEDULER_RUNTIME_STOPPED")
     # Docker CLI expiry says nothing about the lifetime of a daemon-side exec.
@@ -607,6 +616,13 @@ def _observer_iol_job(manager, current, arguments, *, timeout):
     dispatch = ()
     if "--oauth-health" not in arguments:
         started = monotonic_ns()
+        if automatic_deadline is not None:
+            # Charge the elapsed role inspection and dispatch preparation.
+            # Round down so the requested timeout and child cutoff fit
+            # the parent's remaining time, even after delayed delivery.
+            timeout = min(timeout, (int(automatic_deadline * 1_000_000_000) - started) // 1_000_000_000)
+            if timeout < 1:
+                raise _PendingFundHealthBudgetExhausted
         dispatch = ("--env", f"POROTA_IOL_COLLECTOR_DISPATCH={started},{timeout}")
     child = manager.docker.command_result("container", "exec",
         "--env", "POROTA_IOL_OBSERVATION_MODE=OBSERVE_ONLY",
@@ -1031,7 +1047,7 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
                               "details": details}], "exit_code": 0}
 
 
-def refresh_pending_fund_nav(manager, current, root, identity, *, now):
+def refresh_pending_fund_nav(manager, current, root, identity, *, now, automatic_deadline):
     from rc6_iol_family_reference import fund_daily_read_due
     from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, phase_status, source_cycle_lock
 
@@ -1046,10 +1062,20 @@ def refresh_pending_fund_nav(manager, current, root, identity, *, now):
     try:
         with source_cycle_lock(identity.state / "iol-source-cycle.lock"):
             child = _observer_iol_job(manager, current,
-                ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"), timeout=45)
+                ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"),
+                timeout=45, automatic_deadline=automatic_deadline)
     except SourceCycleBlocked:
         return {"state": "DEFERRED", "reason": "FCI_SOURCE_CYCLE_LOCK_UNAVAILABLE"}
+    except _PendingFundHealthBudgetExhausted:
+        return {"state": "DEFERRED", "reason": "FCI_HEALTH_BUDGET_EXHAUSTED"}
     except subprocess.TimeoutExpired:
+        return {"state": "DEFERRED", "reason": "FCI_OBLIGATION_REFRESH_TIMEOUT"}
+    except Hold as exc:
+        failure = getattr(exc, "public_details", {}).get("docker_failure", {})
+        if failure.get("operation") != "CONTAINER_EXEC" or failure.get("result") != "TIMEOUT":
+            raise
+        return {"state": "DEFERRED", "reason": "FCI_OBLIGATION_REFRESH_TIMEOUT"}
+    if child.returncode == 124:
         return {"state": "DEFERRED", "reason": "FCI_OBLIGATION_REFRESH_TIMEOUT"}
     if child.returncode != 0:
         return {"state": "UNAVAILABLE", "reason": "FCI_OBLIGATION_REFRESH_FAILED"}
@@ -1250,8 +1276,10 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                                and result.get("http_status") is None and result["exit_code"] == 2)
             if (unit == IOL_HEALTH and not verify_rest and (result["exit_code"] == 0 or health_deadline)
                     and current.get("market_provider") == "IOL_REST"):
+                deadline = started_at + IOL_JOB_TIMEOUT_SECONDS[unit] - IOL_JOB_MARGIN_SECONDS
                 pending_funds = refresh_pending_fund_nav(manager, current, root, identity,
-                                                         now=datetime.now(timezone.utc))
+                                                         now=datetime.now(timezone.utc),
+                                                         automatic_deadline=deadline)
                 if pending_funds is not None:
                     job_receipt["fci_pending_nav"] = pending_funds
             # At 10:30 the first health tick can precede the observer's first

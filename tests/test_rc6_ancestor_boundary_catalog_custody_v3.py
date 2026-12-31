@@ -25,10 +25,12 @@ def setup_fixture():
     files[A.WORKFLOW] = A.canonical(semantic)
     files[C.CI_WORKFLOW] = (ROOT / C.CI_WORKFLOW).read_bytes()
     files[C.CURRENT_SCOPE_TEST]=(ROOT/C.CURRENT_SCOPE_TEST).read_bytes()
+    files[C.DUAL_PLAN]=(ROOT/C.DUAL_PLAN).read_bytes()
     sha = lambda raw: hashlib.sha256(raw).hexdigest()
     arow = A.row_fields({p:sha(files[p]) for p in sorted(A.NEW_PATHS)}, A.digest_row(semantic))
     crow = C.row_fields(actor_sha256=A.digest_row(arow), new_pins={p:sha(files[p]) for p in sorted(C.NEW_PINS)},
-                        current_ci_sha256=sha(files[C.CI_WORKFLOW]),current_scope_test_sha256=sha(files[C.CURRENT_SCOPE_TEST]))
+                        current_ci_sha256=sha(files[C.CI_WORKFLOW]),current_scope_test_sha256=sha(files[C.CURRENT_SCOPE_TEST]),
+                        current_dual_plan_sha256=sha(files[C.DUAL_PLAN]))
     opts = dict(expected_revision_sha256=A.digest_row(crow), expected_actor_revision_sha256=A.digest_row(arow),
                 expected_workflow_semantic_sha256=A.digest_row(semantic), managed_stage=True)
     result = {**deepcopy(base), A.REVISION: arow, C.REVISION: crow}
@@ -84,6 +86,30 @@ class TestMonotonicCustody(unittest.TestCase):
             if defect=="extra":r["current_source_sha256"]["tests/other.py"]="b"*64
             with self.subTest(defect=defect),self.assertRaises(ValueError):
                 C.validate_row(m,**dict(self.opts,expected_revision_sha256=A.digest_row(r)))
+
+    def test_dual_plan_source_transition_preserves_exact_old_scope(self):
+        raw=self.files[C.DUAL_PLAN];test_raw=self.files[C.CURRENT_SCOPE_TEST]
+        prior=C.project_previous_dual_plan(raw,test_raw)
+        self.assertEqual(hashlib.sha256(prior).hexdigest(),C.DUAL_PLAN_PRIOR_SHA)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),C.DUAL_PLAN_CURRENT_SHA)
+        old,new=json.loads(prior),json.loads(raw)
+        diffs=[(a,b) for a,b in zip(old["source_inventory"],new["source_inventory"]) if a!=b]
+        self.assertEqual(len(diffs),1)
+        self.assertEqual(set(k for k in diffs[0][0] if diffs[0][0][k]!=diffs[0][1][k]),
+                         {"declared_selector_sha256","source_blob","source_sha256"})
+        row=self.manifest[C.REVISION]
+        self.assertEqual(row["prior_source_sha256"][C.DUAL_PLAN],C.DUAL_PLAN_PRIOR_SHA)
+        self.assertEqual(row["current_source_sha256"][C.DUAL_PLAN],C.DUAL_PLAN_CURRENT_SHA)
+        for bad in (prior,raw+b" ",raw.replace(b"CONTROL_ONLY_SOURCE_BOUND",b"PRODUCT_APPLICATION_DISCOVERY_PRESERVED",1)):
+            with self.assertRaises(ValueError):C.project_previous_dual_plan(bad,test_raw)
+        with self.assertRaises(ValueError):C.project_previous_dual_plan(raw,test_raw+b"x")
+        pins={C.DUAL_PLAN:C.DUAL_PLAN_PRIOR_SHA,"unrelated":"f"*64}
+        args=C.DUAL_PLAN_PRIOR_SHA,C.DUAL_PLAN_CURRENT_SHA
+        self.assertEqual(C.effective_dual_plan_pins(pins,args),{**pins,C.DUAL_PLAN:C.DUAL_PLAN_CURRENT_SHA})
+        self.assertEqual(C.effective_dual_plan_pins(pins,None),pins)
+        for bad in (("a"*64,args[1]),(args[0],"b"*64)):
+            with self.assertRaises(ValueError):C.effective_dual_plan_pins(pins,bad)
+        with self.assertRaises(ValueError):C.effective_dual_plan_pins({C.DUAL_PLAN:"c"*64},args)
 
     def test_explicit_missing_or_wrong_independent_pin(self):
         for key in ("expected_actor_revision_sha256", "expected_revision_sha256", "expected_workflow_semantic_sha256"):

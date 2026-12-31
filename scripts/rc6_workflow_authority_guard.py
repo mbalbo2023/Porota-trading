@@ -479,7 +479,7 @@ from scripts import rc6_ancestor_boundary_catalog_custody_v3 as ancestor_boundar
 ANCESTOR_BOUNDARY_V3_REVISION = ancestor_boundary_v3.REVISION
 ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION = ancestor_boundary_v3_custody.REVISION
 ANCESTOR_BOUNDARY_V3_REVISION_SHA256 = "a6d13917932edef1e0709b5717e090a7b80e3b39a19459fd838a6dfa29419fee"
-ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 = "03fc606fb5ec85358dcce3f67a57612c3f4101fadf2e4e6c69983ba31d92d04b"
+ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 = "4ae158c8a79423c5b9aa9579937789c92ae25638757366f88247d7968c62d090"
 ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256 = "4ee5e7c4ae408b7ab211e8512424adb0eb6146417e7d55c217fc0a18820be5b2"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
@@ -1690,7 +1690,7 @@ def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
 
 
-def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, managed):
+def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, managed, v3_plan_transition=None):
     """Admit one exact, source-only diagnostic successor to the existing pin.
 
     No historical row, role/catalog, release gate, runtime, or artifact
@@ -1729,7 +1729,8 @@ def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, man
                     for value in row["current_source_sha256"].values()),
             "MANAGED_SCHEDULE_DIAGNOSTIC_REVISION_INVALID")
     try:
-        for path, expected in _fci_namespace_v2_fixture_pins(manifest,row["current_source_sha256"],managed=managed).items():
+        for path, expected in ancestor_boundary_v3_custody.effective_dual_plan_pins(
+                _fci_namespace_v2_fixture_pins(manifest,row["current_source_sha256"],managed=managed),v3_plan_transition).items():
             parts = Path(path).parts
             require(all(not (root / Path(*parts[:i])).is_symlink() for i in range(1, len(parts)+1))
                     and (root / path).is_file()
@@ -2002,7 +2003,7 @@ def _access_archive_members(root, prior, archive_sha256):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_ACCESS_ARCHIVE_INVALID") from None
 
 
-def _preclaim_catalog_contract(root, manifest, *, managed):
+def _preclaim_catalog_contract(root, manifest, *, managed, v3_plan_transition=None):
     retirement = _access_retirement_row(manifest, managed=managed)
     if retirement is None:
         return set()
@@ -2018,6 +2019,7 @@ def _preclaim_catalog_contract(root, manifest, *, managed):
         effective = fci_namespace_authority.effective_fixture_pins(manifest,effective,
             expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed)
         effective = _fci_namespace_v2_fixture_pins(manifest,effective,managed=managed)
+        effective = ancestor_boundary_v3_custody.effective_dual_plan_pins(effective,v3_plan_transition)
     except fci_namespace_authority.Hold:
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
     require(all((root / path).is_file() and not (root / path).is_symlink()
@@ -2026,8 +2028,31 @@ def _preclaim_catalog_contract(root, manifest, *, managed):
     return set()
 
 
+def _v3_pre_repair_v2_catalog_extensions(root, manifest, *, v3_plan_transition, managed):
+    """Preserve V2 catalogue checks on untouched actor and row.
+
+    The caller independently verified the complete V3 current plan bytes and
+    their exact inverse V2 raw digest. Apply only that one effective pin after
+    historical source map validation; no historical module is changed.
+    """
+    owner=pre_repair_v2_custody
+    row,pins,_,old=owner.validate_row(manifest,**_pre_repair_v2_custody_validation(managed=managed))
+    effective=ancestor_boundary_v3_custody.effective_dual_plan_pins(owner.source_pins(row,pins),v3_plan_transition)
+    prior=owner.prior
+    prior.a386.first.verify_source(root,{"files_sha256":effective})
+    for legacy in (prior.a386.first,prior.a386.v2,prior.a386.broad):
+        owner.need(owner.digest(_yaml(Path(root)/legacy.WORKFLOW))==owner.digest(legacy.expected_workflow()),"WORKFLOW")
+        owner.need(legacy.FILENAME not in old["workflow_catalog"]
+                   and legacy.FILENAME not in old["operating_workflows"],"LEGACY_CATALOG")
+    legacy=prior.actor
+    owner.need(owner.digest(_yaml(Path(root)/legacy.WORKFLOW))==legacy.WORKFLOW_SHA256
+               and legacy.FILENAME not in old["workflow_catalog"]
+               and legacy.FILENAME not in old["operating_workflows"],"V1_WORKFLOW")
+    return {prior.a386.first.FILENAME,prior.a386.v2.FILENAME},{prior.a386.broad.FILENAME}
+
+
 def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False,
-                    v3_ci_projection=None, v3_scope_test_transition=None):
+                    v3_ci_projection=None, v3_scope_test_transition=None, v3_plan_transition=None):
     require((stage == "SOURCE_BRIDGE_HOLD" and ref is None and not managed)
             or (managed and stage == "CONFIGURED_MAIN" and ref == "main"), "COMPACT_ACTIVATION_NOT_ADMITTED")
     require(managed or MANAGED_REVISION not in manifest, "MANAGED_REVISION_STAGE_DENIED")
@@ -2306,7 +2331,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 for path, sha in provider_elf_pins.items()), "PROVIDER_ELF_SOURCE_BYTES_DRIFT")
     require(not set(ATTESTED_KEY_CATALOG) & (set(current) | set(catalog) | set(manifest["operating_workflows"])),
             "ATTESTED_KEY_SUCCESSOR_INVALID")
-    preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed)
+    preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed,v3_plan_transition=v3_plan_transition)
     require((ANCESTOR_METADATA_REVISION in manifest) == (ANCESTOR_CATALOG_CUSTODY_REVISION in manifest),
             "WORKFLOW_AUTHORITY_ANCESTOR_CATALOG_CUSTODY_PAIR")
     require((PRE_REPAIR_AUTHORITY_REVISION in manifest) == (PRE_REPAIR_CUSTODY_REVISION in manifest),
@@ -2318,8 +2343,12 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             "WORKFLOW_AUTHORITY_PRE_REPAIR_V2_STAGE")
     if PRE_REPAIR_V2_CUSTODY_REVISION in manifest:
         try:
-            fci_names, broad_names = pre_repair_v2_custody.catalog_extensions(
-                root, manifest, yaml_load=_yaml, **_pre_repair_v2_custody_validation(managed=managed))
+            if v3_plan_transition is None:
+                fci_names, broad_names = pre_repair_v2_custody.catalog_extensions(
+                    root, manifest, yaml_load=_yaml, **_pre_repair_v2_custody_validation(managed=managed))
+            else:
+                fci_names,broad_names=_v3_pre_repair_v2_catalog_extensions(
+                    root,manifest,v3_plan_transition=v3_plan_transition,managed=managed)
         except (ValueError,OSError,TypeError,KeyError):
             raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PRE_REPAIR_V2_CUSTODY_DENIED") from None
     elif PRE_REPAIR_CUSTODY_REVISION in manifest:
@@ -2477,6 +2506,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 hosted_pins = fci_namespace_authority.effective_fixture_pins(manifest,hosted_pins,
                     expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed)
                 hosted_pins = _fci_namespace_v2_fixture_pins(manifest,hosted_pins,managed=managed)
+                hosted_pins = ancestor_boundary_v3_custody.effective_dual_plan_pins(hosted_pins,v3_plan_transition)
             except fci_namespace_authority.Hold:
                 raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
         require(all((root / path).is_file() and not (root / path).is_symlink()
@@ -2618,7 +2648,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             "PROMOTE_IDENTITY_REVISION_INVALID")
     managed_pins = (_managed_revision(manifest, {MANAGED_PREDEPLOY: replacements[MANAGED_PREDEPLOY],
                       MANAGED_PROMOTE: identity["current_sha256"]}) if managed else {})
-    managed_pins = _managed_schedule_diagnostic_effective_pins(root, manifest, managed_pins, managed=managed)
+    managed_pins = _managed_schedule_diagnostic_effective_pins(root, manifest, managed_pins, managed=managed,v3_plan_transition=v3_plan_transition)
     for name, role in catalog.items():
         expected = replacements.get(name, pins[name])
         if name in migrated:
@@ -2708,6 +2738,7 @@ def verify(root=ROOT):
             root, manifest, actual, managed=managed)
         ci_projection = None
         scope_test_transition = None
+        plan_transition = None
         if has_v3:
             # Reobserve exact new workflow bytes, pinned by independently
             # validated custody row. No manifest-driven path/selectable role.
@@ -2723,8 +2754,12 @@ def verify(root=ROOT):
             path=ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST
             scope_test_transition=(source_transition["prior_source_sha256"][path],
                                    source_transition["current_source_sha256"][path])
+            path=ancestor_boundary_v3_custody.DUAL_PLAN
+            plan_transition=(source_transition["prior_source_sha256"][path],
+                             source_transition["current_source_sha256"][path])
         result = _compact_verify(root, historical, stage, ref, historical_actual, catalog, managed=managed,
-                                 v3_ci_projection=ci_projection,v3_scope_test_transition=scope_test_transition)
+                                 v3_ci_projection=ci_projection,v3_scope_test_transition=scope_test_transition,
+                                 v3_plan_transition=plan_transition)
         if has_v3:
             # Report the actual source inventory; do not hide an admitted source
             # extension from CI or claim it is runtime/release authorization.

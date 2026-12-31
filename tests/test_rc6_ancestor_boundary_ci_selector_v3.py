@@ -378,6 +378,33 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(ROUTES.parent_geometry(["unrelated"])["no_legacy_separator"],1)
             with self.assertRaises(ROUTES.RouteHold):ROUTES.ids(["unrelated"])
 
+    def test_control_parent_long_nodes_are_identity_only_bounded_by_private_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            td=Path(td);root=td/"root";root.mkdir()
+            (root/"test_parent.py").write_text("import pytest\n@pytest.mark.parametrize('value',[1],ids=['"+("x"*70000)+"'])\ndef test_parent(value): assert value==1\n")
+            env={**os.environ,"PYTEST_DISABLE_PLUGIN_AUTOLOAD":"1"}
+            env.pop("PYTEST_ADDOPTS",None);env.pop("PYTEST_PLUGINS",None)
+            report=DIAG.plugin_run(root,["-p","no:cacheprovider","--collect-only","-q","test_parent.py"],env,td/"collection",collect_only=True)
+            nodes=report["selected"];self.assertEqual(nodes,report["collected"])
+            self.assertEqual(ROUTES.parent_ids(nodes,route="control"),set(nodes))
+            self.assertGreater(ROUTES.parent_geometry(nodes,route="control")["max_node_chars"],65535)
+            with self.assertRaises(ROUTES.RouteHold):ROUTES.parent_ids(nodes,route="product")
+            with self.assertRaises(ROUTES.RouteHold):ROUTES.ids(nodes)
+            for bad,reason in ((nodes+nodes,"NODEID_DUPLICATE"),(["a\n"],"NODEID_NONPRINTABLE"),
+                               (["x\u202e"],"NODEID_NONPRINTABLE"),(["x\ud800"],"NODEID_UTF8_ENCODING")):
+                with self.subTest(reason=reason),self.assertRaises(DIAG.Hold) as error:
+                    DIAG.component("CONTROL_NODE_ACCOUNTING",ROUTES.parent_ids,bad,route="control")
+                self.assertEqual(DIAG.safe_reason(error.exception),"PARENT_"+reason)
+            from unittest.mock import patch
+            with patch.object(ROUTES,"CONTROL_REPORT_MAX_BYTES",10):
+                with self.assertRaises(ROUTES.RouteHold):ROUTES.parent_ids(["abcdef","ghijkl"],route="control")
+            self.assertEqual(DIAG.MAX_PRIVATE,ROUTES.CONTROL_REPORT_MAX_BYTES)
+            self.assertEqual(DIAG.PROFILE_PINS[C.DUAL_PLAN],"743c244c10f77a845537f61a9e411684284d8ad7")
+            self.assertNotEqual(DIAG.CURRENT_PLAN_BLOB,DIAG.PROFILE_PINS[C.DUAL_PLAN])
+            self.assertEqual(DIAG.profile_pins_digest(),Q.digest({"immutable":DIAG.PROFILE_PINS,
+                "current":{**DIAG.PROFILE_PINS,C.DUAL_PLAN:DIAG.CURRENT_PLAN_BLOB}}))
+            self.assertEqual(DIAG.safe_reason(ValueError("DUAL_SUITE_PLAN_MISMATCH")),"DUAL_SUITE_PLAN_MISMATCH")
+
     def test_real_pytest_native_subtests_keep_exact_parent_phases_and_red_logs(self):
         # Real pinned pytest, not a synthetic dict: makereport fires for each
         # native unittest subtest. A parent must still have exactly three
@@ -512,7 +539,7 @@ class DiagnosticReceiptTests(unittest.TestCase):
             value=DIAG.diagnostic_summary(role,dict(current=nodes,immutable=nodes),dict(current=current,immutable=old),decl)
             value.update(candidate_sha=expected['candidate_sha'],candidate_tree=expected['candidate_tree'],immutable_sha=a.BASE_SOURCE,immutable_tree=a.BASE_TREE,
                 run_id=run_id,run_attempt=attempt_id,workflow_sha=expected['workflow_sha'],event=expected['event'],job=key,source_has_v3_custody=True,
-                profile_pins_sha256=Q.digest(DIAG.PROFILE_PINS),parent_collection={label:{'selected_count':len(nodes)+100,'selected_sha256':'f'*64,'legacy_declarations_observed':len(decl)} for label in ('current','immutable')})
+                profile_pins_sha256=DIAG.profile_pins_digest(),parent_collection={label:{'selected_count':len(nodes)+100,'selected_sha256':'f'*64,'legacy_declarations_observed':len(decl)} for label in ('current','immutable')})
             reports[role]=value;buf=io.BytesIO()
             with zipfile.ZipFile(buf,'w',compression=zipfile.ZIP_DEFLATED) as z:z.writestr(member,s.canonical(value)+b"\n")
             packed=buf.getvalue();aid=77+index;zips[aid]=packed;contract=fixed[key];steps=[]

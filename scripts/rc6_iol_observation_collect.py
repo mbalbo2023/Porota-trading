@@ -736,13 +736,17 @@ def _run_collector(options):
             and Path(__file__).resolve().parents[1] != Path("/app")):
         # The direct host dispatcher owns the actual child, not a Docker client.
         return collect()
-    match = re.fullmatch(r"([1-9][0-9]{0,19}),(45|110|300)", raw or "")
+    match = re.fullmatch(r"([1-9][0-9]{0,19}),([1-9][0-9]{0,2})", raw or "")
     if not match:
         return failed(78, "DISPATCH_INVALID")
     started, budget = map(int, match.groups())
     expected = (45 if options.pending_funds_only else
                 300 if options.funds_only and options.max_fund_steps == 64 else 110)
-    if budget != expected:
+    # Only a pending-only obligation can inherit the shorter remainder
+    # of its parent health turn. Neither regular collection nor release
+    # diagnostics may change their existing exact dispatch budget.
+    valid_budget = 1 <= budget <= expected if options.pending_funds_only else budget == expected
+    if not valid_budget:
         return failed(78, "DISPATCH_BUDGET_MISMATCH")
     deadline = started + budget * 1_000_000_000
     if not started <= monotonic_ns() < deadline:

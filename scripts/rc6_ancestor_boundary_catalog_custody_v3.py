@@ -38,6 +38,16 @@ CI_PREVIOUS_RAW_SHA = "8176feff02f4c85076c384b8b42b093d06a69155644cfbcf952c674f3
 CURRENT_SCOPE_TEST="tests/test_rc6_main_ci_scope.py"
 CURRENT_SCOPE_TEST_PRIOR_SHA="62b3a9ab64280b800859631169fe79acb6994343a68199594e7458bb670b7517"
 CURRENT_SCOPE_TEST_PRIOR_ROW="source_hold_hosted_toolchain_measurement_revision_20261227"
+DUAL_PLAN="ops/policy/rc6-dual-suite-plan-v1.json"
+DUAL_PLAN_PRIOR_SHA="5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf"
+DUAL_PLAN_CURRENT_SHA="3ea05869e7b026f7464def1622e9b90f3a5bdb92df23bd32f5be417a278a8af2"
+_DUAL_PLAN_PRIOR_SCOPE_ROW={
+    "classification":"CONTROL_ONLY_SOURCE_BOUND","declared_selector_count":60,
+    "declared_selector_sha256":"420220d7288f6be95f07c36137a177b34aa062da5827280501fa7ee8647e97f0",
+    "historical_exact_nodes":[],"path":CURRENT_SCOPE_TEST,
+    "source_blob":"15bf8bf6180930f13ef3b6d5474dab98d11bc0f8",
+    "source_sha256":CURRENT_SCOPE_TEST_PRIOR_SHA,"whole_historical":False,
+}
 
 NEW_PINS = frozenset({MODULE, "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py", SELECTOR_MODULE, SELECTOR_TEST, DECLARATION_MODULE, REST_CONSUMER_MODULE}) | DIAGNOSTIC_MODULES
 FALSE_FIELDS = actor.FALSE_FIELDS
@@ -46,7 +56,7 @@ digest = actor.digest_row
 hex_digest = actor.hex_digest
 # No migration of any immutable V2 legacy fixture. The only reviewed
 # current test transition is the source-only topology test outside that set.
-TRANSITION = frozenset({CI_WORKFLOW,CURRENT_SCOPE_TEST})
+TRANSITION = frozenset({CI_WORKFLOW,CURRENT_SCOPE_TEST,DUAL_PLAN})
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 CURRENT_V3_TEST_PATHS = frozenset(p for p in (actor.NEW_PATHS | NEW_PINS) if p.startswith("tests/"))
 # Exact V2 fixture files whose old catalog/manifest assertions must still
@@ -115,13 +125,13 @@ def need(ok, reason):
         raise Hold("ANCESTOR_BOUNDARY_V3_CATALOG_" + reason)
 
 
-def row_fields(*, actor_sha256, new_pins, current_ci_sha256, current_scope_test_sha256):
+def row_fields(*, actor_sha256, new_pins, current_ci_sha256, current_scope_test_sha256, current_dual_plan_sha256):
     return {"schema": SCHEMA, "role": ROLE, "source_stage": "CONFIGURED_MAIN",
             "provenance_mode": "GITHUB_MANAGED_V1", "base_manifest_sha256": actor.BASE_MANIFEST_CANONICAL_SHA,
             "previous_custody_revision_sha256": actor.PREVIOUS_CUSTODY_SHA256,
             "actor_revision_sha256": actor_sha256, "new_files_sha256": dict(new_pins),
-            "prior_source_sha256": {CI_WORKFLOW: CI_PREVIOUS_RAW_SHA,CURRENT_SCOPE_TEST:CURRENT_SCOPE_TEST_PRIOR_SHA},
-            "current_source_sha256": {CI_WORKFLOW: current_ci_sha256,CURRENT_SCOPE_TEST:current_scope_test_sha256}, "selector_scope": exact_selector_fields(),
+            "prior_source_sha256": {CI_WORKFLOW: CI_PREVIOUS_RAW_SHA,CURRENT_SCOPE_TEST:CURRENT_SCOPE_TEST_PRIOR_SHA,DUAL_PLAN:DUAL_PLAN_PRIOR_SHA},
+            "current_source_sha256": {CI_WORKFLOW: current_ci_sha256,CURRENT_SCOPE_TEST:current_scope_test_sha256,DUAL_PLAN:current_dual_plan_sha256}, "selector_scope": exact_selector_fields(),
             **{k: False for k in FALSE_FIELDS}}
 
 
@@ -142,10 +152,11 @@ def validate_row(manifest, *, expected_revision_sha256, expected_actor_revision_
     need(type(current_ci) is dict and set(current_ci)==TRANSITION
          and all(hex_digest(v) for v in current_ci.values())
          and current_ci[CI_WORKFLOW]!=CI_PREVIOUS_RAW_SHA
-         and current_ci[CURRENT_SCOPE_TEST]!=CURRENT_SCOPE_TEST_PRIOR_SHA,"CI_TRANSITION_PIN")
+         and current_ci[CURRENT_SCOPE_TEST]!=CURRENT_SCOPE_TEST_PRIOR_SHA
+         and current_ci[DUAL_PLAN]==DUAL_PLAN_CURRENT_SHA,"CI_TRANSITION_PIN")
     need(actor.canonical(row) == actor.canonical(row_fields(actor_sha256=expected_actor_revision_sha256,
                          new_pins=new_pins,current_ci_sha256=current_ci[CI_WORKFLOW],
-                         current_scope_test_sha256=current_ci[CURRENT_SCOPE_TEST])), "ROLE_OR_TRANSITION")
+                         current_scope_test_sha256=current_ci[CURRENT_SCOPE_TEST],current_dual_plan_sha256=current_ci[DUAL_PLAN])), "ROLE_OR_TRANSITION")
     actor_manifest = {k: v for k,v in snapshot.items() if k != REVISION}
     actor_row = actor.validate_row(actor_manifest, expected_revision_sha256=expected_actor_revision_sha256,
                                    expected_workflow_semantic_sha256=expected_workflow_semantic_sha256,
@@ -153,6 +164,8 @@ def validate_row(manifest, *, expected_revision_sha256, expected_actor_revision_
     prior_manifest = actor.historical_manifest({k:v for k,v in actor_manifest.items() if k != actor.REVISION})
     need(prior_manifest[CURRENT_SCOPE_TEST_PRIOR_ROW]["files_sha256"][CURRENT_SCOPE_TEST]
          ==CURRENT_SCOPE_TEST_PRIOR_SHA and CURRENT_SCOPE_TEST not in LEGACY_V2_TEST_PATHS,"CURRENT_SCOPE_PRIOR_PIN")
+    need(prior_manifest[actor.PREVIOUS_CUSTODY_REVISION]["current_source_sha256"][DUAL_PLAN]
+         ==DUAL_PLAN_PRIOR_SHA,"DUAL_PLAN_PRIOR_PIN")
     historical = prior_manifest[actor.PREVIOUS_REVISION]["new_files_sha256"]
     need(type(historical) is dict and len(historical) == 15 and all(hex_digest(v) for v in historical.values()),
          "V2_PIN_SET")
@@ -218,6 +231,44 @@ def _source_bytes(root, path, allowed):
         raise Hold("ANCESTOR_BOUNDARY_V3_CATALOG_SOURCE_IO") from None
 
 
+def project_previous_dual_plan(raw, current_test):
+    """Authenticate exact one-row repin, not a changed collection partition.
+
+    Derive the reviewed current declaration row from actual source bytes.
+    Invert it byte-exactly, requiring original immutable V2 plan digest.
+    Every other byte, classification, historical route and selector count
+    is fixed. No new exclusions or delegation authority can result.
+    """
+    from scripts.rc6_control_selector_identity import selectors
+    need(type(raw) is bytes and hashlib.sha256(raw).hexdigest()==DUAL_PLAN_CURRENT_SHA
+         and type(current_test) is bytes,"DUAL_PLAN_CURRENT_PIN")
+    value=json.loads(raw)
+    need(type(value) is dict and type(value.get("source_inventory")) is list,"DUAL_PLAN_SHAPE")
+    rows=value["source_inventory"]
+    matched=[i for i,row in enumerate(rows) if type(row) is dict and row.get("path")==CURRENT_SCOPE_TEST]
+    need(len(rows)==97 and len(matched)==1,"DUAL_PLAN_INVENTORY")
+    declared=selectors(CURRENT_SCOPE_TEST,current_test)
+    expected={**_DUAL_PLAN_PRIOR_SCOPE_ROW,"declared_selector_count":len(declared),
+              "declared_selector_sha256":digest(declared),
+              "source_sha256":hashlib.sha256(current_test).hexdigest(),
+              "source_blob":hashlib.sha1(b"blob "+str(len(current_test)).encode()+b"\0"+current_test).hexdigest()}
+    need(len(declared)==_DUAL_PLAN_PRIOR_SCOPE_ROW["declared_selector_count"]
+         and rows[matched[0]]==expected,"DUAL_PLAN_SCOPE_ROW")
+    rows[matched[0]]=dict(_DUAL_PLAN_PRIOR_SCOPE_ROW)
+    old=(json.dumps(value,sort_keys=True,indent=2,ensure_ascii=True)+"\n").encode("ascii")
+    need(hashlib.sha256(old).hexdigest()==DUAL_PLAN_PRIOR_SHA,"DUAL_PLAN_PREVIOUS_PIN")
+    return old
+
+
+def effective_dual_plan_pins(pins, transition=None):
+    """Apply only the already authenticated V3 plan successor to a pin map."""
+    if transition is None:return pins
+    need(transition==(DUAL_PLAN_PRIOR_SHA,DUAL_PLAN_CURRENT_SHA),"DUAL_PLAN_TRANSITION")
+    if DUAL_PLAN not in pins:return pins
+    need(pins[DUAL_PLAN]==DUAL_PLAN_PRIOR_SHA,"DUAL_PLAN_PREDECESSOR")
+    return {**pins,DUAL_PLAN:DUAL_PLAN_CURRENT_SHA}
+
+
 def verify_sources(root, manifest, *, yaml_load_bytes, **verification):
     row, actor_row, _, historical = validate_row(manifest, **verification)
     pins = {**legacy_fixture_pins(historical), **historical[actor.PREVIOUS_REVISION]["new_files_sha256"], **actor.HISTORICAL_SOURCE_PINS,
@@ -226,6 +277,8 @@ def verify_sources(root, manifest, *, yaml_load_bytes, **verification):
     allowed = frozenset(pins)
     workflow_raw = None
     ci_raw = None
+    plan_raw = None
+    test_raw = None
     for path, pin in sorted(pins.items()):
         raw = _source_bytes(root, path, allowed)
         need(hashlib.sha256(raw).hexdigest() == pin, "SOURCE_BYTES")
@@ -233,6 +286,11 @@ def verify_sources(root, manifest, *, yaml_load_bytes, **verification):
             workflow_raw = raw
         if path == CI_WORKFLOW:
             ci_raw = raw
+        if path == DUAL_PLAN:
+            plan_raw = raw
+        if path == CURRENT_SCOPE_TEST:
+            test_raw = raw
+    project_previous_dual_plan(plan_raw,test_raw)
     # Parse exact pinned bytes, never reopen a potentially changed path.
     try:
         parsed = yaml_load_bytes(workflow_raw)
