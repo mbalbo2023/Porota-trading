@@ -19,6 +19,7 @@ def enrich_pipeline(database, report, *, as_of, compact_missing=False):
     if compact_missing:
         no_signal,no_risk=map(FrozenJSONDict,(no_signal,no_risk))
     at = stamp(as_of)
+    earliest_signal = at - timedelta(seconds=120)
     c = sqlite3.connect(Path(database).resolve(strict=True).as_uri() + "?mode=ro",
                         uri=True, timeout=.005)
     c.row_factory = sqlite3.Row
@@ -38,7 +39,16 @@ def enrich_pipeline(database, report, *, as_of, compact_missing=False):
                     evaluated_at,action,score,reason,points FROM scalping_candidates
                     WHERE julianday(evaluated_at)<=julianday(?)
                     AND julianday(evaluated_at)>=julianday(?) ORDER BY id DESC LIMIT 2000""",
-                    (at.isoformat(), (at - timedelta(seconds=120)).isoformat())):
+                    (at.isoformat(), earliest_signal.isoformat())):
+                # SQLite julianday is only a coarse, millisecond-scale
+                # prefilter. Prove availability/freshness and timezone at the
+                # exact cutoff before a later row can mask a valid earlier one.
+                try:
+                    evaluated_at = stamp(row["evaluated_at"])
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if not earliest_signal <= evaluated_at <= at:
+                    continue
                 key = tuple(row[n] for n in ("symbol", "asset_class", "market", "currency", "settlement"))
                 candidates.setdefault(key, dict(row))
         for engine, plan in report["engines"].items():

@@ -37,18 +37,36 @@ KEYWORDS = (
 )
 
 
+# These elements cannot contain a real authority boundary in the rendered page.
+# Reference-year classification also excludes their contents, but the historical
+# page-signature extraction deliberately retains its existing default semantics.
+DECISION_BOUNDARY_IGNORED_TAGS = frozenset({
+    "script", "style", "svg", "noscript", "template",
+    "textarea", "title", "iframe", "xmp", "noembed", "noframes",
+})
+
+
 class VisibleText(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, ignored_tags=None):
         super().__init__()
         self.parts = []
         self._skip = 0
+        self._ignored_tags = ({"script", "style", "svg", "noscript"}
+                              if ignored_tags is None else ignored_tags)
+        self._strict_skip = [] if ignored_tags is not None else None
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() in {"script", "style", "svg", "noscript"}:
+        if tag.lower() in self._ignored_tags:
             self._skip += 1
+            if self._strict_skip is not None:
+                self._strict_skip.append(tag.lower())
 
     def handle_endtag(self, tag):
-        if tag.lower() in {"script", "style", "svg", "noscript"} and self._skip:
+        if tag.lower() in self._ignored_tags and self._skip:
+            if self._strict_skip is not None:
+                if self._strict_skip[-1] != tag.lower():
+                    return
+                self._strict_skip.pop()
             self._skip -= 1
 
     def handle_data(self, data):
@@ -66,8 +84,8 @@ def _sha(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _visible_text(body: bytes) -> str:
-    parser = VisibleText()
+def _visible_text(body: bytes, *, ignored_tags=None) -> str:
+    parser = VisibleText(ignored_tags=ignored_tags)
     parser.feed(body.decode("utf-8", errors="replace"))
     return " ".join(parser.parts)
 
@@ -75,10 +93,7 @@ def _visible_text(body: bytes) -> str:
 class DecisionBoundaries(HTMLParser):
     """Find actual HTML tags, not similar text in comments or attributes."""
 
-    _IGNORED_BOUNDARY_CONTAINERS = frozenset({
-        "script", "style", "svg", "noscript", "template",
-        "textarea", "title", "iframe", "xmp", "noembed", "noframes",
-    })
+    _IGNORED_BOUNDARY_CONTAINERS = DECISION_BOUNDARY_IGNORED_TAGS
 
     def __init__(self, raw: str):
         super().__init__(convert_charrefs=False)

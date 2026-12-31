@@ -248,63 +248,6 @@ def compare_runtime(before: dict, after: dict, policy: dict) -> None:
             raise RuntimeError("PPI Watch state changed during housekeeping")
 
 
-def _candidate_open_references(candidates: list[FileCandidate]) -> list[str]:
-    if not candidates:
-        return []
-    if shutil.which("lsof") is None:
-        raise RuntimeError("lsof required for cleanup but not installed")
-    cp = _run(["lsof", "-nP"], timeout=45, check=False)
-    paths = {row.path for row in candidates}
-    hits: list[str] = []
-    for line in cp.stdout.splitlines():
-        for path in paths:
-            if path in line:
-                hits.append(line)
-                break
-    return hits
-
-
-def _delete_candidate(row: FileCandidate) -> None:
-    p = Path(row.path)
-    if not p.exists() and not p.is_symlink():
-        return
-    if p.is_dir() and not p.is_symlink():
-        shutil.rmtree(p)
-    else:
-        p.unlink()
-
-
-def _clean_apt(policy: dict) -> list[str]:
-    actions: list[str] = []
-    if policy["apt"].get("clean_cache"):
-        _run(["apt-get", "clean"], timeout=120)
-        actions.append("APT_CACHE_CLEAN")
-    if policy["apt"].get("clean_lists"):
-        root = Path("/var/lib/apt/lists")
-        if root.exists():
-            for p in root.iterdir():
-                if p.name in {"lock", "partial", "auxfiles"}:
-                    continue
-                if p.is_dir() and not p.is_symlink():
-                    shutil.rmtree(p)
-                else:
-                    p.unlink(missing_ok=True)
-        actions.append("APT_LISTS_CLEAN")
-    return actions
-
-
-def _vacuum_journal(policy: dict) -> str:
-    target = int(policy["journal"]["max_bytes"])
-    cp = _run(
-        ["journalctl", f"--vacuum-size={target}"],
-        timeout=120,
-        check=False,
-    )
-    if cp.returncode != 0:
-        raise RuntimeError(f"journal vacuum failed: {cp.stdout.strip()}")
-    return cp.stdout.strip()
-
-
 def _docker_observation() -> str:
     if shutil.which("docker") is None:
         return "DOCKER_UNAVAILABLE"
@@ -316,14 +259,11 @@ def execute(mode: str, policy: dict, *, preserve_backups: bool = False) -> tuple
     if type(preserve_backups) is not bool:
         raise ValueError("preserve_backups must be boolean")
     # Suspension leaves retirement to the exact inode manifest under
-    # DEPLOY_OWNER. Scheduled housekeeping may still clean other targets.
+    # DEPLOY_OWNER. This legacy module may only report read-only candidates.
     preserve_backups = preserve_backups or policy.get("backups", {}).get("suspended") is True
     before_free = disk_free_bytes("/")
     before_inodes = inode_free_percent("/")
     before_band = disk_band(before_free, policy)
-    runtime_before = runtime_snapshot()
-    validate_runtime(runtime_before, policy)
-
     effective_mode = mode
     if mode == "auto":
         effective_mode = (
@@ -331,6 +271,26 @@ def execute(mode: str, policy: dict, *, preserve_backups: bool = False) -> tuple
             if before_free < int(policy["disk"]["auto_cleanup_below_bytes"])
             else "audit"
         )
+    # Legacy prefix/age candidates and lsof output do not establish exact
+    # object custody, a complete reference graph, or an approved disposition.
+    # Never turn the old command into a deletion authority (including auto).
+    # The caller must use the separately governed exact-manifest disposer.
+    if effective_mode == "cleanup":
+        return {
+            "schema_version": 1,
+            "requested_mode": mode,
+            "effective_mode": effective_mode,
+            "preserve_backups": preserve_backups,
+            "before": {"free_bytes": before_free, "inode_free_percent": before_inodes, "band": before_band},
+            "status": "RED",
+            "reason": "LEGACY_CLEANUP_REQUIRES_AUTHORIZED_EXACT_DISPOSITION",
+            "deleted": [],
+            "actions": [],
+        }, 50
+    if effective_mode != "audit":
+        raise ValueError("unsupported disk housekeeping mode")
+    runtime_before = runtime_snapshot()
+    validate_runtime(runtime_before, policy)
 
     tmp = tmp_candidates(policy)
     plans = all_backup_plans(policy)
@@ -343,12 +303,6 @@ def execute(mode: str, policy: dict, *, preserve_backups: bool = False) -> tuple
             group["operator_preserved"] = group["delete"]
             group["kept"] = group["kept"] + group["delete"]
             group["delete"] = []
-    backup_delete = [
-        row
-        for group in plans.values()
-        for row in group["delete"]
-    ]
-
     result = {
         "schema_version": 1,
         "requested_mode": mode,
@@ -383,27 +337,6 @@ def execute(mode: str, policy: dict, *, preserve_backups: bool = False) -> tuple
         "runtime_before": runtime_before,
     }
 
-    if effective_mode == "cleanup":
-        all_candidates = tmp + backup_delete
-        open_refs = _candidate_open_references(all_candidates)
-        if open_refs:
-            result["open_references"] = open_refs
-            raise RuntimeError("cleanup candidates have open file references")
-
-        protected = [Path(x).resolve() for x in policy["backups"]["protected_paths"]]
-        for row in backup_delete:
-            rp = Path(row.path).resolve()
-            if any(parent == rp or parent in rp.parents for parent in protected):
-                raise RuntimeError(f"protected backup path selected: {rp}")
-
-        for row in tmp + backup_delete:
-            _delete_candidate(row)
-            result["deleted"].append(asdict(row))
-
-        result["actions"].extend(_clean_apt(policy))
-        result["actions"].append("JOURNAL_VACUUM")
-        result["journal_vacuum_output"] = _vacuum_journal(policy)
-
     after_free = disk_free_bytes("/")
     after_inodes = inode_free_percent("/")
     runtime_after = runtime_snapshot()
@@ -419,12 +352,7 @@ def execute(mode: str, policy: dict, *, preserve_backups: bool = False) -> tuple
     result["status"] = "GREEN"
 
     exit_code = 0
-    if effective_mode == "cleanup":
-        if after_free < int(policy["disk"]["post_cleanup_min_free_bytes"]):
-            result["status"] = "RED"
-            result["reason"] = "POST_CLEANUP_FREE_BELOW_MINIMUM"
-            exit_code = 43
-    elif before_free < int(policy["disk"]["critical_free_bytes"]):
+    if before_free < int(policy["disk"]["critical_free_bytes"]):
         result["status"] = "RED"
         result["reason"] = "CRITICAL_FREE_SPACE_AUDIT_ONLY"
         exit_code = 44
