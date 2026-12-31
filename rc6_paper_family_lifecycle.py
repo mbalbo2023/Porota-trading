@@ -1736,12 +1736,13 @@ def future_cash_effect(store, currency, at, *, connection=None, exclusive=False)
     if safety_error:
         raise ValueError(safety_error)
     rows = connection.execute("""SELECT e.event_id,e.lifecycle_id,e.to_state,e.amount,
+        e.family AS event_family,
         e.occurred_at,e.detail_json,l.instrument AS lifecycle_instrument,
         l.currency AS lifecycle_currency,p.lifecycle_id AS position_id,p.*
       FROM paper_family_lifecycle_events e
       JOIN paper_family_lifecycle l ON l.lifecycle_id=e.lifecycle_id
       LEFT JOIN paper_future_positions p ON p.lifecycle_id=e.lifecycle_id
-      WHERE e.family='FUTUROS' AND l.family='FUTUROS' AND l.currency=?
+      WHERE l.family='FUTUROS' AND l.currency=?
         AND rc6_instant_us(e.occurred_at)""" + operator + """?
       ORDER BY e.lifecycle_id,rc6_instant_us(e.occurred_at),e.rowid""",
       (cash_currency(currency), utc_microseconds(point)))
@@ -1752,6 +1753,10 @@ def future_cash_effect(store, currency, at, *, connection=None, exclusive=False)
         collateral = variation = contract = None
         opened = False
         for record in history:
+            # Select by the root family, then verify every visible event.
+            # Filtering the event family in SQL hides corrupt cash movements.
+            if record["event_family"] != "FUTUROS":
+                raise ValueError("FUTURES_RUNTIME_EVENT_FAMILY_MISMATCH")
             cash = decimal_value(record["amount"], "flujo futuro")
             state = record["to_state"]
             if runtime_book:

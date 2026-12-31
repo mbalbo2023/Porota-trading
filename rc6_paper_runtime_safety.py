@@ -27,6 +27,7 @@ def runtime_admission_context(store, *, connection=None):
     """
     try:
         from cg_paper_workspace import checked_path, database_path, identity_from_connection
+        from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
         configured = database_path()
         # Check the *requested* path as well as the configured path: an
@@ -42,11 +43,9 @@ def runtime_admission_context(store, *, connection=None):
             return True, "PAPER_RUNTIME_WRITE_LOCK_REQUIRED"
         # The decision and the eventual INSERT share one SQLite write lock.
         # Do not trust an old read-only state receipt from another connection.
-        rows = connection.execute(
-            "SELECT mode,real_orders_sent FROM observer_state WHERE id=1"
-        ).fetchall()
-        if (len(rows) != 1 or rows[0][0] != "PRODUCTION_PAPER" or
-                type(rows[0][1]) is not int or rows[0][1] != 0):
+        # Use the shared exact, bounded ledger predicate rather than hiding
+        # any unexpected row behind WHERE id=1.
+        if not exact_paper_ledger_zero(connection):
             return True, "PAPER_RUNTIME_STATE_NOT_SAFE"
         try:
             identity_from_connection(connection)
