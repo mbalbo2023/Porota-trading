@@ -4669,9 +4669,20 @@ class PaperBroker:
                     previous = c.execute("""SELECT * FROM paper_position_marks
                         WHERE paper_id IS ? ORDER BY rowid DESC LIMIT 1""",
                         (p["paper_id"],)).fetchone()
-                    if previous and max(aware_datetime(previous['book_at']),aware_datetime(previous['marked_at'])) > aware_datetime(measured_at):
-                        previous = None
-                    mark = D(previous["mark_price"]) if previous else D(p["entry_price"])
+                    # An old mark is usable only as a positive, causal receipt.
+                    # Invalid clocks/amounts cannot create zero or negative
+                    # capital. Preserve the existing stale entry-price fallback,
+                    # and never rewrite the rejected persisted mark.
+                    mark = D(p["entry_price"])
+                    if previous:
+                        try:
+                            book_at = aware_datetime(previous["book_at"])
+                            marked_at = aware_datetime(previous["marked_at"])
+                            if (book_at <= marked_at <= at
+                                    and aware_datetime(p["opened_at"]) <= marked_at):
+                                mark = decimal_value(previous["mark_price"], "marca histórica", positive=True)
+                        except (ValueError, TypeError, OverflowError):
+                            pass
                     stale += 1
                 valuation = self._fi_valuation_at(c, p, measured_at, mark)
                 if valuation is not None:

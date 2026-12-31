@@ -986,7 +986,7 @@ def exit_details(row, assessments, sellers, final, side, now):
 
 
 def position_terms(row, fills, sample, receipts, trigger, assessments, store, now, *, detailed, deadline, closed, partial_source):
-    from rc6_trader_dashboard.primitives import json_object, freshness, UNKNOWN
+    from rc6_trader_dashboard.primitives import json_object, mark_freshness, UNKNOWN
     features = row["features"]
     side = entry_side(row, fills)
     policy = object_terms(features.get("exit_policy"))
@@ -1014,16 +1014,24 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     if closed:
         row["freshness"] = "Cierre histórico a la hora del asiento" if clock(row["as_of"]) else UNKNOWN
     elif row.get("mark_as_of"):
-        mark_states = {freshness(row.get(field), now, budget) for field in ("mark_as_of", "mark_recorded_at")}
-        row["freshness"] = UNKNOWN if UNKNOWN in mark_states else "STALE" if "STALE" in mark_states else "FRESH"
-    sellers = [fill for fill in fills if fill["side"] == "SELL_SIMULATED" and fill["source"] == row.get("source")]
+        row["freshness"] = mark_freshness(row.get("mark_as_of"), row.get("mark_recorded_at"),
+                                          row.get("opened_at"), now, budget)
+    # Use the same causal cut as the residual lot projection. A later
+    # persisted sale is not an executed sale at this cut; a malformed or
+    # pre-entry clock makes cash/count evidence unverified, not zero.
+    opened_at = clock(row.get("opened_at"))
+    sales_with_clocks = [(fill, clock(fill.get("filled_at"))) for fill in fills
+                         if fill["side"] == "SELL_SIMULATED" and fill["source"] == row.get("source")]
+    sale_cut_verified = (opened_at is not None and opened_at <= now
+                         and all(at is not None and opened_at <= at for _, at in sales_with_clocks))
+    sellers = [fill for fill, at in sales_with_clocks if at <= now] if sale_cut_verified else []
     final_at = clock(row.get("closed_at"))
     final = sellers[-1] if closed and sellers and final_at and clock(sellers[-1].get("filled_at")) == final_at else None
     partial_count = len(sellers) - int(final is not None)
     if partial_count:
         row["sale_summary"] = (f"{partial_count} ventas parciales acreditadas" if partial_count > 1
                                else "Una venta parcial acreditada")
-    elif side and partial_source:
+    elif side and partial_source and sale_cut_verified:
         row["sale_summary"] = "Sin ventas parciales"
     else:
         row["sale_summary"] = "El ledger no pudo conciliar las ventas de esta posición."
@@ -1034,9 +1042,9 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     row["exit_fills_reason"] = "El ledger no acredita ventas simuladas para esta posición."
     if not closed:
         fees = [number(f.get("costs")) for f in sellers]
-        if side and all(v is not None for v in fees):
+        if side and sale_cut_verified and all(v is not None for v in fees):
             row["paid_exit_cost"] = str(sum(fees))
-        row["paid_exit_cost_reason"] = ("No hubo ventas que generasen costos de salida." if not sellers and side else
+        row["paid_exit_cost_reason"] = ("No hubo ventas que generasen costos de salida." if not sellers and side and sale_cut_verified else
                                        "No se pudo conciliar el costo de los fills de salida.")
     else:
         row["paid_exit_cost"] = row.get("exit_cost")

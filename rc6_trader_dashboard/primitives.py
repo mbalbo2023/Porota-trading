@@ -57,6 +57,15 @@ def freshness(value, now, budget=180):
     return UNKNOWN if seconds is None else "FRESH" if seconds <= budget else "STALE"
 
 
+def mark_freshness(book_at, recorded_at, opened_at, now, budget=120):
+    """Grade a mark only if its receipt belongs to a possible position cut."""
+    book, receipt, opened, cut = map(utc_clock, (book_at, recorded_at, opened_at, now))
+    if None in (book, receipt, opened, cut) or not (book <= receipt <= cut and opened <= receipt):
+        return UNKNOWN
+    grades = {freshness(value, now, budget) for value in (book_at, recorded_at)}
+    return UNKNOWN if UNKNOWN in grades else "STALE" if "STALE" in grades else "FRESH"
+
+
 def _unknown(value):
     value = value.strip().upper() if isinstance(value, str) else ""
     return (value in {"", "N/A", "N/D", "NULL", "NONE", "UNVERIFIED", "SIN_DATO", "UNREPORTED", "DESCONOCIDO"}
