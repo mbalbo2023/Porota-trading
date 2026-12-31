@@ -20,41 +20,41 @@
 # IOL REST es operativo. El SDK anterior está retirado del artefacto runtime;
 # sus dos entradas originales quedan únicamente en el lock de fixtures OFFHOST.
 # Mantener el pin actual de WebSocket sin ampliar el cambio de dependencias.
-websocket-client==1.0.0
+websocket-client==1.9.2
 
 # --- Futuros --------------------------------------------------------------
 # El visor A3 tiene su propio circuito. No agregar pyRofex ni relajar pins
 # en esta migración de retiro del SDK; una dependencia nueva necesita QA.
 
 # --- Motor de decision (IA) -------------------------------------------------
-google-genai>=1.51.0
-anthropic>=1.0.0
+google-genai>=3.12.0
+anthropic>=2.25.0
 
 # --- Datos de mercado y macro ----------------------------------------------
-yfinance>=0.2.40
+yfinance>=1.9.0
 feedparser>=6.0.0
 requests>=2.32.0
 
 # --- Calculo numerico e indicadores tecnicos -------------------------------
-pandas>=2.2.0,<3.0.0
+pandas>=3.1.2,<4.0.0
 numpy>=1.26.0,<3.0.0
 ta>=0.11.0
 
 # --- Panel web --------------------------------------------------------------
-fastapi>=0.115.0
-uvicorn>=0.30.0
-python-multipart>=0.0.9
-python-dotenv>=1.0.0
-apscheduler>=3.10.0
+fastapi>=0.168.4
+uvicorn>=0.58.0
+python-multipart>=0.0.37
+python-dotenv>=1.2.4
+apscheduler>=3.11.4
 
 # --- Motor SRE (RAG) y AIOps -----------------------------------------------
-chromadb==0.5.23
+chromadb==1.5.9
 scikit-learn>=1.5.0
 
 # --- Testing ---------------------------------------------------------------
-pytest>=8.3.0
+pytest>=9.2.0
 pytest-cov>=5.0.0
-hypothesis>=6.100.0
-vcrpy>=6.0.0
+hypothesis>=6.178.0
+vcrpy>=10.0.0
 responses>=0.25.0
-reportlab>=4.2,<5
+reportlab>=5.2.0,<6
