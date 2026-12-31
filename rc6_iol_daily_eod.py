@@ -24,6 +24,7 @@ import time
 import ak_byma_calendar as calendar
 from bs_instrument_contracts import aware_datetime
 from cg_paper_workspace import artifact_root, checked_path, identity_from_connection
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 from co_market_sessions_hf6 import (TZ, BYMA_PAPER_SPOT_CLOSE, byma_eod_publication_floor,
                                     byma_source_session_for)
 from iol_rest_readonly_rc6 import RESPONSE_LIMIT
@@ -445,8 +446,7 @@ def _write(path, payload):
 
 
 def _paper_safety_dataset(read):
-    safety = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-    if safety != ("PRODUCTION_PAPER", 0) or type(safety[1]) is not int:
+    if not exact_paper_ledger_zero(read):
         raise ValueError("IOL_EOD_PAPER_SAFETY_REQUIRED")
     return identity_from_connection(read)["dataset_id"]
 

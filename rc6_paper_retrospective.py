@@ -22,6 +22,7 @@ import time
 
 from bs_instrument_contracts import utc_microseconds
 from cg_paper_workspace import artifact_root, capital_profile, checked_path, database_path, identity_from_connection
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 from rc6_learning_storage import (MAX_DECISION_RECEIPT_BYTES as MAX_INPUT_BYTES,
                                   clock as _clock, error_code as _error, source_reader)
 from rc6_fixed_income_paper_model import FAMILIES as FI_FAMILIES, SCHEMA as FI_MODEL
@@ -1062,8 +1063,7 @@ def materialize(*, at, db_path=None, root=None):
     with source_reader(source) as read:
         read.execute("BEGIN")
         identity = identity_from_connection(read)
-        guard = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if (guard is None or guard[0] != "PRODUCTION_PAPER" or type(guard[1]) is not int or guard[1] != 0
+        if (not exact_paper_ledger_zero(read)
                 or identity.get("initial_capital_json") != capital_profile()
                 or read.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal"):
             raise ValueError("RETROSPECTIVE_PAPER_STATE_UNVERIFIED")

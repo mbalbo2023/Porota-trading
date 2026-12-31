@@ -379,8 +379,10 @@ payload = {'schema': 'rc6.decision-inputs.v1', 'decision_at':'2026-12-17T13:00:0
 conn = sqlite3.connect(':memory:')
 conn.execute('CREATE TABLE decision_evidence_snapshots (decision_key TEXT PRIMARY KEY, captured_at TEXT, schema_version TEXT, payload_sha256 TEXT, payload_json TEXT)')
 _insert_evidence_snapshot(conn,payload)
-assert DEFERRED_RECEIPT in payload['inputs_used']
-assert conn.execute('SELECT count(*) FROM decision_evidence_snapshots').fetchone()[0] == 1
+if not (DEFERRED_RECEIPT in payload['inputs_used']):
+    raise AssertionError("RC6_CHILD_CHECK_FAILED: DEFERRED_RECEIPT in payload['inputs_used']")
+if not (conn.execute('SELECT count(*) FROM decision_evidence_snapshots').fetchone()[0] == 1):
+    raise AssertionError("RC6_CHILD_CHECK_FAILED: conn.execute('SELECT count(*) FROM decision_evidence_snapshots').fetchone()[0] == 1")
 stamp=payload['decision_at']
 record=dict(ticker='AMAT', instrument_type='CEDEARS', market='BYMA', currency='ARS', settlement='A-24HS')
 quote=dict(symbol='AMAT', asset_class='CEDEARS', market='BYMA', currency='ARS', settlement='A-24HS',
@@ -390,7 +392,10 @@ cf_intraday_scalping._record_native_entry_snapshot(conn,record,[],quote,{},actio
     score=Decimal('.1'),reason='INSUFFICIENT_INTRADAY_POINTS',economics={},evaluated=stamp)
 import json
 rows=[json.loads(row[0]) for row in conn.execute('SELECT payload_json FROM decision_evidence_snapshots')]
-assert len(rows)==2
-assert {row['inputs_used'][DEFERRED_RECEIPT]['strategy_id'] for row in rows} == {'SPOT_MOMENTUM_BASELINE','SCALPING_BASELINE'}
-assert 'rc6_counterfactual_profiles' not in sys.modules
+if not (len(rows)==2):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: len(rows)==2')
+if not ({row['inputs_used'][DEFERRED_RECEIPT]['strategy_id'] for row in rows} == {'SPOT_MOMENTUM_BASELINE','SCALPING_BASELINE'}):
+    raise AssertionError("RC6_CHILD_CHECK_FAILED: {row['inputs_used'][DEFERRED_RECEIPT]['strategy_id'] for row in rows} == {'SPOT_MOMENTUM_BASELINE','SCALPING_BASELINE'}")
+if not ('rc6_counterfactual_profiles' not in sys.modules):
+    raise AssertionError("RC6_CHILD_CHECK_FAILED: 'rc6_counterfactual_profiles' not in sys.modules")
 """], cwd=root, check=True)

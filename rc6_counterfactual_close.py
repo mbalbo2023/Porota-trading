@@ -15,6 +15,7 @@ import time
 
 from ak_byma_calendar import es_dia_habil_operativo
 from cg_paper_workspace import checked_path, database_path, identity_from_connection
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_postclose_source_contract import ART
 from rc6_spot_carry import (GAP_INPUT_SCHEMA, KEY as CARRY_IDENTITY, POLICY as CARRY_POLICY,
@@ -813,9 +814,10 @@ def _run(source, out, at, day, deadline):
         try:
             with budget.reading("SOURCE_GUARD"):
                 dataset = identity_from_connection(read)["dataset_id"]
-                guard = read.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
-            if (not guard or guard[0] != "PRODUCTION_PAPER" or type(guard[1]) is not int or guard[1] != 0
-                    or guard[2] not in {"CLOSED", "MARKET_CLOSED"}):
+                paper_safe = exact_paper_ledger_zero(read)
+                guard = read.execute("SELECT session_state FROM observer_state WHERE id=1").fetchone()
+            if (not paper_safe or not guard
+                    or guard[0] not in {"CLOSED", "MARKET_CLOSED"}):
                 raise SnapshotError("POSTCLOSE_PAPER_STATE_UNVERIFIED")
             expected, digest = _manifest(read, out, day, at, budget)
             carry = _capture_carry(read, day, at, budget)
@@ -918,9 +920,10 @@ def _scheduled_identity(source, deadline):
         read.execute("BEGIN")
         with budget.reading("SOURCE_GUARD"):
             dataset = identity_from_connection(read)["dataset_id"]
-            guard = read.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
-        if (not guard or guard[0] != "PRODUCTION_PAPER" or type(guard[1]) is not int or guard[1] != 0
-                or guard[2] not in {"CLOSED", "MARKET_CLOSED"}):
+            paper_safe = exact_paper_ledger_zero(read)
+            guard = read.execute("SELECT session_state FROM observer_state WHERE id=1").fetchone()
+        if (not paper_safe or not guard
+                or guard[0] not in {"CLOSED", "MARKET_CLOSED"}):
             raise SnapshotError("POSTCLOSE_PAPER_STATE_UNVERIFIED")
     after = source.stat()
     if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):

@@ -22,6 +22,7 @@ import ak_byma_calendar as calendar
 from bl_candle_engine import Bar, CandleArchive, Series, canonical, fingerprint, init_schema, stamp
 from co_market_sessions_hf6 import TZ, byma_eod_publication_floor, byma_source_session_for
 from cv_history_store_adapter_hf6 import HistoricalStore
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 HEADROOM = 64 * 1024**2
 DISK_RESERVE = 2 * 1024**3
@@ -79,10 +80,11 @@ class _ColdStore(HistoricalStore):
 
 
 def _runtime_block(read, at):
-    safety = read.execute('SELECT mode,real_orders_sent,session_state,heartbeat_at FROM observer_state WHERE id=1').fetchone()
-    if (not safety or safety['mode'] != 'PRODUCTION_PAPER' or
-            type(safety['real_orders_sent']) is not int or safety['real_orders_sent'] != 0):
+    if not exact_paper_ledger_zero(read):
         raise ValueError('LOCAL_EOD_PAPER_SAFETY_REQUIRED')
+    # Both reads share the caller's existing read transaction. The exact
+    # singleton predicate already established the row's typed identity.
+    safety = read.execute('SELECT session_state,heartbeat_at FROM observer_state').fetchone()
     heartbeat = datetime.fromisoformat(stamp(safety['heartbeat_at']))
     if safety['session_state'] not in {'CLOSED','MARKET_CLOSED'} or not 0 <= (at-heartbeat).total_seconds() <= 180:
         return 'RUNTIME_CLOSED_UNVERIFIED'

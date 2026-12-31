@@ -26,6 +26,7 @@ from cf_sale_settlement import conservative_unconfirmed_availability
 from rc6_fixed_income_event_reducer import EconomicEvent, PositionSeed, reduce_events, sale_entitlement_time
 from rc6_fixed_income_runtime import _json, _digest
 from rc6_lelink_paper_maturity import is_lelink_lot, validate_lelink_event
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 PAPER_ONLY = True
 ENTRY_AUTHORITY = False
@@ -169,9 +170,7 @@ def record_opening_lot(connection, paper_id):
     """Attach the existing FI projection to the new BUY in its transaction."""
     if not connection.in_transaction:
         raise ValueError("FI_LEDGER_OPENING_TRANSACTION_REQUIRED")
-    safety = connection.execute(
-        "SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-    if not safety or safety[0] != "PRODUCTION_PAPER" or type(safety[1]) is not int or safety[1] != 0:
+    if not exact_paper_ledger_zero(connection):
         raise ValueError("FI_LEDGER_PAPER_SAFETY_REQUIRED")
     seed = _seed(connection, paper_id)
     connection.execute("INSERT INTO paper_fi_lots VALUES(?,?,?)",
@@ -291,8 +290,7 @@ def apply_verified_receipt(store, *, receipt_bytes, approved_sha256, source_byte
     at, booked_at = aware_datetime(applied_at), _time(applied_at)
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        safety = db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if not safety or safety[0] != "PRODUCTION_PAPER" or type(safety[1]) is not int or safety[1] != 0:
+        if not exact_paper_ledger_zero(db):
             raise ValueError("FI_LEDGER_PAPER_SAFETY_REQUIRED")
         seed = _seed(db, event.paper_id)
         if tuple(receipt.get("identity") or ()) != (seed.symbol, seed.family, seed.market,
