@@ -4593,7 +4593,7 @@
       "scripts/rc6_pre_repair_pause_zero_host.py": "2bbb80cc475301592657aec124b88156abfe57b1786f580f6bf49087c1b863e5",
       "scripts/rc6_pre_repair_pause_zero_transport.py": "d897a4a937ef696d9cff621547bef89e60e28f21657f9cd884db590dc1dba5e6",
       "tests/test_rc6_ancestor_pre_repair_authority.py": "10c0c4c674f6df843a9d78c7dd8b357fb65cfc99a94797b08021aa61c8f5d528",
-      "tests/test_rc6_pre_repair_pause_zero_host_wire.py": "3d20ec8385e238b009f9fc082f8e2f48e886eabb3a6d8ea041f394f57df5d706"
+      "tests/test_rc6_pre_repair_pause_zero_host_wire.py": "e749a5fa8f0b1ddb3e20bf694b8911cd3424fd4768051dc53ae251cb8f9e7126"
     },
     "one_shot": true,
     "previous_revision_sha256": "11301e4d8374d406e5bf7f153f843e9ad19d4c1e131c8171f15236ed70d3b24e",
@@ -4630,7 +4630,7 @@
     "workflow": ".github/workflows/rc6-ancestor-pre-repair-proof.yml"
   },
   "github_managed_ancestor_pre_repair_source_custody_20261230": {
-    "actor_revision_sha256": "c8aa100a428f0618f42c8b1374e05bd516fd24917678c66e83cfdcdacf8c05b3",
+    "actor_revision_sha256": "5e5ff226bbc165ccfe5d5b06b977953df649254e51bb61a7bbef6eaf1260a342",
     "archive_authority": false,
     "artifact_admission": false,
     "automatic_go": false,

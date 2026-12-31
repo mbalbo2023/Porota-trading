@@ -57,7 +57,7 @@ class Test(unittest.TestCase):
         response=host.canonical(host.wire(stage="OBSERVATION"));real=subprocess.Popen; seen=[]
         def spawn(argv,**kw):
             seen.append(argv)
-            return real(("/usr/bin/python3","-I","-B","-S","-c",
+            return real((sys.executable,"-I","-B","-S","-c",
                          "import sys; x=sys.stdin.buffer.read(); assert x==b'fixture'; sys.stdout.buffer.write("+repr(response)+"); sys.exit(2)"),**kw)
         rc,out=transport._bounded_exchange(fake_argv(),b"fixture",_popen=spawn)
         self.assertEqual(rc,2);self.assertEqual(transport.decode_wire(out,rc)["stage"],"OBSERVATION")
@@ -193,7 +193,7 @@ sys.stdout.buffer.write(h.canonical(r));sys.exit(0 if r["state"]==h.PASS else 2)
         for failure in ("none","sidecars","pause","role","arbitrary"):
             with self.subTest(failure=failure):
                 prefix="".join(k+"="+repr(v)+"\n" for k,v in {**fields,"FAILURE":failure}.items())
-                out=subprocess.run(["/usr/bin/python3","-I","-B","-S","-"],input=(prefix+child).encode(),capture_output=True,timeout=15)
+                out=subprocess.run([sys.executable,"-I","-B","-S","-"],input=(prefix+child).encode(),capture_output=True,timeout=15)
                 self.assertIn(out.returncode,(0,2),out.stderr)
                 receipt=transport.decode_wire(out.stdout,out.returncode)
                 self.assertEqual(receipt["state"],host.PASS if failure=="none" else "HOLD")
