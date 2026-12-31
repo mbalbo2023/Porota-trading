@@ -16,8 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = 'ops/policy/retired-workflows.json'
 
 
-def read_manifest():
+def read_full_manifest():
     return json.loads((ROOT / MANIFEST).read_text())
+
+
+def read_manifest():
+    return guard.pre_repair_v2_previous_manifest(read_full_manifest())
 
 
 def opts(*, managed=True, row=None):
@@ -35,9 +39,13 @@ def check(root, manifest, **options):
     validation = guard._ancestor_custody_validation(managed=old["managed_stage"])
     validation["expected_a386_revision_sha256"] = old["expected_revision_sha256"]
     p = guard._provisioner_custody_validation(managed=old["managed_stage"],ancestor_validation=validation)
-    return guard.pre_repair_catalog_custody.catalog_extensions(
-        root, manifest, yaml_load=guard._yaml,
-        **guard._pre_repair_custody_validation(managed=old["managed_stage"],provisioner_validation=p))
+    prior = guard._pre_repair_custody_validation(managed=old["managed_stage"],provisioner_validation=p)
+    guard.pre_repair_catalog_custody.validate_row(manifest, **prior)
+    live = read_full_manifest()
+    live.update(manifest)
+    return guard.pre_repair_v2_custody.catalog_extensions(
+        root, live, yaml_load=guard._yaml,
+        **guard._pre_repair_v2_custody_validation(managed=old["managed_stage"],prior_validation=prior))
 
 
 class ExactA386SourceCustodyTests(unittest.TestCase):
@@ -61,6 +69,9 @@ class ExactA386SourceCustodyTests(unittest.TestCase):
             self.manifest, **guard._pre_repair_custody_validation(managed=True))
         self.current_pins = guard.pre_repair_catalog_custody.effective_pins(prior, latest)
         self.current_pins.update(latest["new_files_sha256"])
+        new_row, new_old, _, _ = guard.pre_repair_v2_custody.validate_row(
+            read_full_manifest(), **guard._pre_repair_v2_custody_validation(managed=True))
+        self.current_pins = guard.pre_repair_v2_custody.source_pins(new_row, new_old)
         for p in self.current_pins:
             dst = self.root/p
             dst.parent.mkdir(parents=True, exist_ok=True)

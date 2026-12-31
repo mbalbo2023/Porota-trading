@@ -11,8 +11,12 @@ from scripts import rc6_workflow_authority_guard as guard
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def manifest():
+def full_manifest():
     return json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes())
+
+
+def manifest():
+    return guard.pre_repair_v2_previous_manifest(full_manifest())
 
 
 def validation(*, managed=True):
@@ -28,10 +32,10 @@ def test_exact_source_and_historical_predecessors():
     prior_opts = guard._provisioner_custody_validation(managed=True)
     with pytest.raises(c.Hold):
         c.provisioner.catalog_extensions(ROOT,m,yaml_load=guard._yaml,**prior_opts)
-    assert c.catalog_extensions(ROOT,m,yaml_load=guard._yaml,**validation()) == (
+    assert guard.pre_repair_v2_custody.catalog_extensions(ROOT,full_manifest(),yaml_load=guard._yaml,**guard._pre_repair_v2_custody_validation(managed=True)) == (
         {c.a386.first.FILENAME,c.a386.v2.FILENAME},{c.a386.broad.FILENAME})
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 21 and not evidence["release_admission"]
+    assert evidence["catalog_size"] == 22 and not evidence["release_admission"]
     assert evidence["runtime"] == "NO_VERIFICADO" and evidence["automatic_go"] is False
 
 
@@ -60,10 +64,14 @@ def test_current_source_mutation_rejected(tmp_path):
     row,old=c.validate_row(m,**validation())
     paths=c.effective_pins(old,row)
     paths.update(row["new_files_sha256"])
+    live = full_manifest()
+    new_row, new_old, _, _ = guard.pre_repair_v2_custody.validate_row(
+        live, **guard._pre_repair_v2_custody_validation(managed=True))
+    paths = guard.pre_repair_v2_custody.source_pins(new_row, new_old)
     for name in paths:
         dst=tmp_path/name;dst.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/name,dst)
-    check=lambda:c.catalog_extensions(tmp_path,m,yaml_load=guard._yaml,**validation())
+    check=lambda:guard.pre_repair_v2_custody.catalog_extensions(tmp_path,live,yaml_load=guard._yaml,**guard._pre_repair_v2_custody_validation(managed=True))
     check()
     for name in sorted(c.TRANSITION|c.NEW_PINS|{c.a386.first.WORKFLOW,c.a386.v2.WORKFLOW,c.a386.broad.WORKFLOW}):
         p=tmp_path/name;orig=p.read_bytes();p.write_bytes(orig+b"\n# unauthorized drift\n")

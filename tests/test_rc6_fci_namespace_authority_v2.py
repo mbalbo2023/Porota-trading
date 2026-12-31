@@ -28,10 +28,10 @@ def test_exact_current_and_two_immutable_predecessor_rows():
     with pytest.raises(a.Hold):
         guard.ancestor_catalog_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
             **guard._ancestor_custody_validation(managed=True))
-    names,_=guard.pre_repair_catalog_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
-        **guard._pre_repair_custody_validation(managed=True))
+    names,_=guard.pre_repair_v2_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
+        **guard._pre_repair_v2_custody_validation(managed=True))
     assert names=={a.previous.FILENAME,a.FILENAME}
-    assert guard.verify(ROOT)["catalog_size"]==21
+    assert guard.verify(ROOT)["catalog_size"]==22
 
 @pytest.mark.parametrize("key,value",[
     ("role","RELEASE"),("source_stage","SOURCE_BRIDGE_HOLD"),("workflow",a.previous.WORKFLOW),

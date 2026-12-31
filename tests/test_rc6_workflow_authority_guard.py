@@ -93,6 +93,8 @@ def repo(tmp_path):
                  *guard.ancestor_catalog_custody.NEW_PINS,
                  *guard.ancestor_pre_repair_authority.NEW_PATHS,
                  *guard.pre_repair_catalog_custody.NEW_PINS,
+                 *guard.ancestor_pre_repair_authority_v2.NEW_PATHS,
+                 *guard.pre_repair_v2_custody.NEW_PINS,
                  guard.a386_custody.MODULE, guard.a386_custody.REGRESSION,
                  guard.fci_namespace_authority_v2.PLAN):
         (tmp_path/path).unlink(missing_ok=True)
@@ -125,7 +127,7 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 21
+    assert evidence["catalog_size"] == 22
     assert not (ROOT / guard.PRECLAIM_WORKFLOW_PATH).exists()
     assert not (ROOT / guard.WORKFLOWS / guard.ACCESS_NAME).exists()
     assert (ROOT / guard.ACCESS_ARCHIVE).is_file()
