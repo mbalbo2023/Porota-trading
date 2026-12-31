@@ -31,6 +31,29 @@ class EvidenceCapacityReached(ValueError):
         super().__init__("PAPER_EVIDENCE_CAPACITY_REACHED")
 
 
+class _BoundedStage:
+    """Count actual staging writes without exceeding the remaining byte quota.
+
+    After exceeding the quota, discard compressed/plain output but continue
+    validation. An invalid/oversized payload must still raise its original
+    error, not a capacity error that could authorize diagnostic eviction.
+    """
+    def __init__(self, stream, remaining):
+        self.stream = stream
+        self.remaining = max(0, remaining)
+        self.overflowed = False
+
+    def write(self, data):
+        if self.overflowed or len(data) > self.remaining:
+            self.overflowed = True
+            return len(data)
+        written = self.stream.write(data)
+        if written != len(data):
+            raise OSError("PAPER_EVIDENCE_STAGE_SHORT_WRITE")
+        self.remaining -= written
+        return written
+
+
 class EvidenceFiles:
     def __init__(self, root, *, protected=(), maximum_bytes=128 * 1024**2,
                  payload_limit=64 * 1024**2):
@@ -178,12 +201,15 @@ class EvidenceFiles:
                 suffix=".tmp", delete=False) as stream:
             tmp = Path(stream.name)
             try:
+                bounded = _BoundedStage(stream, self.maximum_bytes - size)
                 if name.endswith(".gz"):
-                    with gzip.GzipFile(fileobj=stream, filename="", mode="wb", compresslevel=1,
+                    with gzip.GzipFile(fileobj=bounded, filename="", mode="wb", compresslevel=1,
                                        mtime=0) as zipped:
                         emit(zipped)
                 else:
-                    emit(stream)
+                    emit(bounded)
+                if bounded.overflowed:
+                    raise EvidenceCapacityReached()
                 stream.flush()
                 os.fsync(stream.fileno())
                 if size + stream.tell() > self.maximum_bytes:

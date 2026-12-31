@@ -145,3 +145,22 @@ def test_native_iol_clock_can_be_fresh_without_admission_in_closed_market(db):
     assert result["families"]["ACCIONES"]["eligible_with_fresh_iol_identity"]==1
     assert result["families"]["ACCIONES"]["eligible_with_fresh_iol_market_clocks"]==1
     assert result["full_runtime_readiness_state"]=="NO_VERIFICADO" and result["runtime_entry_authority"] is False
+
+
+def test_advanced_catalog_origin_cannot_inherit_prior_positive_candidate(db):
+    previous = NOW - timedelta(minutes=1)
+    db.execute("UPDATE candidate_refresh_state SET checked_at=?", (previous.isoformat(),))
+    db.execute("UPDATE candidate_identity_v2 SET checked_at=?", (previous.isoformat(),))
+    db.execute("UPDATE financial_instrument_catalog SET last_seen_at=?", (previous.isoformat(),))
+    # In-place source revision: exact key still unchanged, marker and candidate
+    # rows still from one coherent but earlier generation.
+    db.execute("UPDATE financial_instrument_catalog SET last_seen_at=? WHERE instrument_type='ACCIONES'", (STAMP,))
+    result = observe(db)
+    group = result["families"]["ACCIONES"]
+    assert result["generation_complete"] is True  # marker remains structurally complete
+    assert result["state"] == "NO_VERIFICADO"
+    assert group["catalog_eligible"] == 0 and group["catalog_unknown"] == 1
+    assert group["eligible_with_fresh_iol_identity"] == 0
+    assert result["families"]["FCI"]["catalog_eligible"] == 1
+    assert result["runtime_entry_authority"] is False
+    assert audit.acceptable_family_readiness(result)

@@ -38,7 +38,12 @@ def available(c, q, side, participation):
         raise ValueError('SPOT_BOOK_PARTICIPATION_INVALID')
     key, at, payload = book(q)
     used = Decimal(0)
-    for row in c.execute('SELECT * FROM paper_book_consumption WHERE instrument_key=?',(key,)):
+    # book_at is written by stamp() as a fixed UTC microsecond string.
+    # The existing (instrument_key,book_at) index can skip older snapshots:
+    # they contribute neither used depth nor a conflict at this exact cut.
+    # Retain every equal and newer row, including the future-book veto.
+    for row in c.execute('''SELECT * FROM paper_book_consumption
+        WHERE instrument_key=? AND book_at>=?''', (key, at)):
         if row['book_at'] > at:
             raise ValueError('SPOT_BOOK_OLDER_THAN_CONSUMED')
         if row['book_at'] == at:

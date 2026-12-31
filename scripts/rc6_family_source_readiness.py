@@ -102,7 +102,8 @@ def _catalog_state(key, catalog, candidate, complete, cut):
         return "catalog_blocked", "IDENTITY_INCOMPLETE"
     if catalog is None:
         return "catalog_unknown", None
-    freshness = _fresh(_clock(catalog["last_seen_at"]), cut, PAPER_PPI_IDENTITY_LKG_SECONDS)
+    origin = _clock(catalog["last_seen_at"])
+    freshness = _fresh(origin, cut, PAPER_PPI_IDENTITY_LKG_SECONDS)
     if freshness == "STALE":
         return "catalog_blocked", "PPI_FRESHNESS_STALE"
     if not isinstance(catalog["status"],str) or not catalog["status"]:
@@ -119,6 +120,11 @@ def _catalog_state(key, catalog, candidate, complete, cut):
     if type(flag) is not int or flag not in (0, 1) or type(state) is not str:
         return "catalog_unknown", None
     if flag == 1 and state == "AVAILABLE":
+        # An identity can keep the same five-key while its origin advances.
+        # Never attach a prior positive candidate decision to a newer ficha.
+        evaluated = _clock(candidate["checked_at"])
+        if evaluated is None or not origin <= evaluated <= cut:
+            return "catalog_unknown", None
         return "catalog_eligible", None
     if flag == 0:
         return "catalog_blocked", _reason(candidate["detail"])
