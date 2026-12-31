@@ -1611,3 +1611,37 @@ def test_shared_catalog_fixture_cannot_drop_reviewed_pins(repo, defect):
         path.write_bytes(path.read_bytes() + b"\n# drift\n")
     p.write_text(json.dumps(manifest))
     check_red(repo, "(SHARED_CATALOG_FIXTURE_SUCCESSOR_INVALID|CONTROL_CANARY_HOSTED_BYTES_DRIFT)")
+
+
+def test_pre_repair_v2_source_contract_is_independent_of_actor_runtime():
+    """Dual-control graph gate: a catalogue source reader must never import its actor."""
+    from scripts import rc6_architecture_guard as architecture
+
+    initializers = set()
+    _, edges, _ = architecture.inventory(
+        ROOT, architecture.load_policy(ROOT), package_initializers=initializers)
+    adjacency = {}
+    for source, target in edges | initializers:
+        adjacency.setdefault(source, set()).add(target)
+
+    def reachable(start):
+        seen, todo = {start}, [start]
+        while todo:
+            for target in adjacency.get(todo.pop(), ()):
+                if target not in seen:
+                    seen.add(target)
+                    todo.append(target)
+        return seen
+
+    contract = "scripts/rc6_ancestor_pre_repair_contract_v2.py"
+    guard_path = "scripts/rc6_workflow_authority_guard.py"
+    custody = "scripts/rc6_pre_repair_v2_catalog_custody.py"
+    runtime = {"scripts/rc6_ancestor_pre_repair_authority_v2.py",
+               "scripts/rc6_ancestor_pre_repair_workflow_v2.py",
+               "scripts/rc6_pre_repair_pause_zero_transport_v2.py",
+               "scripts/rc6_pre_repair_v2_predecessor.py"}
+    assert contract in adjacency[guard_path] and contract in adjacency[custody]
+    assert reachable(contract) == {contract, "scripts/rc6_pre_repair_pause_zero_host_v2.py"}
+    assert not reachable(guard_path) & runtime
+    for component in runtime:
+        assert contract in reachable(component)

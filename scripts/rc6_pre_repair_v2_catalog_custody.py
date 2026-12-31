@@ -6,7 +6,7 @@ release capability is replaced. Only the enumerated fixture bytes may move.
 from pathlib import Path
 
 from scripts import rc6_pre_repair_catalog_custody as prior
-from scripts import rc6_ancestor_pre_repair_authority_v2 as actor
+from scripts import rc6_ancestor_pre_repair_contract_v2 as actor
 
 REVISION = "github_managed_ancestor_pre_repair_v2_source_custody_20261230"
 SCHEMA = "rc6.ancestor-pre-repair-v2-catalog-fixture-custody.v1"

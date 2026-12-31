@@ -6,9 +6,8 @@ from scripts import rc6_pre_repair_pause_zero_core_v2 as core
 from scripts import rc6_pre_repair_pause_zero_host_v2 as host
 from scripts import rc6_pre_repair_pause_zero_transport as consumed_transport
 
-ACTOR="scripts/rc6_pre_repair_pause_zero_host_v2.py"
-CORE="scripts/rc6_pre_repair_pause_zero_core_v2.py"
-ADAPTER="scripts/rc6_pre_repair_pause_zero_adapter_v2.py"
+from scripts.rc6_ancestor_pre_repair_contract_v2 import (
+    HOST_PATH as ACTOR, CORE_PATH as CORE, ADAPTER_PATH as ADAPTER)
 NULL="scripts/rc6_current_metadata_devnull.py"
 MAX_STDIN=consumed_transport.MAX_STDIN
 STAGES=host.TRANSPORT_STAGES

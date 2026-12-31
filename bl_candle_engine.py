@@ -24,6 +24,10 @@ SERIES_FIELDS = ('symbol','asset_class','market','currency','settlement','resolu
                  'source','adjustment','adjustment_basis','price_kind','volume_kind','cash_multiplier')
 
 
+class CandleSampleClockError(ValueError):
+    """Stored sample clocks cannot authorize a publication at this cut."""
+
+
 @contextmanager
 def _owned_store_connection(store):
     connection = store.connect()
@@ -406,6 +410,20 @@ class SampleMaterializer:
                 samples=c.execute('''SELECT * FROM candle_samples WHERE series_id=? AND event_at>=?
                   AND event_at<? ORDER BY event_at,received_at,snapshot_id''',
                   (series.key,pending['bar_start'],pending['bar_end'])).fetchall()
+                # A native writer can have committed a late receipt before
+                # this explicit/locked cut is evaluated. Never publish that
+                # receipt early or clear its dirty marker. Reject the entire
+                # transaction, preserving cursor, queue and prior versions;
+                # the next legitimate cut may consume exactly the same rows.
+                for sample in samples:
+                    try:
+                        event, received = stamp(sample['event_at']), stamp(sample['received_at'])
+                    except (TypeError, ValueError, OverflowError):
+                        raise CandleSampleClockError("CANDLE_SAMPLE_CLOCK_UNVERIFIED") from None
+                    if event > received:
+                        raise CandleSampleClockError("CANDLE_SAMPLE_CLOCK_UNVERIFIED")
+                    if received > now:
+                        raise CandleSampleClockError("CANDLE_SAMPLE_RECEIPT_AFTER_CUT")
                 values=[Decimal(s['price']) for s in samples]
                 conflict=len({s['event_at'] for s in samples})!=len(samples)
                 bar=Bar(pending['bar_start'],values[0],max(values),min(values),values[-1],

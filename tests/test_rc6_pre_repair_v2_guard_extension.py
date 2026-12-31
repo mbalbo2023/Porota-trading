@@ -85,7 +85,8 @@ def test_exact_source_drift_denied(tmp_path):
         C.catalog_extensions(tmp_path, m, yaml_load=guard._yaml, **validation())
         A.catalog_extension(tmp_path, actor_m,
             expected_revision_sha256=guard.ANCESTOR_PRE_REPAIR_V2_REVISION_SHA256,
-            managed_stage=True, yaml_load=guard._yaml)
+            managed_stage=True, yaml_load=guard._yaml,
+            source_verify=guard.fci_namespace_authority.verify_source)
     check()
     for path in sorted(C.TRANSITION | C.NEW_PINS | A.NEW_PATHS):
         p = tmp_path / path

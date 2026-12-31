@@ -9,10 +9,8 @@ from scripts import rc6_pre_repair_pause_zero_host as old
 from scripts import rc6_pre_repair_pause_zero_host_v2 as host
 from scripts import rc6_pre_repair_pause_zero_transport as prior
 
-SOURCE="5594a77609b3726b39d32860015e1c6079045927"
-TREE="7e3b0b6d4a5e4ee5a5b398a0475960a970aa4ec4"
-RUN=host.FAILED_RUN
-WORKFLOW=475049953
+from scripts.rc6_ancestor_pre_repair_contract_v2 import (
+    BASE_SOURCE as SOURCE, BASE_TREE as TREE, SPENT_RUN as RUN, SPENT_WORKFLOW_ID as WORKFLOW)
 REPO=1338680554
 NAME="RC6 #323 exact ancestor pre-repair PAUSE zero proof"
 PATH=".github/workflows/rc6-ancestor-pre-repair-proof.yml"

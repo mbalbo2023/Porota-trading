@@ -465,12 +465,13 @@ ancestor_pre_repair_authority=pre_repair_authority
 ANCESTOR_PRE_REPAIR_REVISION=PRE_REPAIR_AUTHORITY_REVISION
 ANCESTOR_PRE_REPAIR_REVISION_SHA256=PRE_REPAIR_AUTHORITY_REVISION_SHA256
 pre_repair_catalog_custody=pre_repair_custody
-from scripts import rc6_ancestor_pre_repair_authority_v2 as ancestor_pre_repair_authority_v2
+# Compatibility name denotes the pure row/source contract, not the actor.
+from scripts import rc6_ancestor_pre_repair_contract_v2 as ancestor_pre_repair_authority_v2
 from scripts import rc6_pre_repair_v2_catalog_custody as pre_repair_v2_custody
 ANCESTOR_PRE_REPAIR_V2_REVISION = ancestor_pre_repair_authority_v2.REVISION
-ANCESTOR_PRE_REPAIR_V2_REVISION_SHA256 = "a1d09c550db51e084f4a03eae68db3dd4ba905689110d68fa8147dcc3742a73f"
+ANCESTOR_PRE_REPAIR_V2_REVISION_SHA256 = "33771b985bcb1a012042d3a5f1ab8ed94975f9bb81ae9655f0fdce9f1a89cd20"
 PRE_REPAIR_V2_CUSTODY_REVISION = pre_repair_v2_custody.REVISION
-PRE_REPAIR_V2_CUSTODY_REVISION_SHA256 = "a0460ef7b6b9197e11a75222e35f249df1a983a538859c25ae959c7f74ce3f4b"
+PRE_REPAIR_V2_CUSTODY_REVISION_SHA256 = "b33196e5fd266cbc0334bc41e57c2f1c8846530a726b81427edfd83f15602ccd"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)
@@ -2333,14 +2334,15 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             pre_repair_names |= ancestor_pre_repair_authority_v2.catalog_extension(
                 root,pre_repair_v2_actor_manifest(manifest),
                 expected_revision_sha256=ANCESTOR_PRE_REPAIR_V2_REVISION_SHA256,
-                managed_stage=managed,yaml_load=_yaml)
+                managed_stage=managed,yaml_load=_yaml,source_verify=fci_namespace_authority.verify_source)
         else:
             pre_repair_names=pre_repair_authority.catalog_extension(
                 root,manifest,expected_revision_sha256=PRE_REPAIR_AUTHORITY_REVISION_SHA256,
                 expected_previous_revision_sha256=ANCESTOR_METADATA_REVISION_SHA256,
                 managed_stage=managed,yaml_load=_yaml)
             pre_repair_names |= ancestor_pre_repair_authority_v2.catalog_extension(
-                root,manifest,expected_revision_sha256=None,managed_stage=managed,yaml_load=_yaml)
+                root,manifest,expected_revision_sha256=None,managed_stage=managed,
+                yaml_load=_yaml,source_verify=fci_namespace_authority.verify_source)
     except (ValueError,OSError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PRE_REPAIR_ACTOR_DENIED") from None
     require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG) | preclaim_names | fci_names | broad_names | promote6_names | ancestor_names | pre_repair_names,

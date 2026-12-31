@@ -34,7 +34,7 @@ def validated(doc,row):
 def test_exact_base_and_new_actor_row():
     doc,row=doc_and_row()
     assert validated(doc,row)==row
-    assert len(doc)==50 and len(row["new_files_sha256"])==14
+    assert len(doc)==50 and len(row["new_files_sha256"])==15
     assert row["previous_revision_sha256"]==a.PREVIOUS_REVISION_SHA256
     assert row["prior_diagnostic"]["run_id"]==a.failed.RUN
     assert all(row[k] is False for k in a.FALSE_FIELDS)
@@ -267,4 +267,28 @@ def test_invalid_command_does_not_spawn():
     with pytest.raises(a.transport.TransportHold) as exc:
         a._bounded_exchange((*fake_argv()[:-1],"invalid"),b"x",_popen=never)
     assert exc.value.stage=="TRANSPORT_SSH_COMMAND"
+    never.assert_not_called()
+
+
+def test_authenticate_and_acquire_reject_spoofed_caller_before_rest_or_transport(monkeypatch):
+    doc,row=doc_and_row()
+    never=Mock(side_effect=AssertionError("never reach runner context, REST or SSH"))
+    monkeypatch.setattr(a,"context",never)
+    monkeypatch.setattr(a,"observe_lease",never)
+    monkeypatch.setattr(a,"verify_host_context",never)
+    monkeypatch.setattr(a.transport,"build_payload",never)
+    fake=deepcopy(row)
+    fake["new_files_sha256"][a.WORKFLOW]="1"*64
+    fake_doc={**doc,a.REVISION:fake}
+    # A self-consistent caller-supplied row/hash is not the pinned disk row.
+    assert a.validate_row(fake_doc,expected_revision_sha256=a.digest_row(fake),managed_stage=True)==fake
+    with pytest.raises(a.Hold,match="MANIFEST_DRIFT"):
+        a.authenticate(client=never,control_repository=ROOT,manifest=fake_doc,
+            expected_revision_sha256=a.digest_row(fake),phase="admit",yaml_load=guard._yaml)
+    with pytest.raises(a.Hold,match="AUTHORITY_PIN"):
+        a.authenticate(client=never,control_repository=ROOT,manifest=doc,
+            expected_revision_sha256=a.digest_row(fake),phase="admit",yaml_load=guard._yaml)
+    with pytest.raises(a.Hold,match="AUTHORITY_REQUIRED"):
+        a.acquire(control_repository=ROOT,manifest=doc,row=fake,env={},proof={},
+            ancestor_raw=b"",runtime_raw=b"",failed_raw=b"",canonical_sources={})
     never.assert_not_called()

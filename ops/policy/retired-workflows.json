@@ -4692,14 +4692,14 @@
     "workflow_authority": false
   },
   "github_managed_ancestor_pre_repair_v2_source_custody_20261230": {
-    "actor_revision_sha256": "a1d09c550db51e084f4a03eae68db3dd4ba905689110d68fa8147dcc3742a73f",
+    "actor_revision_sha256": "33771b985bcb1a012042d3a5f1ab8ed94975f9bb81ae9655f0fdce9f1a89cd20",
     "archive_authority": false,
     "artifact_admission": false,
     "automatic_go": false,
     "calendar_approval_authority": false,
     "continuous_liveness_authority": false,
     "current_source_sha256": {
-      "ops/policy/rc6-dual-suite-plan-v1.json": "977276e82542de5ec193b2f4c8d74cba92ced90b736f4750e04dac6dae30c1db",
+      "ops/policy/rc6-dual-suite-plan-v1.json": "5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf",
       "tests/test_rc6_a386_source_custody_successor.py": "a04b79c77cdbffc2b3f275bc140650c2af58bdb24369a7a622aa0a6d4ca17ce0",
       "tests/test_rc6_ancestor_catalog_custody.py": "d9dda35a04f074be20299ac3c5c1bfe072c6afaee39e41c6f416a71616dbe19a",
       "tests/test_rc6_ancestor_pre_repair_authority.py": "d32ba4a97d92e3df55c598d8be495f4ea718b320638f970bd69dae794e654d0b",
@@ -4709,7 +4709,7 @@
       "tests/test_rc6_fci_namespace_authority_v2.py": "3c6b67927f9e420565a30daab111cf2558c12c098890ce1bd2747467413d116e",
       "tests/test_rc6_main_transition_guard.py": "89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed",
       "tests/test_rc6_pre_repair_catalog_custody.py": "f2e98420cacbfc1d05f7e15203ce9986d9c53a3ce392c52455447993f0ccdb15",
-      "tests/test_rc6_workflow_authority_guard.py": "e70b9d370b4e5d623a52ad17ac52a071848f120b4de251f609f3240498685578"
+      "tests/test_rc6_workflow_authority_guard.py": "953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71"
     },
     "deletion_authority": false,
     "disk_cleanup_authority": false,
@@ -4722,7 +4722,7 @@
     "integral_audit_authority": false,
     "mutation_authority": false,
     "new_files_sha256": {
-      "scripts/rc6_pre_repair_v2_catalog_custody.py": "01680cf87e53fcee8726259ca1b7c71167e3a2a3d326c5ffc3bd9d828c280e5e"
+      "scripts/rc6_pre_repair_v2_catalog_custody.py": "59698a529f7b47c61d3d3f278b54ca8f8443748adc69f6d5c79487fe2f45d512"
     },
     "permission_mutation_authority": false,
     "previous_custody_revision_sha256": "8037a614613b2ad62a9a9e71efddb476b57ccc420c270f8afc394164b5461a37",
@@ -4764,18 +4764,19 @@
     "mutation_authority": false,
     "new_files_sha256": {
       ".github/workflows/rc6-ancestor-pre-repair-proof-v2.yml": "a791aa516a6148b5d23ee9033303bd15e1a26c2068837c53bc324564d3969398",
-      "scripts/rc6_ancestor_pre_repair_authority_v2.py": "186f0b0a97ef12761ba12560d409ae31f824cf790d35ea395d19849f751f71ee",
+      "scripts/rc6_ancestor_pre_repair_authority_v2.py": "3864da6bfffa99eaac7b5743faeb59399f4c309e983ddf12bb0459fed09e8f7f",
+      "scripts/rc6_ancestor_pre_repair_contract_v2.py": "b667e46bcc1a7970ebc717a9c0215ba087455a1193b1e599b2422844405937c9",
       "scripts/rc6_ancestor_pre_repair_workflow_v2.py": "29735c7cd73ee83daa426d396b0e6ff8581d9da034a8d6f7ad6f4a39ca954d41",
       "scripts/rc6_pre_repair_pause_zero_adapter_v2.py": "1db6369be513e49d222f32e66363b2bfde7fe524f417acff8b0ee02677b8f102",
       "scripts/rc6_pre_repair_pause_zero_core_v2.py": "57aded1ecd601ded2fea6347ddd25d13802f6bb46ad29fabdc121ed74b077a1b",
       "scripts/rc6_pre_repair_pause_zero_host_v2.py": "9a50c4df3cb667eecc90bf519faa8b2aec15c2664a4724ae46a5908143201eb7",
-      "scripts/rc6_pre_repair_pause_zero_transport_v2.py": "0abccef9b7b601045803add1ce96cca63e816ffd7c66086d3044427792750702",
-      "scripts/rc6_pre_repair_v2_predecessor.py": "2c3b83d17a1bf92b15d64c9667d3294af639463c35c13b395a19749f63340f76",
-      "tests/test_rc6_ancestor_pre_repair_authority_v2.py": "251ef925428c367ca2a3f8b6f9e56e441936d4c709f7f3b49a23a04d9b09b2e0",
+      "scripts/rc6_pre_repair_pause_zero_transport_v2.py": "c4d22edcab64937b5a2a00f71461f35001bcab4066feb2f87e4e0ae353c85cc3",
+      "scripts/rc6_pre_repair_v2_predecessor.py": "24bb9d2872958d595fb88ac82d856bd281fd5fb4857d12bc5ad3d5d604c5dd52",
+      "tests/test_rc6_ancestor_pre_repair_authority_v2.py": "8f0017ca6e01f9178987c2ae68251f698130294d13f82481aa115d1c522be381",
       "tests/test_rc6_pre_repair_pause_zero_adapter_v2.py": "f59e7967fdd75cea7b4fc85e26ea90d3814e4c8777708c1c8ddb4befafa4dc07",
       "tests/test_rc6_pre_repair_pause_zero_combined_v2.py": "934f559863fa4d9a6c32cf04161b9df517d0f978d1b23c914407ab357d78f5e0",
       "tests/test_rc6_pre_repair_pause_zero_host_wire_v2.py": "d0d30077a547d0b43f88aff7cbea97eadfb46925c2f5edbdc6e94cb8fff5c717",
-      "tests/test_rc6_pre_repair_v2_guard_extension.py": "2fbf534ff2db716cf7e1e0fd6d8009a20019cd7792c19aadc90da3888a30f1e3",
+      "tests/test_rc6_pre_repair_v2_guard_extension.py": "e683a2f90c12a1a08c94546e058bb2b84209146d9a40ad58320b6cc436daf45f",
       "tests/test_rc6_pre_repair_v2_predecessor.py": "0582a492fed095f581c13474bb67ac5b792be2978b11ed7742e44fa2714e3503"
     },
     "one_shot": true,
