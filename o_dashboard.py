@@ -1587,10 +1587,9 @@ def solapa_testing(token: str = Query(default=""),
 @app.post("/api/testing/autorizar")
 def testing_autorizar(token: str = Query(default=""), modo: str = Query(default="SIMULACION"),
                       authorization: Optional[str] = Header(default=None)):
-    """Autorización manual del arranque, para cuando Telegram no responde."""
+    """Compatibility endpoint; PAPER lifecycle belongs exclusively to Deploy V2."""
     _check_auth(token, authorization)
-    import ao_startup_gate as gate
-    return gate.autorizar(modo, origen="panel web")
+    return {"ok": False, "motivo": "LEGACY_STARTUP_CONTROL_DISABLED_USE_DEPLOY_V2"}
 
 
 @app.get("/api/testing/estado")

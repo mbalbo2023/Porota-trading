@@ -1098,7 +1098,7 @@ jobs:
             try:
                 token=_INITIAL_TOKEN or os.environ.pop(TOKEN,"")
                 _INITIAL_TOKEN=""
-                need(token and not any(os.environ.get(k) for k in actor.HOST_ALIASES+("GH_TOKEN","GITHUB_TOKEN"))
+                need(token and not any(os.environ.get(k) for k in selector.HOST_ALIASES+("GH_TOKEN","GITHUB_TOKEN"))
                      and os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
                      and os.environ.get("GITHUB_REPOSITORY")==PRIOR["repository"] and os.environ.get("GITHUB_EVENT_NAME")=="pull_request"
                      and os.environ.get("GITHUB_REPOSITORY_ID")==str(PRIOR["repository_id"])

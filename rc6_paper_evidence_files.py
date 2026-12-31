@@ -1,11 +1,13 @@
 """Exclusive bounded PAPER evidence files, never writable trading inputs."""
 import codecs
+from contextlib import contextmanager
 import fcntl
 import gzip
 import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 import tempfile
 
@@ -72,14 +74,19 @@ class EvidenceFiles:
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self.path("writer.lock")
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        self.lock = os.fdopen(fd, "a+")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
-            if os.fstat(fd).st_nlink != 1:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("PAPER_EVIDENCE_FILE_ALIAS_FORBIDDEN")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = path.lstat()
+            if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                    or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)):
+                raise ValueError("PAPER_EVIDENCE_FILE_ALIAS_FORBIDDEN")
+            self.lock = os.fdopen(fd, "a+")
         except BaseException:
-            self.lock.close()
+            os.close(fd)
             self.lock = None
             raise
         return self
@@ -93,11 +100,36 @@ class EvidenceFiles:
         if Path(name).name != name:
             raise ValueError("PAPER_EVIDENCE_BASENAME_REQUIRED")
         target = self.root / name
-        if target.is_symlink() or (target.exists() and target.stat().st_nlink != 1):
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
             raise ValueError("PAPER_EVIDENCE_FILE_ALIAS_FORBIDDEN")
         if target.resolve() in self.protected:
             raise ValueError("PAPER_EVIDENCE_OUTPUT_MUST_BE_SEPARATE")
         return target
+
+    @contextmanager
+    def _open_read(self, path, name):
+        # A fixed basename is a pathname check, not the type of the file
+        # actually opened. Nonblocking descriptors reject FIFO/device aliases
+        # before any gzip/JSON read, including replacement after path().
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("PAPER_EVIDENCE_FILE_ALIAS_FORBIDDEN")
+            if info.st_size > self.payload_limit:
+                raise EvidencePayloadLimit(name, info.st_size, self.payload_limit)
+            with os.fdopen(fd, "rb", closefd=False) as raw:
+                if name.endswith(".gz"):
+                    with gzip.GzipFile(fileobj=raw, mode="rb") as stream:
+                        yield stream
+                else:
+                    yield raw
+        finally:
+            os.close(fd)
 
     def read(self, name, *, compact_preopen=False,
              with_verified_preopen_digest=False):
@@ -109,11 +141,8 @@ class EvidenceFiles:
         path = self.path(name)
         if not path.exists():
             return None
-        if path.stat().st_size > self.payload_limit:
-            raise EvidencePayloadLimit(name, path.stat().st_size, self.payload_limit)
         if compact_preopen and not re.fullmatch(r"preopen-\d{4}-\d{2}-\d{2}(?:-t(?:45|20|10))?\.json\.gz", name):
             raise ValueError("PAPER_EVIDENCE_COMPACT_PREOPEN_ROLE_REQUIRED")
-        opener = gzip.open if name.endswith(".gz") else open
         if compact_preopen:
             from rc6_json_stream_reader import _JSONBlocks, document_metadata_decoder
             keys, metrics = document_metadata_decoder(), _preopen_scalar_decoder()
@@ -131,14 +160,14 @@ class EvidenceFiles:
                     yield decoder.decode(chunk)
                 if decoder is not None:
                     yield decoder.decode(b'', final=True)
-            with opener(path, 'rb') as stream:
+            with self._open_read(path, name) as stream:
                 envelope = _JSONBlocks(text_chunks(stream), decode).read()
             verified_digest = streamed_digest(envelope.get('payload'))
             if envelope.get('digest') != verified_digest:
                 raise ValueError('PAPER_EVIDENCE_DIGEST_MISMATCH')
             payload = envelope['payload']
             return (payload, verified_digest) if with_verified_preopen_digest else payload
-        with opener(path, "rb") as stream:
+        with self._open_read(path, name) as stream:
             raw = stream.read(self.payload_limit + 1)
         if len(raw) > self.payload_limit:
             raise EvidencePayloadLimit(name, len(raw), self.payload_limit)

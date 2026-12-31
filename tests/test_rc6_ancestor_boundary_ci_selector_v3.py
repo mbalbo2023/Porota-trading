@@ -372,6 +372,36 @@ class TestSelectorWitness(unittest.TestCase):
             self.assertNotIn(P.TOKEN,os.environ)
         self.assertEqual(err.getvalue(),"V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage=CONTEXT\n")
 
+    def test_prior_receipt_context_can_reach_checkout_without_host_credentials(self):
+        from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as P
+        from contextlib import redirect_stderr
+        scope={"__name__":"prior_receipt_context_test"};exec(compile(P.PROGRAM,"<receipt-program>","exec"),scope)
+        env={P.TOKEN:"SYNTHETIC_UNIT_TEST_TOKEN","GITHUB_ACTIONS":"true",
+             "RUNNER_ENVIRONMENT":"github-hosted","GITHUB_REPOSITORY":P.PRIOR["repository"],
+             "GITHUB_EVENT_NAME":"pull_request","GITHUB_REPOSITORY_ID":str(P.PRIOR["repository_id"]),
+             "GITHUB_JOB":P.JOB,"GITHUB_HEAD_REF":P.PRIOR["head_branch"],"GITHUB_BASE_REF":"main",
+             "GITHUB_REF":"refs/pull/1499/merge","GITHUB_RUN_ATTEMPT":"1",
+             "GITHUB_RUN_ID":str(P.PRIOR["run_id"]+1),"GITHUB_WORKSPACE":"/synthetic-workspace"}
+        # Deliberately stop at the first checkout operation. This validates
+        # only real inline-program CONTEXT and token removal, not REST or GO.
+        def stop(path):
+            self.assertEqual(path,env["GITHUB_WORKSPACE"])
+            self.assertNotIn(P.TOKEN,os.environ)
+            raise RuntimeError("STOP_BEFORE_CHECKOUT")
+        err=io.StringIO()
+        with patch.dict(os.environ,env,clear=True),patch.object(scope["selector"],"_exact_dir",side_effect=stop) as checkout,redirect_stderr(err):
+            self.assertEqual(scope["main"](),2)
+            checkout.assert_called_once_with(env["GITHUB_WORKSPACE"])
+        self.assertEqual(err.getvalue(),"V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage=EXACT_CHECKOUTS\n")
+        # The exact reviewed alias list belongs to selector, not actor.
+        # Exercise every existing alias and both ambient token alternatives.
+        for key in scope["selector"].HOST_ALIASES+("GH_TOKEN","GITHUB_TOKEN"):
+            err=io.StringIO()
+            with self.subTest(key=key),patch.dict(os.environ,{**env,key:"SYNTHETIC_FORBIDDEN"},clear=True),patch.object(scope["selector"],"_exact_dir",side_effect=stop) as checkout,redirect_stderr(err):
+                self.assertEqual(scope["main"](),2)
+                self.assertNotIn(P.TOKEN,os.environ);checkout.assert_not_called()
+            self.assertEqual(err.getvalue(),"V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage=CONTEXT\n")
+
     def test_additive_exact_workflow_no_old_job_mutation(self):
         raw=(ROOT/s.WORKFLOW).read_bytes();proposed=g._yaml(ROOT/s.WORKFLOW);base=s.project_previous_ci(proposed)
         self.assertEqual(__import__("hashlib").sha256(s.project_previous_ci_bytes(raw)).hexdigest(),s.PREVIOUS_CI_SHA256)
