@@ -33,14 +33,20 @@ IDENTITY_MODULE = "scripts/rc6_control_selector_identity.py"
 IDENTITY_SHA256 = "a4c730fa7de13fc4c38a4a8d06729e20440c598c1f88de2b1a3d5365ef5e8af8"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 CI_PREVIOUS_RAW_SHA = "8176feff02f4c85076c384b8b42b093d06a69155644cfbcf952c674f30e807f2"
+# The historical measurement test source pin remains immutable; V3
+# explicitly transitions only this current test to the additive CI graph.
+CURRENT_SCOPE_TEST="tests/test_rc6_main_ci_scope.py"
+CURRENT_SCOPE_TEST_PRIOR_SHA="62b3a9ab64280b800859631169fe79acb6994343a68199594e7458bb670b7517"
+CURRENT_SCOPE_TEST_PRIOR_ROW="source_hold_hosted_toolchain_measurement_revision_20261227"
+
 NEW_PINS = frozenset({MODULE, "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py", SELECTOR_MODULE, SELECTOR_TEST, DECLARATION_MODULE, REST_CONSUMER_MODULE}) | DIAGNOSTIC_MODULES
 FALSE_FIELDS = actor.FALSE_FIELDS
 Hold = actor.Hold
 digest = actor.digest_row
 hex_digest = actor.hex_digest
-# No migration of a single historical V2 fixture in this local cut. A later
-# independently reviewed transition must explicitly account for each old pin.
-TRANSITION = frozenset({CI_WORKFLOW})
+# No migration of any immutable V2 legacy fixture. The only reviewed
+# current test transition is the source-only topology test outside that set.
+TRANSITION = frozenset({CI_WORKFLOW,CURRENT_SCOPE_TEST})
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 CURRENT_V3_TEST_PATHS = frozenset(p for p in (actor.NEW_PATHS | NEW_PINS) if p.startswith("tests/"))
 # Exact V2 fixture files whose old catalog/manifest assertions must still
@@ -52,7 +58,16 @@ LEGACY_V2_TEST_PATHS = frozenset({
     "tests/test_rc6_fci_namespace_authority_v2.py", "tests/test_rc6_main_transition_guard.py",
     "tests/test_rc6_pre_repair_catalog_custody.py", "tests/test_rc6_pre_repair_v2_guard_extension.py",
     "tests/test_rc6_workflow_authority_guard.py",
+    # HEAD81/85 official canonical product scan identified additional
+    # predecessor-only assertions. Both exact bytes also exist at BASE_SOURCE.
+    "tests/test_rc6_ancestor_pre_repair_authority_v2.py",
+    "tests/test_rc6_retired_history_preclaim_readonly.py",
 })
+RETIRED_LEGACY_TEST="tests/test_rc6_retired_history_preclaim_readonly.py"
+RETIRED_LEGACY_TEST_SHA="79bbbea14d801f8622da9b10d1f8551a0321f1dc0495823474af75c814995e4d"
+RETIRED_LEGACY_TEST_ROW="github_managed_retired_history_budget_successor_20261230"
+V2_ACTOR_LEGACY_TEST="tests/test_rc6_ancestor_pre_repair_authority_v2.py"
+V2_ACTOR_LEGACY_TEST_SHA="8f0017ca6e01f9178987c2ae68251f698130294d13f82481aa115d1c522be381"
 SELECTOR_STATE = "HISTORICAL_FIXTURE_EXECUTION_AND_CURRENT_CONTROL_RECEIPT_REQUIRED"
 
 
@@ -73,6 +88,10 @@ def legacy_fixture_pins(base):
     old_actor = b[actor.PREVIOUS_REVISION]["new_files_sha256"]
     effective = b[actor.PREVIOUS_CUSTODY_REVISION]["current_source_sha256"]
     pins = {p: h for p,h in {**old_actor, **effective}.items() if p in LEGACY_V2_TEST_PATHS}
+    retired=b[RETIRED_LEGACY_TEST_ROW]["current_files_sha256"][RETIRED_LEGACY_TEST]
+    need(RETIRED_LEGACY_TEST not in pins and retired==RETIRED_LEGACY_TEST_SHA
+         and pins.get(V2_ACTOR_LEGACY_TEST)==V2_ACTOR_LEGACY_TEST_SHA,"LEGACY_EXTRA_PINS")
+    pins[RETIRED_LEGACY_TEST]=retired
     need(set(pins) == LEGACY_V2_TEST_PATHS and all(hex_digest(v) for v in pins.values()), "LEGACY_FIXTURE_PINS")
     return pins
 
@@ -80,7 +99,7 @@ def legacy_fixture_pins(base):
 def selector_inventory(manifest, *, current_v3_tests, historical_v2_tests, **verification):
     """Authenticate exact selector inventory, NOT execution or skip authority.
 
-    CI must run the 11 old tests in exact independently authenticated V2
+    CI must run the 13 old test modules in exact independently authenticated V2
     checkout, and eight new modules under current+product controls. Until
     same-run exact execution/quorum is integrated no legacy exclusion is legal.
     """
@@ -96,12 +115,13 @@ def need(ok, reason):
         raise Hold("ANCESTOR_BOUNDARY_V3_CATALOG_" + reason)
 
 
-def row_fields(*, actor_sha256, new_pins, current_ci_sha256):
+def row_fields(*, actor_sha256, new_pins, current_ci_sha256, current_scope_test_sha256):
     return {"schema": SCHEMA, "role": ROLE, "source_stage": "CONFIGURED_MAIN",
             "provenance_mode": "GITHUB_MANAGED_V1", "base_manifest_sha256": actor.BASE_MANIFEST_CANONICAL_SHA,
             "previous_custody_revision_sha256": actor.PREVIOUS_CUSTODY_SHA256,
             "actor_revision_sha256": actor_sha256, "new_files_sha256": dict(new_pins),
-            "prior_source_sha256": {CI_WORKFLOW: CI_PREVIOUS_RAW_SHA}, "current_source_sha256": {CI_WORKFLOW: current_ci_sha256}, "selector_scope": exact_selector_fields(),
+            "prior_source_sha256": {CI_WORKFLOW: CI_PREVIOUS_RAW_SHA,CURRENT_SCOPE_TEST:CURRENT_SCOPE_TEST_PRIOR_SHA},
+            "current_source_sha256": {CI_WORKFLOW: current_ci_sha256,CURRENT_SCOPE_TEST:current_scope_test_sha256}, "selector_scope": exact_selector_fields(),
             **{k: False for k in FALSE_FIELDS}}
 
 
@@ -119,15 +139,20 @@ def validate_row(manifest, *, expected_revision_sha256, expected_actor_revision_
     need(type(new_pins) is dict and set(new_pins) == NEW_PINS and all(hex_digest(v) for v in new_pins.values()),
          "NEW_PINS")
     current_ci = row.get("current_source_sha256")
-    need(type(current_ci) is dict and set(current_ci)==TRANSITION and hex_digest(current_ci[CI_WORKFLOW])
-         and current_ci[CI_WORKFLOW]!=CI_PREVIOUS_RAW_SHA,"CI_TRANSITION_PIN")
+    need(type(current_ci) is dict and set(current_ci)==TRANSITION
+         and all(hex_digest(v) for v in current_ci.values())
+         and current_ci[CI_WORKFLOW]!=CI_PREVIOUS_RAW_SHA
+         and current_ci[CURRENT_SCOPE_TEST]!=CURRENT_SCOPE_TEST_PRIOR_SHA,"CI_TRANSITION_PIN")
     need(actor.canonical(row) == actor.canonical(row_fields(actor_sha256=expected_actor_revision_sha256,
-                         new_pins=new_pins,current_ci_sha256=current_ci[CI_WORKFLOW])), "ROLE_OR_TRANSITION")
+                         new_pins=new_pins,current_ci_sha256=current_ci[CI_WORKFLOW],
+                         current_scope_test_sha256=current_ci[CURRENT_SCOPE_TEST])), "ROLE_OR_TRANSITION")
     actor_manifest = {k: v for k,v in snapshot.items() if k != REVISION}
     actor_row = actor.validate_row(actor_manifest, expected_revision_sha256=expected_actor_revision_sha256,
                                    expected_workflow_semantic_sha256=expected_workflow_semantic_sha256,
                                    managed_stage=managed_stage)
     prior_manifest = actor.historical_manifest({k:v for k,v in actor_manifest.items() if k != actor.REVISION})
+    need(prior_manifest[CURRENT_SCOPE_TEST_PRIOR_ROW]["files_sha256"][CURRENT_SCOPE_TEST]
+         ==CURRENT_SCOPE_TEST_PRIOR_SHA and CURRENT_SCOPE_TEST not in LEGACY_V2_TEST_PATHS,"CURRENT_SCOPE_PRIOR_PIN")
     historical = prior_manifest[actor.PREVIOUS_REVISION]["new_files_sha256"]
     need(type(historical) is dict and len(historical) == 15 and all(hex_digest(v) for v in historical.values()),
          "V2_PIN_SET")

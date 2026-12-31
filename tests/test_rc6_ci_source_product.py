@@ -187,7 +187,17 @@ def test_actual_ci_env_i_cpython_locale_does_not_inject_an_unlisted_key():
 def _actual_source_workflow():
     from scripts import rc6_workflow_authority_guard as workflow_guard
     repo = Path(__file__).resolve().parents[1]
-    doc = workflow_guard._yaml(repo / ".github/workflows/ci.yml")
+    source = repo / ".github/workflows/ci.yml"
+    doc = workflow_guard._yaml(source)
+    # Canonical product job is byte/semantic-preserved beneath the exact
+    # additive V3 workflow contract. Authenticate both views before testing
+    # the predecessor-specific compact-role guard; no arbitrary job removal.
+    from scripts import rc6_ancestor_boundary_ci_workflow_contract_v3 as contract
+    if workflow_guard.ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 is not None:
+        previous=contract.project_previous_ci_bytes(source.read_bytes())
+        prior=workflow_guard._ancestor_boundary_v3_yaml_bytes(previous)
+        contract.verify_ci_extension(prior,doc)
+        doc=prior
     return doc, doc["jobs"]["product-source"]["steps"][3]["run"]
 
 

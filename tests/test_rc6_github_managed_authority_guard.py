@@ -30,7 +30,14 @@ def test_managed_exact_mode_is_explicit_only(repo,monkeypatch):
     policy['deployment'].update(release_authority_state='CONFIGURED_MAIN',canonical_release_ref='main',release_provenance_mode='GITHUB_MANAGED_V1')
     path.write_text(yaml.safe_dump(policy,sort_keys=False))
     # The exact predecessor's still-disabled YAML is not a managed topology.
-    with pytest.raises(guard.WorkflowAuthorityRed,match='MANAGED_REVISION'):
+    # Independently retain the missing managed-revision denial, even when the
+    # sealed current V3 source guard rejects the predecessor fixture earlier.
+    manifest=json.loads((repo/"ops/policy/retired-workflows.json").read_text())
+    with pytest.raises(guard.WorkflowAuthorityRed,match='MANAGED_REVISION_INVALID'):
+        guard._managed_revision_row(manifest)
+    expected=('V3_CUSTODY_PAIR' if guard.ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 is not None
+              else 'MANAGED_REVISION')
+    with pytest.raises(guard.WorkflowAuthorityRed,match=expected):
         guard.verify(repo)
 
 

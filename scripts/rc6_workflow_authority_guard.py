@@ -479,7 +479,7 @@ from scripts import rc6_ancestor_boundary_catalog_custody_v3 as ancestor_boundar
 ANCESTOR_BOUNDARY_V3_REVISION = ancestor_boundary_v3.REVISION
 ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION = ancestor_boundary_v3_custody.REVISION
 ANCESTOR_BOUNDARY_V3_REVISION_SHA256 = "a6d13917932edef1e0709b5717e090a7b80e3b39a19459fd838a6dfa29419fee"
-ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 = "9f6f4a6dd8b8eb6ce4cdc95e55d5eeb612490e5c6d29ceefc6a5b404773bb085"
+ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 = "03fc606fb5ec85358dcce3f67a57612c3f4101fadf2e4e6c69983ba31d92d04b"
 ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256 = "4ee5e7c4ae408b7ab211e8512424adb0eb6146417e7d55c217fc0a18820be5b2"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
@@ -2026,7 +2026,8 @@ def _preclaim_catalog_contract(root, manifest, *, managed):
     return set()
 
 
-def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False, v3_ci_projection=None):
+def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False,
+                    v3_ci_projection=None, v3_scope_test_transition=None):
     require((stage == "SOURCE_BRIDGE_HOLD" and ref is None and not managed)
             or (managed and stage == "CONFIGURED_MAIN" and ref == "main"), "COMPACT_ACTIVATION_NOT_ADMITTED")
     require(managed or MANAGED_REVISION not in manifest, "MANAGED_REVISION_STAGE_DENIED")
@@ -2591,6 +2592,19 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                     "guest_access", "physical_custody", "artifact_admission", "payload_execution",
                     "additional_download", "transformation_cause_verified")), "SIGNED_ELF_DIFFERENTIAL_SUCCESSOR_INVALID")
     measurement_pins.update(differential["current_files_sha256"])
+    if v3_scope_test_transition is not None:
+        # V3 custody already authenticated the two-sided source transition;
+        # the entire historical measurement chain above is still required.
+        # Replace only the exact reviewed current test after confirming its
+        # previous measurement pin and reobserving the current pinned bytes.
+        path=ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST
+        prior_pin,current_pin=v3_scope_test_transition
+        require(v3_ci_projection is not None and managed
+                and measurement_pins[path]==prior_pin==ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST_PRIOR_SHA
+                and ancestor_boundary_v3.hex_digest(current_pin) and current_pin!=prior_pin
+                and hashlib.sha256(ancestor_boundary_v3_custody._source_bytes(root,path,frozenset({path}))).hexdigest()==current_pin,
+                "V3_CURRENT_SCOPE_TEST_PIN")
+        measurement_pins[path]=current_pin
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in measurement_pins.items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
@@ -2693,6 +2707,7 @@ def verify(root=ROOT):
         historical, historical_actual, has_v3 = _ancestor_boundary_v3_projection(
             root, manifest, actual, managed=managed)
         ci_projection = None
+        scope_test_transition = None
         if has_v3:
             # Reobserve exact new workflow bytes, pinned by independently
             # validated custody row. No manifest-driven path/selectable role.
@@ -2704,8 +2719,12 @@ def verify(root=ROOT):
             old_ci = selector.project_previous_ci_bytes(ci_raw)
             selector.verify_ci_extension(_ancestor_boundary_v3_yaml_bytes(old_ci), _ancestor_boundary_v3_yaml_bytes(ci_raw))
             ci_projection = old_ci, ci_pin
+            source_transition=manifest[ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION]
+            path=ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST
+            scope_test_transition=(source_transition["prior_source_sha256"][path],
+                                   source_transition["current_source_sha256"][path])
         result = _compact_verify(root, historical, stage, ref, historical_actual, catalog, managed=managed,
-                                 v3_ci_projection=ci_projection)
+                                 v3_ci_projection=ci_projection,v3_scope_test_transition=scope_test_transition)
         if has_v3:
             # Report the actual source inventory; do not hide an admitted source
             # extension from CI or claim it is runtime/release authorization.

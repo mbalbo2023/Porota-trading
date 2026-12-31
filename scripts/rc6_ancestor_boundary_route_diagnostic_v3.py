@@ -21,6 +21,7 @@ PROFILE_PINS={
     '.github/control-ci-pytest.ini':'a6f2135fcdd0ef65a793db0f1bf0f53aa2130201',
     'scripts/porota_dependency_wheelhouse.py':'f8dce00f0bbb08e317efac818977da7b9fde39f5',
     'scripts/rc6_ci_pytest_identity.py':'a56cbfb189b986288351c4b6a21bf22b22a01f27',
+    'scripts/rc6_ci_shard_quorum.py':'d89c57a29dd62a1af75a06c9b6136f417cee5b80',
     'scripts/rc6_ci_sdk_partition.py':'17ce30871e3aa1b6d8a37bff6162685c35b835da',
     'ops/policy/sdk-archive-tests.json':'65860d30afa367498aba3ef79ebb318c7d3c3bcf',
     '_rc6_json_bound.c':'a13eee8d6a1a8e34b77dde05ad4052e6e962567e',
@@ -84,7 +85,7 @@ _PUBLIC_REASONS=frozenset((
     'CONTROL_NODE_ACCOUNTING','PRODUCT_CHECKOUT','PRODUCT_SCOPE_ENV','PRODUCT_SCOPE_RECEIPT',
     'PRODUCT_IDENTITY_REPORT','PRODUCT_NODE_ACCOUNTING','PRODUCT_RETIREMENT_READ','PRODUCT_PARTITION',
     'PRODUCT_TEST_ARGS',
-))
+))|frozenset('PARENT_'+code for code in routes.PARENT_ID_REASON_CODES)
 _PUBLIC_FOREIGN=frozenset(('CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED',
     'CI_CONTROL_HISTORICAL_GIT_UNVERIFIED','CI_CONTROL_HISTORICAL_WRONG_SOURCE',
     'CI_CONTROL_HISTORICAL_SOURCE_UNVERIFIED','CI_CONTROL_CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED',
@@ -135,6 +136,13 @@ def component(code,fn,*args,**kwargs):
     # unknown failures map only to their static component.
     try:return fn(*args,**kwargs)
     except Hold:raise
+    except routes.RouteHold as exc:
+        value=exc.args[0] if len(exc.args)==1 and type(exc.args[0]) is str else None
+        prefix="V3_NODE_ROUTE_PARENT_"
+        reason=value[len(prefix):] if value and value.startswith(prefix) else None
+        if code in ('PRODUCT_NODE_ACCOUNTING','CONTROL_NODE_ACCOUNTING') and reason in routes.PARENT_ID_REASON_CODES:
+            raise Hold(_REASON_PREFIX+'PARENT_'+reason) from None
+        raise Hold(_REASON_PREFIX+code) from None
     except Exception:
         raise Hold(_REASON_PREFIX+code) from None
 
@@ -288,7 +296,16 @@ def product_env(root,source,tree):
     return env
 
 
-def collect_product(root,source,tree,temp):
+def observe_parent_geometry(profile,label,collection):
+    need(profile in ("product","control") and label in ("current","immutable"),"IDENTITY")
+    stats=routes.parent_geometry(collection)
+    print("V3_ROUTE_PARENT_GEOMETRY|profile="+profile+"|checkout="+label+
+          "|count="+str(stats["count"])+"|max_node_chars="+str(stats["max_node_chars"])+
+          "|over_legacy_char_limit="+str(stats["over_legacy_char_limit"])+
+          "|no_legacy_separator="+str(stats["no_legacy_separator"]),file=sys.stderr)
+
+
+def collect_product(root,source,tree,temp,*,label):
     from scripts import rc6_ci_parallel_runner as runner
     from scripts import rc6_ci_sdk_partition as sdk
     from scripts import rc6_dual_suite_plan as dual
@@ -300,7 +317,8 @@ def collect_product(root,source,tree,temp):
     component('PRODUCT_SCOPE_RECEIPT',sdk.verify_scope_receipt,scope,'ARCHIVE_DISCOVERY')
     observed=component('PRODUCT_IDENTITY_REPORT',runner.shards._validate_manifest,component('PRODUCT_IDENTITY_REPORT',private_json,target))
     need(observed['source_sha']==source and observed['source_tree_sha']==tree
-         and component('PRODUCT_NODE_ACCOUNTING',routes.ids,result['collected'])==component('PRODUCT_NODE_ACCOUNTING',routes.ids,result['selected'])==component('PRODUCT_NODE_ACCOUNTING',routes.ids,observed['nodeids']) and result['deselected']==0,'PRODUCT_IDENTITY')
+         and component('PRODUCT_NODE_ACCOUNTING',routes.parent_ids,result['collected'])==component('PRODUCT_NODE_ACCOUNTING',routes.parent_ids,result['selected'])==component('PRODUCT_NODE_ACCOUNTING',routes.parent_ids,observed['nodeids']) and result['deselected']==0,'PRODUCT_IDENTITY')
+    observe_parent_geometry('product',label,result['collected'])
     retired=component('PRODUCT_RETIREMENT_READ',dual.source_engineering_retired,root);all_bases={n.split('[',1)[0] for n in observed['nodeids']}
     need(set(retired)<=all_bases,'PRODUCT_RETIREMENT')
     selected=[n for n in observed['nodeids'] if n.split('[',1)[0] not in set(retired)]
@@ -308,15 +326,16 @@ def collect_product(root,source,tree,temp):
     return selected,set(active),set(archive),retired
 
 
-def collect_control(root,historical_main,temp):
+def collect_control(root,historical_main,temp,*,label):
     from scripts import rc6_main_ci_scope as scope
     paths,_=component('CONTROL_SCOPE_INVENTORY',scope.control_scope_inventory,root,historical_main);moved=component('CONTROL_SCOPE_WORKFLOW',scope.historical_workflow_cases,root,historical_main,paths)
     config=root/'.github/control-ci-pytest.ini';env=dict(os.environ)
     env.pop('RC6_CONTROL_HISTORICAL_NODEIDS',None);env['RC6_CONTROL_HISTORICAL_NODEIDS']=json.dumps(list(moved))
     args=['-p','no:cacheprovider','-q','--collect-only','--rootdir',str(root),'-c',str(config),'--noconftest','-p','scripts.rc6_main_ci_scope',*paths]
     report=plugin_run(root,args,env,temp,collect_only=True)
-    before,after=(component('CONTROL_NODE_ACCOUNTING',routes.ids,report[k]) for k in ('collected','selected'))
+    before,after=(component('CONTROL_NODE_ACCOUNTING',routes.parent_ids,report[k]) for k in ('collected','selected'))
     need(before-after==set(moved) and report['deselected']==len(moved),'CONTROL_PRIOR_PARTITION')
+    observe_parent_geometry('control',label,report['collected'])
     return report['selected']
 
 
@@ -395,11 +414,11 @@ def run_diagnostic(profile, *, current, immutable, historical_main, source, tree
         work=Path(work)
         for label,root,sha,tr in (('current',current,source,tree),('immutable',immutable,actor.BASE_SOURCE,actor.BASE_TREE)):
             if profile=='product':
-                selected,active,archive,retired=phase(label.upper()+"_COLLECTION",collect_product,root,sha,tr,work/(label+'-collection'))
+                selected,active,archive,retired=phase(label.upper()+"_COLLECTION",collect_product,root,sha,tr,work/(label+'-collection'),label=label)
                 nodes=[n for n in selected if n.partition('::')[0] in paths]
                 need(set(nodes)<=active and not set(nodes)&archive and not any(n.split('[',1)[0] in retired for n in nodes),'PRODUCT_ROUTE')
             else:
-                selected=phase(label.upper()+"_COLLECTION",collect_control,root,historical_main,work/(label+'-collection'))
+                selected=phase(label.upper()+"_COLLECTION",collect_control,root,historical_main,work/(label+'-collection'),label=label)
                 nodes=[n for n in selected if n.partition('::')[0] in paths]
             routes.ids(nodes);collections[label]=nodes
             parents[label]={'selected_count':len(selected),'selected_sha256':quorum.digest(sorted(selected)),

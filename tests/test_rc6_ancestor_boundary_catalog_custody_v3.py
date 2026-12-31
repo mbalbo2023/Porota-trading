@@ -24,9 +24,11 @@ def setup_fixture():
     semantic = {"name": A.NAME, "fixture_non_authority": True}
     files[A.WORKFLOW] = A.canonical(semantic)
     files[C.CI_WORKFLOW] = (ROOT / C.CI_WORKFLOW).read_bytes()
+    files[C.CURRENT_SCOPE_TEST]=(ROOT/C.CURRENT_SCOPE_TEST).read_bytes()
     sha = lambda raw: hashlib.sha256(raw).hexdigest()
     arow = A.row_fields({p:sha(files[p]) for p in sorted(A.NEW_PATHS)}, A.digest_row(semantic))
-    crow = C.row_fields(actor_sha256=A.digest_row(arow), new_pins={p:sha(files[p]) for p in sorted(C.NEW_PINS)},current_ci_sha256=sha(files[C.CI_WORKFLOW]))
+    crow = C.row_fields(actor_sha256=A.digest_row(arow), new_pins={p:sha(files[p]) for p in sorted(C.NEW_PINS)},
+                        current_ci_sha256=sha(files[C.CI_WORKFLOW]),current_scope_test_sha256=sha(files[C.CURRENT_SCOPE_TEST]))
     opts = dict(expected_revision_sha256=A.digest_row(crow), expected_actor_revision_sha256=A.digest_row(arow),
                 expected_workflow_semantic_sha256=A.digest_row(semantic), managed_stage=True)
     result = {**deepcopy(base), A.REVISION: arow, C.REVISION: crow}
@@ -66,6 +68,22 @@ class TestMonotonicCustody(unittest.TestCase):
         actor_m[A.PREVIOUS_REVISION]["automatic_go"] = True
         self.assertEqual(m[A.PREVIOUS_REVISION], base[A.PREVIOUS_REVISION]); self.assertEqual(prior, base)
         row["automatic_go"] = True; self.assertFalse(m[C.REVISION]["automatic_go"])
+
+    def test_current_scope_transition_independent_historical_pin(self):
+        row=self.manifest[C.REVISION]
+        self.assertEqual(row["prior_source_sha256"][C.CURRENT_SCOPE_TEST],
+                         self.base[C.CURRENT_SCOPE_TEST_PRIOR_ROW]["files_sha256"][C.CURRENT_SCOPE_TEST])
+        self.assertEqual(row["current_source_sha256"][C.CURRENT_SCOPE_TEST],
+                         hashlib.sha256(self.files[C.CURRENT_SCOPE_TEST]).hexdigest())
+        self.assertNotIn(C.CURRENT_SCOPE_TEST,C.LEGACY_V2_TEST_PATHS)
+        for defect in ("old","same","missing","extra"):
+            m=deepcopy(self.manifest);r=m[C.REVISION]
+            if defect=="old":r["prior_source_sha256"][C.CURRENT_SCOPE_TEST]="a"*64
+            if defect=="same":r["current_source_sha256"][C.CURRENT_SCOPE_TEST]=C.CURRENT_SCOPE_TEST_PRIOR_SHA
+            if defect=="missing":r["current_source_sha256"].pop(C.CURRENT_SCOPE_TEST)
+            if defect=="extra":r["current_source_sha256"]["tests/other.py"]="b"*64
+            with self.subTest(defect=defect),self.assertRaises(ValueError):
+                C.validate_row(m,**dict(self.opts,expected_revision_sha256=A.digest_row(r)))
 
     def test_explicit_missing_or_wrong_independent_pin(self):
         for key in ("expected_actor_revision_sha256", "expected_revision_sha256", "expected_workflow_semantic_sha256"):
@@ -139,9 +157,11 @@ class TestMonotonicCustody(unittest.TestCase):
     def test_selector_exact_current_and_immutable_v2_no_skip_authority(self):
         cur=sorted(C.CURRENT_V3_TEST_PATHS); old=sorted(C.LEGACY_V2_TEST_PATHS)
         r=C.selector_inventory(self.manifest,current_v3_tests=cur,historical_v2_tests=old,**self.opts)
-        self.assertEqual((len(cur),len(old)),(8,11))
+        self.assertEqual((len(cur),len(old)),(8,13))
         self.assertEqual(r["historical_source_sha"],A.BASE_SOURCE)
         self.assertEqual(r["historical_fixture_pins"],C.legacy_fixture_pins(self.base))
+        self.assertEqual(r["historical_fixture_pins"][C.V2_ACTOR_LEGACY_TEST],C.V2_ACTOR_LEGACY_TEST_SHA)
+        self.assertEqual(r["historical_fixture_pins"][C.RETIRED_LEGACY_TEST],C.RETIRED_LEGACY_TEST_SHA)
         self.assertTrue(r["current_product_coverage_preserved"] and r["exact_same_run_receipt_required"])
         self.assertFalse(r["delegation_authority"] or r["skip_authority"] or r["selector_activation"])
         for x,y in ((cur[:-1],old),(cur,old[:-1]),(cur+[old[0]],old),(cur,old+[cur[0]]),(cur,old+old[:1])):

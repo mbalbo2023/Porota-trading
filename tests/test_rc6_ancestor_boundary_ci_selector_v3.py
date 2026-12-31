@@ -77,7 +77,7 @@ def env():
 
 class TestSelectorWitness(unittest.TestCase):
     def test_fixed_exact_scope_no_skip_authority(self):
-        plan=s.exact_plan();self.assertEqual(len(plan["legacy_modules"]),11);self.assertEqual(len(plan["current_modules"]),8)
+        plan=s.exact_plan();self.assertEqual(len(plan["legacy_modules"]),13);self.assertEqual(len(plan["current_modules"]),8)
         self.assertEqual(plan["legacy_source_sha"],a.BASE_SOURCE);self.assertEqual(plan["legacy_source_tree"],a.BASE_TREE)
         self.assertTrue(plan["same_run_witness_required"]);self.assertEqual(plan["legacy_product_coverage_change"],"NOT_ADMITTED")
         self.assertTrue(all(plan[k] is False for k in s.FALSE_FIELDS))
@@ -135,7 +135,7 @@ class TestSelectorWitness(unittest.TestCase):
 
     def test_actual_pinned_source_undercoverage_and_parameter_identity(self):
         w,opts,pins,reports=actual_fixture()
-        self.assertEqual(w["historical"]["declaration_quorum"]["declared"],217)
+        self.assertEqual(w["historical"]["declaration_quorum"]["declared"],269)
         old=s.HISTORICAL_PATHS; raw=reports["historical"]
         args=dict(sources=opts["sources"]["historical"],pins=pins["historical"])
         # Pick one REAL declaration per module and mark every phase pass.
@@ -146,8 +146,8 @@ class TestSelectorWitness(unittest.TestCase):
             s.summarize_partition(report(old,nodes=raw["collected"][:-1]+[one[0]+"_invented"]),old,**args)
         nodes=raw["collected"][1:]+[raw["collected"][0]+"[p1]",raw["collected"][0]+"[p2]"]
         summary=s.summarize_partition(report(old,nodes=nodes),old,**args)
-        self.assertEqual(summary["collected"],218)
-        self.assertEqual(summary["declaration_quorum"]["declared"],217)
+        self.assertEqual(summary["collected"],270)
+        self.assertEqual(summary["declaration_quorum"]["declared"],269)
         self.assertNotIn("[p1]",json.dumps(summary))
         for p in old:
             corrupt=dict(args["sources"],**{p:args["sources"][p]+b"# drift"})
@@ -351,6 +351,33 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual((target/'sample.txt').read_text(),'legacy\n')
             self.assertNotEqual(run(fixed,target).returncode,0)
 
+    def test_parent_collection_long_identity_geometry_does_not_relax_legacy(self):
+        # Use exact real pytest collection and canonical nodeid validator.
+        # The 4096-character limit belongs to legacy declaration nodes, not
+        # unrelated parent tests which may have long printable parameter IDs.
+        with tempfile.TemporaryDirectory() as td:
+            td=Path(td);root=td/"root";root.mkdir()
+            synthetic=root/"test_parent.py"
+            synthetic.write_text("import pytest\n@pytest.mark.parametrize('value',[1],ids=['"+("x"*5000)+"'])\ndef test_parent(value): assert value==1\n")
+            env={**os.environ,"PYTEST_DISABLE_PLUGIN_AUTOLOAD":"1"}
+            env.pop("PYTEST_ADDOPTS",None);env.pop("PYTEST_PLUGINS",None)
+            report=DIAG.plugin_run(root,["-p","no:cacheprovider","--collect-only","-q","test_parent.py"],env,td/"collection",collect_only=True)
+            nodes=report["selected"];self.assertEqual(nodes,report["collected"])
+            self.assertEqual(ROUTES.parent_ids(nodes),set(nodes))
+            self.assertEqual(ROUTES.parent_geometry(nodes)["over_legacy_char_limit"],1)
+            with self.assertRaises(ROUTES.RouteHold):ROUTES.ids(nodes)
+            with self.assertRaises(ValueError):Q.declaration_id(nodes[0])
+            for bad,reason in ((nodes+nodes,"NODEID_DUPLICATE"),(["a\n"],"NODEID_NONPRINTABLE"),
+                               (["x"*65536],"NODEID_CHAR_LENGTH")):
+                with self.subTest(reason=reason),self.assertRaises(DIAG.Hold) as error:
+                    DIAG.component("PRODUCT_NODE_ACCOUNTING",ROUTES.parent_ids,bad)
+                self.assertEqual(DIAG.safe_reason(error.exception),"PARENT_"+reason)
+            with self.assertRaises(ROUTES.RouteHold):ROUTES.parent_ids([])
+            # Parent layout accepts an unrelated printable item with no
+            # declaration separator but cannot classify it as legacy.
+            self.assertEqual(ROUTES.parent_geometry(["unrelated"])["no_legacy_separator"],1)
+            with self.assertRaises(ROUTES.RouteHold):ROUTES.ids(["unrelated"])
+
     def test_real_pytest_native_subtests_keep_exact_parent_phases_and_red_logs(self):
         # Real pinned pytest, not a synthetic dict: makereport fires for each
         # native unittest subtest. A parent must still have exactly three
@@ -527,7 +554,7 @@ class DiagnosticReceiptTests(unittest.TestCase):
         opts,data,zips,_,_,_=self.fixture();result=DR.verify_with_client(self.client(data,zips),**opts)
         self.assertEqual(result['run_conclusion'],'failure');self.assertEqual(result['remote_authentication'],'CALLER_CLIENT_MUST_BE_TRUSTED')
         self.assertEqual(set(result['roles']),{'product','control'});self.assertTrue(all(result[k] is False for k in DR.FALSE))
-        self.assertEqual(result['roles']['product']['current_nodes'],166);self.assertEqual(result['roles']['control']['current_nodes'],149)
+        self.assertEqual(result['roles']['product']['current_nodes'],218);self.assertEqual(result['roles']['control']['current_nodes'],149)
         self.assertEqual(result['legacy_parent_suite_equivalence'],'NO_VERIFICADO');self.assertEqual(len(result['roles']['product']['current_failed_or_skipped']),1)
 
     def test_diagnostic_receipt_rejects_drift_and_wrong_role_artifact(self):
