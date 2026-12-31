@@ -24,9 +24,10 @@ def probe(db_path=DB, *, defer_when_market_open=False):
     try:
         c=sqlite3.connect(f'file:{db_path}?mode=ro',uri=True,timeout=30)
         c.execute('PRAGMA query_only=ON')
-        state=c.execute(
-            'SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1'
-        ).fetchone()
+        rows=c.execute(
+            'SELECT mode,real_orders_sent,session_state,id FROM observer_state LIMIT 2'
+        ).fetchall()
+        state=rows[0] if len(rows)==1 and type(rows[0][3]) is int and rows[0][3]==1 else None
         observer_mode=state[0] if state else None
         real_orders=state[1] if state else None
         session_state=str(state[2] if state and state[2] is not None else 'UNKNOWN')

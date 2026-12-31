@@ -468,7 +468,6 @@
         ["bi_operational_services.py", "rc6_monthly_learning.py"],
         ["bi_operational_services.py", "rc6_postclose_source_contract.py"],
         ["bl_candle_engine.py", "rc6_iol_daily_eod.py"],
-        ["bl_candle_engine.py", "rc6_iol_intraday.py"],
         ["bl_candle_engine.py", "rc6_iol_market_data.py"],
         ["bl_candle_engine.py", "rc6_ppi_global_budget.py"],
         ["bm_exit_supervisor.py", "cd_spot_ledger.py"],
