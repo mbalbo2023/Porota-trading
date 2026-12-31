@@ -1,0 +1,460 @@
+"""Synthetic selector/witness regressions; no GitHub runner or test fixture replay."""
+from copy import deepcopy
+from pathlib import Path
+import json
+import hashlib
+import base64
+import io
+import zipfile
+import subprocess
+from scripts import rc6_ancestor_boundary_diagnostic_ci_jobs_v3 as D
+from scripts import rc6_ancestor_boundary_route_diagnostic_v3 as DIAG
+from scripts import rc6_ancestor_boundary_diagnostic_receipt_v3 as DR
+from scripts import rc6_ancestor_boundary_node_routes_v3 as ROUTES
+from scripts import rc6_ancestor_boundary_catalog_custody_v3 as C
+from scripts import rc6_ancestor_boundary_declaration_quorum_v3 as Q
+from scripts import rc6_ancestor_boundary_ci_witness_receipt_v3 as R
+import unittest
+from scripts import rc6_ancestor_boundary_ci_selector_v3 as s
+from scripts import rc6_ancestor_boundary_contract_v3 as a
+from scripts import rc6_workflow_authority_guard as g
+from scripts import rc6_ancestor_boundary_declaration_quorum_v3 as q
+
+ROOT=Path(__file__).resolve().parents[1]
+
+
+def report(paths, *, nodes=None):
+    if nodes is None: nodes=[f"{p}::test_fixture_{i}" for i,p in enumerate(paths)]
+    return {"schema":"rc6.v3-pytest-accounting.v1","collected":nodes,"selected":list(nodes),
+            "phases":[[n,phase,"passed",False] for n in nodes for phase in ("setup","call","teardown")],
+            "deselected":0,"collect_errors":0,"log_failures":0,"exit_code":0}
+
+
+def synthetic_fixture(paths):
+    sources={p:f"def test_fixture_{i}():\n    pass\n".encode() for i,p in enumerate(paths)}
+    return sources,{p:hashlib.sha256(raw).hexdigest() for p,raw in sources.items()}
+
+
+def summarize(r, paths):
+    sources,pins=synthetic_fixture(paths)
+    return s.summarize_partition(r,paths,sources=sources,pins=pins)
+
+
+def actual_fixture():
+    manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes())
+    verification=g._ancestor_boundary_v3_validation(managed=True)
+    pins=s.exact_partition_pins(manifest,verification=verification)
+    sources={label:s.read_partition_sources(ROOT,mapping) for label,mapping in pins.items()}
+    reports={}
+    summaries={}
+    for label,paths in (("historical",s.HISTORICAL_PATHS),("current",s.CURRENT_PATHS)):
+        expected,_=q.declaration_inventory(sources[label],pins[label])
+        reports[label]=report(paths,nodes=sorted(expected))
+        summaries[label]=s.summarize_partition(reports[label],paths,sources=sources[label],pins=pins[label])
+    value=s.witness(ident(),summaries["historical"],summaries["current"],sources=sources,pins=pins)
+    return value,dict(expected=ident(),manifest=manifest,verification=verification,sources=sources),pins,reports
+
+
+def ident():
+    return {"repository":"mbalbo2023/Porota-trading","repository_id":1338680554,"workflow":s.WORKFLOW,"job":s.JOB,
+            "candidate_sha":"a"*40,"candidate_tree":"b"*40,"workflow_sha":"c"*40,
+            "event":"pull_request","head_branch":"candidate-v3","pull_number":1,"run_id":123,"run_attempt":2}
+
+
+def env():
+    i=ident()
+    return {"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted","GITHUB_REPOSITORY":i["repository"],
+            "GITHUB_REPOSITORY_ID":str(i["repository_id"]),"GITHUB_JOB":s.JOB,"EXPECTED_CANDIDATE_SHA":i["candidate_sha"],
+            "GITHUB_EVENT_NAME":"pull_request","GITHUB_WORKFLOW_REF":i["repository"]+"/"+s.WORKFLOW+"@refs/pull/1/merge",
+            "GITHUB_RUN_ID":str(i["run_id"]),"GITHUB_RUN_ATTEMPT":str(i["run_attempt"]),
+            "GITHUB_SHA":i["workflow_sha"],"GITHUB_WORKFLOW_SHA":i["workflow_sha"],
+            "GITHUB_HEAD_REF":i["head_branch"],"GITHUB_REF":"refs/pull/1/merge"}
+
+
+class TestSelectorWitness(unittest.TestCase):
+    def test_fixed_exact_scope_no_skip_authority(self):
+        plan=s.exact_plan();self.assertEqual(len(plan["legacy_modules"]),11);self.assertEqual(len(plan["current_modules"]),8)
+        self.assertEqual(plan["legacy_source_sha"],a.BASE_SOURCE);self.assertEqual(plan["legacy_source_tree"],a.BASE_TREE)
+        self.assertTrue(plan["same_run_witness_required"]);self.assertEqual(plan["legacy_product_coverage_change"],"NOT_ADMITTED")
+        self.assertTrue(all(plan[k] is False for k in s.FALSE_FIELDS))
+
+    def test_all_module_nodes_and_parent_phases_exact(self):
+        r=report(s.HISTORICAL_PATHS);w=summarize(r,s.HISTORICAL_PATHS)
+        self.assertEqual(w["modules"],dict.fromkeys(s.HISTORICAL_PATHS,1));self.assertEqual(w["collected"],w["executed"])
+        self.assertNotIn("test_fixture_",json.dumps(w));self.assertEqual(w["skipped"],0)
+
+    def test_collection_missing_extra_duplicate_deselected_and_red(self):
+        for defect in ("missing", "extra", "duplicate", "deselect", "collect_error", "skip", "exit", "order", "bool"):
+            r=report(s.CURRENT_PATHS)
+            if defect=="missing":r["collected"].pop();r["selected"].pop();r["phases"]=r["phases"][:-3]
+            if defect=="extra":r["collected"].append("tests/test_foreign.py::test_add");r["selected"].append(r["collected"][-1]);r["phases"]+=[[r["collected"][-1],p,"passed",False] for p in ("setup","call","teardown")]
+            if defect=="duplicate":r["collected"].append(r["collected"][0]);r["selected"].append(r["collected"][0])
+            if defect=="deselect":r["deselected"]=1
+            if defect=="collect_error":r["collect_errors"]=1
+            if defect=="skip":r["log_failures"]=1
+            if defect=="exit":r["exit_code"]=1
+            if defect=="order":r["selected"].reverse()
+            if defect=="bool":r["deselected"]=False
+            with self.subTest(defect=defect),self.assertRaises(s.Hold):summarize(r,s.CURRENT_PATHS)
+
+    def test_phase_duplicates_fail_skip_xfail_partial(self):
+        for defect in ("failed","skipped","xfail","dup","missing","unknown","bool"):
+            r=report(s.HISTORICAL_PATHS)
+            if defect in ("failed","skipped"):r["phases"][0][2]=defect
+            if defect=="xfail":r["phases"][0][3]=True
+            if defect=="dup":r["phases"][1]=r["phases"][0]
+            if defect=="missing":r["phases"].pop()
+            if defect=="unknown":r["phases"][0][1]="collection"
+            if defect=="bool":r["phases"][0][3]=0
+            with self.subTest(defect=defect),self.assertRaises(s.Hold):summarize(r,s.HISTORICAL_PATHS)
+
+    def test_exact_runner_identity_non_secret(self):
+        i=ident();self.assertEqual(s.identity(env(),current_sha=i["candidate_sha"],current_tree=i["candidate_tree"]),i)
+        for key,bad in (("RUNNER_ENVIRONMENT","self-hosted"),("GITHUB_JOB","other"),("GITHUB_RUN_ID","0123"),("GITHUB_RUN_ATTEMPT","0"),("EXPECTED_CANDIDATE_SHA","c"*40),("GITHUB_TOKEN","SYNTHETIC"),("DO_HOST","SYNTHETIC"),("GITHUB_WORKFLOW_REF","wrong")):
+            x=env();x[key]=bad
+            with self.subTest(key=key),self.assertRaises(s.Hold):s.identity(x,current_sha=i["candidate_sha"],current_tree=i["candidate_tree"])
+
+    def test_witness_shape_no_mutation_or_runtime_claim(self):
+        w,opts,_,_=actual_fixture()
+        self.assertEqual(s.verify_witness(w,**opts)["state"],"WITNESS_PINNED_DECLARATIONS_MATCH_ONLY")
+        for defect in ("wrong_run","wrong_tree","scope","count","skip","claim","extra","boolean"):
+            bad=deepcopy(w)
+            if defect=="wrong_run":bad["identity"]["run_id"]+=1
+            if defect=="wrong_tree":bad["identity"]["candidate_tree"]="c"*40
+            if defect=="scope":bad["historical"]["modules"].pop(s.HISTORICAL_PATHS[0])
+            if defect=="count":bad["current"]["executed"]+=1
+            if defect=="skip":bad["current"]["skipped"]=1
+            if defect=="claim":bad["selector_admission"]=True
+            if defect=="extra":bad["trusted"]="synthetic"
+            if defect=="boolean":bad["skip_authority"]=0
+            with self.subTest(defect=defect),self.assertRaises(ValueError):s.verify_witness(bad,**opts)
+
+    def test_actual_pinned_source_undercoverage_and_parameter_identity(self):
+        w,opts,pins,reports=actual_fixture()
+        self.assertEqual(w["historical"]["declaration_quorum"]["declared"],217)
+        old=s.HISTORICAL_PATHS; raw=reports["historical"]
+        args=dict(sources=opts["sources"]["historical"],pins=pins["historical"])
+        # Pick one REAL declaration per module and mark every phase pass.
+        one=[next(n for n in raw["collected"] if n.startswith(p+"::")) for p in old]
+        with self.assertRaisesRegex(ValueError,"V3_DECLARATION_COVERAGE"):
+            s.summarize_partition(report(old,nodes=one),old,**args)
+        with self.assertRaisesRegex(ValueError,"V3_DECLARATION_COVERAGE"):
+            s.summarize_partition(report(old,nodes=raw["collected"][:-1]+[one[0]+"_invented"]),old,**args)
+        nodes=raw["collected"][1:]+[raw["collected"][0]+"[p1]",raw["collected"][0]+"[p2]"]
+        summary=s.summarize_partition(report(old,nodes=nodes),old,**args)
+        self.assertEqual(summary["collected"],218)
+        self.assertEqual(summary["declaration_quorum"]["declared"],217)
+        self.assertNotIn("[p1]",json.dumps(summary))
+        for p in old:
+            corrupt=dict(args["sources"],**{p:args["sources"][p]+b"# drift"})
+            with self.assertRaisesRegex(ValueError,"V3_DECLARATION_SOURCE_PIN"):
+                s.summarize_partition(raw,old,sources=corrupt,pins=args["pins"])
+
+    def test_consumer_rejects_old_schema_and_forged_declaration_summary(self):
+        w,opts,_,_=actual_fixture()
+        for defect in ("old_schema","source_digest","source_pins","missing_declaration","invented_declaration",
+                       "zero_count","bool_count","miscount","collection_digest","declare_count","authority","scope"):
+            bad=deepcopy(w); detail=bad["historical"]["declaration_quorum"]
+            counts=detail["declaration_node_counts"]; key=next(iter(counts))
+            if defect=="old_schema":bad["schema"]="rc6.v3-ci-selector-witness.v1";bad["historical"].pop("declaration_quorum")
+            if defect=="source_digest":detail["source_declarations_sha256"]="1"*64
+            if defect=="source_pins":detail["source_pins_sha256"]="1"*64
+            if defect=="missing_declaration":counts.pop(key)
+            if defect=="invented_declaration":counts["e"*64]=counts.pop(key)
+            if defect=="zero_count":counts[key]=0
+            if defect=="bool_count":counts[key]=True
+            if defect=="miscount":counts[key]+=1
+            if defect=="collection_digest":detail["collected_nodes_sha256"]="f"*64
+            if defect=="declare_count":detail["declared"]-=1
+            if defect=="authority":detail["selector_admission"]=True
+            if defect=="scope":detail["declaration_modules"].pop(s.HISTORICAL_PATHS[0])
+            with self.subTest(defect=defect),self.assertRaises(ValueError):s.verify_witness(bad,**opts)
+        changed=deepcopy(opts);changed["verification"]["expected_revision_sha256"]="f"*64
+        with self.assertRaises(ValueError):s.verify_witness(w,**changed)
+        changed=deepcopy(opts);changed["sources"]["current"].pop(s.CURRENT_PATHS[0])
+        with self.assertRaises(ValueError):s.verify_witness(w,**changed)
+
+    def test_rest_same_run_artifact_bytes_and_negative_provenance(self):
+        value,opts,_,_=actual_fixture(); raw=s.canonical(value); expected=opts["expected"]
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as archive:archive.writestr(s.WITNESS_FILE,raw)
+        packed=buf.getvalue(); sha=hashlib.sha256(packed).hexdigest(); workflow_id=9; runid=expected["run_id"]
+        repo={"id":R.REPO_ID,"full_name":R.REPOSITORY}; at={"id":runid,"workflow_id":workflow_id,"run_attempt":2,
+           "name":R.WORKFLOW_NAME,"head_sha":expected["candidate_sha"],"head_branch":expected["head_branch"],"event":"pull_request",
+           "status":"completed","conclusion":"success","repository":repo,"head_repository":repo,"path":s.WORKFLOW,
+           "run_started_at":"2026-12-31T12:00:00Z","updated_at":"2026-12-31T12:30:00Z",
+           "pull_requests":[{"number":1,"head":{"sha":expected["candidate_sha"]},"base":{"sha":"d"*40}}]}
+        jobs=[]
+        for i,name in enumerate(sorted(R.NEEDED_JOBS),1):
+            job={"id":i,"name":name,"run_id":runid,"run_attempt":2,"head_sha":expected["candidate_sha"],"status":"completed","conclusion":"success",
+                 "started_at":"2026-12-31T12:05:00Z","completed_at":"2026-12-31T12:25:00Z"}
+            if name==s.workflow_job()["name"]:
+                job["steps"]=[{"name":x["name"],"status":"completed","conclusion":"success"} for x in s.workflow_job()["steps"]]
+                witness_job=i-1
+            jobs.append(job)
+        artifact={"id":77,"name":f"rc6-ancestor-boundary-v3-ci-witness-{runid}-2","expired":False,"size_in_bytes":len(packed),"digest":"sha256:"+sha,
+             "created_at":"2026-12-31T12:10:00Z","updated_at":"2026-12-31T12:11:00Z",
+             "workflow_run":{"id":runid,"head_sha":expected["candidate_sha"],"repository_id":R.REPO_ID,"head_repository_id":R.REPO_ID}}
+        ci=(ROOT/s.WORKFLOW).read_bytes(); ci_row={"path":s.WORKFLOW,"type":"file","encoding":"base64","content":base64.b64encode(ci).decode(),"size":len(ci),
+                 "sha":hashlib.sha1(b"blob "+str(len(ci)).encode()+b"\0"+ci).hexdigest()}
+        run_path=f"/actions/runs/{runid}"; jobpath=run_path+"/attempts/2/jobs?per_page=100"; artifactpath=run_path+"/artifacts?per_page=100"
+        data={"/actions/workflows/ci.yml":{"id":workflow_id,"name":R.WORKFLOW_NAME,"path":s.WORKFLOW,"state":"active"},
+              run_path:deepcopy(at),run_path+"/attempts/2":deepcopy(at),jobpath:{"total_count":len(jobs),"jobs":jobs},
+              artifactpath:{"total_count":1,"artifacts":[deepcopy(artifact)]},"/actions/artifacts/77":deepcopy(artifact),
+              "/git/commits/"+expected["candidate_sha"]:{"sha":expected["candidate_sha"],"tree":{"sha":expected["candidate_tree"]}},
+              "/git/commits/"+expected["workflow_sha"]:{"sha":expected["workflow_sha"],"parents":[{"sha":"d"*40},{"sha":expected["candidate_sha"]}]},
+              "/contents/"+s.WORKFLOW+"?ref="+expected["candidate_sha"]:deepcopy(ci_row),
+              "/contents/"+s.WORKFLOW+"?ref="+expected["workflow_sha"]:deepcopy(ci_row)}
+        class Client:
+            def __init__(self,records,zip_bytes):self.records=records;self.zip_bytes=zip_bytes
+            def get_json(self,path):return self.records[path.removeprefix(R.PREFIX)]
+            def get_zip(self,artifact_id):assert artifact_id==77;return self.zip_bytes
+        result=R.verify_with_client(Client(data,packed),**opts)
+        self.assertEqual(result["state"],"SAME_RUN_RECORDS_AND_WITNESS_BYTES_MATCH_ONLY")
+        self.assertEqual(result["legacy_parent_suite_equivalence"],"NO_VERIFICADO")
+        self.assertTrue(all(result[k] is False for k in s.FALSE_FIELDS))
+        for defect in ("attempt","partial_jobs","job_failure","step_skip","artifact_expired","artifact_list","artifact_wrong_run","prior_attempt_artifact","source_drift","merge_parent","zip_digest"):
+            bad=deepcopy(data); z=packed
+            if defect=="attempt":bad[run_path+"/attempts/2"]["run_attempt"]=1
+            if defect=="partial_jobs":bad[jobpath]["total_count"]+=1
+            if defect=="job_failure":bad[jobpath]["jobs"][witness_job]["conclusion"]="failure"
+            if defect=="step_skip":bad[jobpath]["jobs"][witness_job]["steps"][0]["conclusion"]="skipped"
+            if defect=="artifact_expired":bad["/actions/artifacts/77"]["expired"]=True
+            if defect=="artifact_list":bad[artifactpath]["total_count"]+=1
+            if defect=="artifact_wrong_run":bad["/actions/artifacts/77"]["workflow_run"]["id"]+=1
+            if defect=="prior_attempt_artifact":bad["/actions/artifacts/77"]["created_at"]=bad[artifactpath]["artifacts"][0]["created_at"]="2026-12-30T12:10:00Z"
+            if defect=="source_drift":bad["/contents/"+s.WORKFLOW+"?ref="+expected["workflow_sha"]]["content"]="Zg=="
+            if defect=="merge_parent":bad["/git/commits/"+expected["workflow_sha"]]["parents"][0]["sha"]="e"*40
+            if defect=="zip_digest":z=packed[:-1]+b"x"
+            with self.subTest(defect=defect),self.assertRaises(R.Hold):R.verify_with_client(Client(bad,z),**opts)
+        for members in ({s.WITNESS_FILE:raw,"extra":b"bad"},{"../"+s.WITNESS_FILE:raw}):
+            badzip=io.BytesIO()
+            with zipfile.ZipFile(badzip,"w") as archive:
+                for n,v in members.items():archive.writestr(n,v)
+            with self.assertRaises(ValueError):R.artifact_member(badzip.getvalue())
+
+    def test_additive_exact_workflow_no_old_job_mutation(self):
+        raw=(ROOT/s.WORKFLOW).read_bytes();proposed=g._yaml(ROOT/s.WORKFLOW);base=s.project_previous_ci(proposed)
+        self.assertEqual(__import__("hashlib").sha256(s.project_previous_ci_bytes(raw)).hexdigest(),s.PREVIOUS_CI_SHA256)
+        with self.assertRaises(s.Hold):s.project_previous_ci_bytes(raw.replace(b"test \"$PRODUCT_RESULT\" = success", b"true",1))
+        self.assertEqual(s.extend_ci_workflow(base),proposed)
+        self.assertEqual(s.verify_ci_extension(base,proposed)["state"],"ADDITIVE_CI_WITNESS_SOURCE_MATCH_ONLY")
+        for name,job in base["jobs"].items():
+            if name!="application":self.assertEqual(proposed["jobs"][name],job)
+        job=proposed["jobs"][s.JOB];self.assertEqual(job["permissions"],{"contents":"read"});self.assertNotIn("environment",job)
+        self.assertEqual(job["steps"][1]["with"]["ref"],a.BASE_SOURCE);self.assertFalse(job["steps"][1]["with"]["persist-credentials"])
+        self.assertEqual(proposed["jobs"]["application"]["needs"],base["jobs"]["application"]["needs"]+[s.JOB])
+        for defect in ("remove_old_job","skip","wrong_old_ref","old_job_change","drop_aggregate","add_permission","extra_current_env"):
+            bad=deepcopy(proposed)
+            if defect=="remove_old_job":del bad["jobs"]["product-source"]
+            if defect=="skip":bad["jobs"][s.JOB]["continue-on-error"]=True
+            if defect=="wrong_old_ref":bad["jobs"][s.JOB]["steps"][1]["with"]["ref"]="a"*40
+            if defect=="old_job_change":bad["jobs"]["control-source"]["timeout-minutes"]+=1
+            if defect=="drop_aggregate":bad["jobs"]["application"]["needs"].remove(s.JOB)
+            if defect=="add_permission":bad["jobs"][s.JOB]["permissions"]["actions"]="write"
+            if defect=="extra_current_env":bad["jobs"][s.JOB]["env"]["GITHUB_TOKEN"]="SYNTHETIC"
+            with self.subTest(defect=defect),self.assertRaises(s.Hold):s.verify_ci_extension(base,bad)
+            with self.assertRaises(s.Hold):s.project_previous_ci(bad)
+
+
+DIAGNOSTIC_BASE='tests/test_rc6_workflow_authority_guard.py::TestWorkflowAuthorityGuard::test_fixture'
+NODES=[DIAGNOSTIC_BASE+'[private-parameter-one]',DIAGNOSTIC_BASE+'[private-parameter-two]']
+DECLARED={DIAGNOSTIC_BASE:'a'*64}
+
+
+def diagnostic_report(nodes):
+    return dict(collected=list(nodes),selected=list(nodes),phases=[[n,p,'passed',False] for n in nodes for p in ('setup','call','teardown')],deselected=0,collect_errors=0,logs=[],exit_code=0)
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_diagnostic_red_safe_full_hash_and_immutable_pass(self):
+        current=diagnostic_report(NODES);current['phases'][1][2]='failed';current['logs']=[list(current['phases'][1])];current['exit_code']=1
+        out=DIAG.diagnostic_summary('product',{'current':NODES,'immutable':NODES},dict(current=current,immutable=diagnostic_report(NODES)),DECLARED)
+        self.assertEqual(out['state'],'SOURCE_ONLY_DIAGNOSTIC_HOLD');self.assertTrue(out['same_full_node_set'])
+        self.assertEqual(out['current']['state'],'OBSERVED_RED');self.assertEqual(out['immutable']['state'],'OBSERVED_ALL_PHASES_PASS')
+        self.assertEqual(out['current']['failed_or_skipped'],[dict(base=DIAGNOSTIC_BASE,node_sha256=Q.digest(NODES[0]),phase='call',outcome='failed',xfail=False)])
+        self.assertNotIn('private-parameter',json.dumps(out));self.assertTrue(all(out[k] is False for k in DIAG.routes.FALSE))
+
+    def test_parameterized_collection_mismatch_digest_only(self):
+        current=NODES[:1];old=NODES[1:]
+        out=DIAG.diagnostic_summary('control',{'current':current,'immutable':old},dict(current=diagnostic_report(current),immutable=diagnostic_report(old)),DECLARED)
+        self.assertFalse(out['same_full_node_set']);self.assertEqual(out['current_only'][0]['node_sha256'],Q.digest(current[0]))
+        self.assertNotIn('private-parameter',json.dumps(out))
+
+    def test_invalid_phase_node_and_deselection_fail_closed(self):
+        for defect in ('missing','dup','unexpected','collection','deselect','exit2','unknown_log','unknown_declaration','fake_exit1'):
+            r=diagnostic_report(NODES);declared=DECLARED
+            if defect=='missing':r['phases'].pop()
+            if defect=='dup':r['phases'][0]=r['phases'][1]
+            if defect=='unexpected':r['phases'][0][0]=DIAGNOSTIC_BASE+'[foreign]'
+            if defect=='collection':r['selected'].pop()
+            if defect=='deselect':r['deselected']=1
+            if defect=='exit2':r['exit_code']=2
+            if defect=='unknown_log':r['logs']=[[DIAGNOSTIC_BASE+'[foreign]','call','failed',False]]
+            if defect=='unknown_declaration':r['phases'][1][2]='failed';declared={}
+            if defect=='fake_exit1':r['exit_code']=1
+            with self.subTest(defect=defect),self.assertRaises(ValueError):DIAG.reduce_execution(r,NODES,declared)
+
+    def test_setup_failure_and_subtest_failures_are_observed_not_green(self):
+        r=diagnostic_report(NODES);r['phases'][0][2]='failed';r['phases'].pop(1);r['logs']=[[NODES[1],'call','failed',False]];r['exit_code']=1
+        value=DIAG.reduce_execution(r,NODES,DECLARED)
+        self.assertEqual(value['state'],'OBSERVED_RED');self.assertEqual(len(value['failed_or_skipped']),2)
+        self.assertTrue(value['failed_or_skipped'][1]['additional_log'])
+
+    def test_diagnostic_producer_rejects_push_and_retry_before_checkout(self):
+        params=dict(current=None,immutable=None,historical_main=None,source='a'*40,tree='b'*40,
+                    workflow_sha='c'*40,job=D.PRODUCT,run_id=1)
+        for event,attempt in (('push',1),('pull_request',2)):
+            with self.subTest(event=event,attempt=attempt),self.assertRaises(DIAG.Hold):
+                DIAG.run_diagnostic('product',**params,event=event,attempt=attempt)
+
+    def test_additive_ci_jobs_do_not_modify_old_graph(self):
+        old=s.project_previous_ci(g._yaml(ROOT/s.WORKFLOW));proposed=D.additive_workflow(old)
+        self.assertEqual(D.project_diagnostics(proposed),old)
+        self.assertEqual(set(proposed['jobs'])-set(old['jobs']),D.JOB_KEYS)
+        for k in old['jobs']:self.assertEqual(proposed['jobs'][k],old['jobs'][k])
+        self.assertFalse(D.JOB_KEYS&set(proposed['jobs']['application']['needs']))
+        for k in D.JOB_KEYS:
+            job=proposed['jobs'][k];self.assertEqual(job['permissions'],{'contents':'read'});self.assertNotIn('outputs',job)
+            self.assertEqual(job['if'],D.PULL_ONLY_IF);self.assertNotIn('environment',job)
+            for guard in ("github.event_name == 'pull_request'","github.event.pull_request.number == 1499","github.event.pull_request.draft == true","github.run_attempt == 1"):
+                self.assertIn(guard,job['if'])
+            for step in job['steps']:
+                if 'run' in step:
+                    r=subprocess.run(['bash','-n'],input=step['run'],encoding='utf-8',capture_output=True)
+                    self.assertEqual(r.returncode,0,r.stderr)
+        # Product retains original controls and does not call canonical runner
+        # in diagnostic clone; canonical product job remains exact unchanged.
+        body=proposed['jobs'][D.PRODUCT]['steps'][3]['run']
+        for clause in ('--bounding-set=-all','unshare --net','copy_candidate','--require-hashes','--overlay','--no-hardlinks','--profile product'):
+            self.assertIn(clause,body)
+        self.assertIn('--profile control',proposed['jobs'][D.CONTROL]['steps'][-2]['run'])
+        for defect in ('permission','skip_required','scope','root_host_token','old_job','push_scope','remove_pr_guard'):
+            bad=deepcopy(proposed)
+            if defect=='permission':bad['jobs'][D.PRODUCT]['permissions']['actions']='write'
+            if defect=='skip_required':bad['jobs'][D.CONTROL]['steps'].pop(1)
+            if defect=='scope':bad['jobs'][D.PRODUCT]['steps'][3]['run']=body.replace('unshare --net','true #')
+            if defect=='root_host_token':bad['jobs'][D.CONTROL]['env']['DO_HOST']='SYNTHETIC'
+            if defect=='old_job':bad['jobs']['product-source']['timeout-minutes']=1
+            if defect=='push_scope':bad['jobs'][D.PRODUCT]['if']="${{ github.event_name == 'push' }}"
+            if defect=='remove_pr_guard':bad['jobs'][D.CONTROL].pop('if')
+            with self.subTest(defect=defect),self.assertRaises(ValueError):D.project_diagnostics(bad)
+
+
+
+class DiagnosticReceiptTests(unittest.TestCase):
+    def fixture(self):
+        expected=ident();expected.pop("job");expected.update(head_branch=D.PULL_BRANCH,pull_number=D.PULL_NUMBER,run_attempt=1);run_id=expected["run_id"];attempt_id=expected["run_attempt"]
+        manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes());verification=g._ancestor_boundary_v3_validation(managed=True)
+        _,_,_,prior=C.validate_row(manifest,**verification);oldpins=C.legacy_fixture_pins(prior)
+        source=s.read_partition_sources(ROOT,oldpins);sources={"current":source,"immutable":deepcopy(source)}
+        policy={"scope_raw":(ROOT/".github/control-ci-scopes.json").read_bytes(),"plan_raw":(ROOT/"ops/policy/rc6-dual-suite-plan-v1.json").read_bytes(),
+                "sdk_raw":(ROOT/"ops/policy/sdk-archive-tests.json").read_bytes()}
+        workflow_raw=(ROOT/s.WORKFLOW).read_bytes();base=s.project_previous_ci(g._yaml(ROOT/s.WORKFLOW));fixed=D.diagnostic_jobs(base)
+        opts=dict(expected=expected,manifest=manifest,verification=verification,sources=sources,policy=policy,workflow_raw=workflow_raw)
+        declarations=DR.independent_declarations(manifest,verification,sources,policy)
+        prefix=f"/actions/runs/{run_id}";ap=prefix+f"/attempts/{attempt_id}";jp=ap+"/jobs?per_page=100";arp=prefix+"/artifacts?per_page=100"
+        repo={"id":R.REPO_ID,"full_name":R.REPOSITORY};run={"id":run_id,"workflow_id":9,"run_attempt":attempt_id,"name":R.WORKFLOW_NAME,
+             "head_sha":expected["candidate_sha"],"head_branch":expected["head_branch"],"event":"pull_request","status":"completed","conclusion":"failure",
+             "repository":repo,"head_repository":repo,"path":s.WORKFLOW,"run_started_at":"2026-12-31T12:00:00Z","updated_at":"2026-12-31T12:59:00Z",
+             "pull_requests":[{"number":expected["pull_number"],"head":{"sha":expected["candidate_sha"]},"base":{"sha":"d"*40}}]}
+        def t(minute):return f"2026-12-31T12:{minute:02d}:00Z"
+        def base_job(i,name,first,last,outcome):return dict(id=i,name=name,run_id=run_id,run_attempt=attempt_id,head_sha=expected["candidate_sha"],status="completed",conclusion=outcome,started_at=t(first),completed_at=t(last))
+        official=[]
+        for i,name in enumerate(sorted(R.NEEDED_JOBS),1):
+            if name=="Infrastructure preflight":times=(1,2,"success")
+            elif name=="Repository tests / application when present":times=(40,42,"failure")
+            else:times=(3,20,"failure")
+            official.append(base_job(i,name,*times))
+        artifacts=[];data={};zips={};reports={}
+        for index,(role,(key,member)) in enumerate(DR.ROLES.items(),1):
+            decl=declarations[role];nodes=sorted(decl);current=diagnostic_report(nodes);old=diagnostic_report(nodes)
+            current['phases'][1][2]='failed';current['logs']=[list(current['phases'][1])];current['exit_code']=1
+            value=DIAG.diagnostic_summary(role,dict(current=nodes,immutable=nodes),dict(current=current,immutable=old),decl)
+            value.update(candidate_sha=expected['candidate_sha'],candidate_tree=expected['candidate_tree'],immutable_sha=a.BASE_SOURCE,immutable_tree=a.BASE_TREE,
+                run_id=run_id,run_attempt=attempt_id,workflow_sha=expected['workflow_sha'],event=expected['event'],job=key,source_has_v3_custody=True,
+                profile_pins_sha256=Q.digest(DIAG.PROFILE_PINS),parent_collection={label:{'selected_count':len(nodes)+100,'selected_sha256':'f'*64,'legacy_declarations_observed':len(decl)} for label in ('current','immutable')})
+            reports[role]=value;buf=io.BytesIO()
+            with zipfile.ZipFile(buf,'w',compression=zipfile.ZIP_DEFLATED) as z:z.writestr(member,s.canonical(value)+b"\n")
+            packed=buf.getvalue();aid=77+index;zips[aid]=packed;contract=fixed[key];steps=[]
+            for offset,step in enumerate(contract['steps'],1):
+                steps.append({'name':step['name'],'number':offset,'status':'completed','conclusion':'success','started_at':t(3+offset*2),'completed_at':t(5+offset*2)})
+            job=base_job(100+index,contract['name'],3,35,'success');job.update(steps=steps,labels=[contract['runs-on']],runner_name='GitHub Actions 1');official.append(job)
+            upload=steps[-1];artifact={'id':aid,'name':f'rc6-v3-route-{role}-{run_id}-{attempt_id}','expired':False,'size_in_bytes':len(packed),'digest':'sha256:'+hashlib.sha256(packed).hexdigest(),
+                'created_at':upload['started_at'],'updated_at':upload['completed_at'],'workflow_run':{'id':run_id,'head_sha':expected['candidate_sha'],'repository_id':R.REPO_ID,'head_repository_id':R.REPO_ID}}
+            artifacts.append(deepcopy(artifact));data[f'/actions/artifacts/{aid}']=artifact
+        cirow={'path':s.WORKFLOW,'type':'file','encoding':'base64','content':base64.b64encode(workflow_raw).decode(),'size':len(workflow_raw),
+                'sha':hashlib.sha1(b'blob '+str(len(workflow_raw)).encode()+b'\0'+workflow_raw).hexdigest()}
+        data.update({prefix:deepcopy(run),ap:deepcopy(run),jp:{'total_count':len(official),'jobs':official},arp:{'total_count':len(artifacts),'artifacts':artifacts},
+            '/actions/workflows/ci.yml':{'id':9,'name':R.WORKFLOW_NAME,'path':s.WORKFLOW,'state':'active'},
+            '/git/commits/'+expected['candidate_sha']:{'sha':expected['candidate_sha'],'tree':{'sha':expected['candidate_tree']}},
+            '/git/commits/'+expected['workflow_sha']:{'sha':expected['workflow_sha'],'parents':[{'sha':'d'*40},{'sha':expected['candidate_sha']}]},
+            '/contents/'+s.WORKFLOW+'?ref='+expected['candidate_sha']:deepcopy(cirow),'/contents/'+s.WORKFLOW+'?ref='+expected['workflow_sha']:deepcopy(cirow)})
+        return opts,data,zips,reports,declarations,(prefix,ap,jp,arp)
+
+    @staticmethod
+    def client(data,zips,drift=None):
+        class Client:
+            def __init__(self):self.calls={}
+            def get_json(self,path):
+                path=path.removeprefix(R.PREFIX);self.calls[path]=self.calls.get(path,0)+1;out=deepcopy(data[path])
+                if path==drift and self.calls[path]>1:out['updated_at']='2026-12-31T13:00:00Z'
+                return out
+            def get_zip(self,aid):return zips[aid]
+        return Client()
+
+    def test_diagnostic_receipt_rejects_push_foreign_pr_and_retry(self):
+        opts,_,_,_,_,_=self.fixture();expected=opts["expected"]
+        DR.expected_identity(expected)
+        for changes in (dict(event="push",head_branch="main",pull_number=0,workflow_sha=expected["candidate_sha"]),
+                        dict(head_branch="other"),dict(pull_number=1500),dict(run_attempt=2)):
+            with self.subTest(changes=changes),self.assertRaises(DR.Hold):
+                DR.expected_identity({**expected,**changes})
+
+    def test_diagnostic_receipt_accepts_observed_red_not_authority(self):
+        opts,data,zips,_,_,_=self.fixture();result=DR.verify_with_client(self.client(data,zips),**opts)
+        self.assertEqual(result['run_conclusion'],'failure');self.assertEqual(result['remote_authentication'],'CALLER_CLIENT_MUST_BE_TRUSTED')
+        self.assertEqual(set(result['roles']),{'product','control'});self.assertTrue(all(result[k] is False for k in DR.FALSE))
+        self.assertEqual(result['roles']['product']['current_nodes'],166);self.assertEqual(result['roles']['control']['current_nodes'],149)
+        self.assertEqual(result['legacy_parent_suite_equivalence'],'NO_VERIFICADO');self.assertEqual(len(result['roles']['product']['current_failed_or_skipped']),1)
+
+    def test_diagnostic_receipt_rejects_drift_and_wrong_role_artifact(self):
+        opts,data,zips,_,_,paths=self.fixture();prefix,ap,jp,arp=paths
+        for defect in ('cancelled','attempt','wrong_sha','partial_jobs','job_failure','step_skip','step_clock','runner','artifact_count','artifact_expired','artifact_digest','artifact_wrong_run','artifact_clock','zip_swap','drift','pr_merge','false_green'):
+            bad=deepcopy(data);zs=dict(zips);drift=None;diag=bad[jp]['jobs'][-1];aid=79
+            if defect=='cancelled':bad[prefix]['conclusion']=bad[ap]['conclusion']='cancelled'
+            if defect=='attempt':bad[ap]['run_attempt']=2
+            if defect=='wrong_sha':bad[ap]['head_sha']='e'*40
+            if defect=='partial_jobs':bad[jp]['total_count']+=1
+            if defect=='job_failure':diag['conclusion']='failure'
+            if defect=='step_skip':diag['steps'][0]['conclusion']='skipped'
+            if defect=='step_clock':diag['steps'][-1]['started_at']='2026-12-31T12:00:00Z'
+            if defect=='runner':diag['labels']=['self-hosted']
+            if defect=='artifact_count':bad[arp]['total_count']+=1
+            if defect=='artifact_expired':bad[f'/actions/artifacts/{aid}']['expired']=True
+            if defect=='artifact_digest':bad[f'/actions/artifacts/{aid}']['digest']='sha256:'+'f'*64
+            if defect=='artifact_wrong_run':bad[f'/actions/artifacts/{aid}']['workflow_run']['id']+=1
+            if defect=='artifact_clock':bad[f'/actions/artifacts/{aid}']['created_at']=bad[arp]['artifacts'][-1]['created_at']='2026-12-31T12:03:00Z'
+            if defect=='zip_swap':zs[aid]=zs[78]
+            if defect=='drift':drift=ap
+            if defect=='pr_merge':bad['/git/commits/'+opts['expected']['workflow_sha']]['parents'][0]['sha']='e'*40
+            if defect=='false_green':bad[prefix]['conclusion']=bad[ap]['conclusion']='success'
+            with self.subTest(defect=defect),self.assertRaises(DR.Hold):DR.verify_with_client(self.client(bad,zs,drift),**opts)
+
+    def test_role_failure_is_bound_to_actual_fingerprint_and_phase(self):
+        opts,_,_,reports,dec,_=self.fixture();r=reports['product'];exp=opts['expected']
+        for defect in ('old_schema','wrong_job','wrong_profile','wrong_identity','unknown_node','digest','phase','failure','missing','alias','authority','v3_false'):
+            bad=deepcopy(r)
+            if defect=='old_schema':bad['schema']='rc6.v3-route-diagnostic.v1'
+            if defect=='wrong_job':bad['job']=D.CONTROL
+            if defect=='wrong_profile':bad['profile']='control'
+            if defect=='wrong_identity':bad['candidate_sha']='e'*40
+            if defect=='unknown_node':bad['current']['phase_fingerprints'][0]['node_sha256']='f'*64
+            if defect=='digest':bad['current']['node_fingerprints_sha256']='f'*64
+            if defect=='phase':bad['current']['phase_fingerprints'].pop()
+            if defect=='failure':bad['current']['failed_or_skipped'].pop()
+            if defect=='missing':bad['current_missing_declarations'].append(next(iter(dec['product'])))
+            if defect=='alias':bad['immutable']['node_fingerprints'][0]['base']=bad['immutable']['node_fingerprints'][1]['base']
+            if defect=='authority':bad['selector_admission']=True
+            if defect=='v3_false':bad['source_has_v3_custody']=False
+            with self.subTest(defect=defect),self.assertRaises(DR.Hold):DR.verify_role(bad,role='product',expected=exp,declared=dec['product'])

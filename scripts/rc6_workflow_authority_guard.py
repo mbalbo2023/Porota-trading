@@ -472,6 +472,15 @@ ANCESTOR_PRE_REPAIR_V2_REVISION = ancestor_pre_repair_authority_v2.REVISION
 ANCESTOR_PRE_REPAIR_V2_REVISION_SHA256 = "33771b985bcb1a012042d3a5f1ab8ed94975f9bb81ae9655f0fdce9f1a89cd20"
 PRE_REPAIR_V2_CUSTODY_REVISION = pre_repair_v2_custody.REVISION
 PRE_REPAIR_V2_CUSTODY_REVISION_SHA256 = "b33196e5fd266cbc0334bc41e57c2f1c8846530a726b81427edfd83f15602ccd"
+# Unsealed local integration: all three independent pins MUST be finalized
+# together only after exact actor/fixture review. None never admits an actor.
+from scripts import rc6_ancestor_boundary_contract_v3 as ancestor_boundary_v3
+from scripts import rc6_ancestor_boundary_catalog_custody_v3 as ancestor_boundary_v3_custody
+ANCESTOR_BOUNDARY_V3_REVISION = ancestor_boundary_v3.REVISION
+ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION = ancestor_boundary_v3_custody.REVISION
+ANCESTOR_BOUNDARY_V3_REVISION_SHA256 = "a6d13917932edef1e0709b5717e090a7b80e3b39a19459fd838a6dfa29419fee"
+ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 = "43770ef75a428162e96cd7b879cdb8f9f0cc3146eb4e5fa552de0646a46a6f67"
+ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256 = "4ee5e7c4ae408b7ab211e8512424adb0eb6146417e7d55c217fc0a18820be5b2"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)
@@ -1597,6 +1606,56 @@ def pre_repair_v2_previous_manifest(manifest):
         manifest, **_pre_repair_v2_custody_validation(managed=True))[3]
 
 
+def _ancestor_boundary_v3_validation(*, managed):
+    return dict(expected_revision_sha256=ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256,
+                expected_actor_revision_sha256=ANCESTOR_BOUNDARY_V3_REVISION_SHA256,
+                expected_workflow_semantic_sha256=ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256,
+                managed_stage=managed)
+
+
+def ancestor_boundary_v3_actor_manifest(manifest):
+    return ancestor_boundary_v3_custody.validate_row(
+        manifest, **_ancestor_boundary_v3_validation(managed=True))[2]
+
+
+def ancestor_boundary_v3_previous_manifest(manifest):
+    return ancestor_boundary_v3_custody.validate(
+        manifest, **_ancestor_boundary_v3_validation(managed=True))
+
+
+def _ancestor_boundary_v3_yaml_bytes(raw):
+    require(type(raw) is bytes and bool(raw), "WORKFLOW_AUTHORITY_V3_WORKFLOW_BYTES")
+    result = yaml.load(raw.decode("utf-8"), Loader=_UniqueLoader)
+    require(type(result) is dict, "WORKFLOW_AUTHORITY_V3_WORKFLOW_PARSE")
+    return result
+
+
+def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
+    # Authenticate the entire successor and exact pinned source before any
+    # historical projection. A caller cannot drop an arbitrary row or set a GO
+    # flag. V3 names never enter the operating catalogue or a V2 actor permit.
+    pins = (ANCESTOR_BOUNDARY_V3_REVISION_SHA256, ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256,
+            ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256)
+    sealed = all(ancestor_boundary_v3.hex_digest(v) for v in pins)
+    require(sealed or all(v is None for v in pins), "WORKFLOW_AUTHORITY_V3_PARTIAL_SEAL")
+    actor_present = ANCESTOR_BOUNDARY_V3_REVISION in manifest
+    custody_present = ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION in manifest
+    path = root / ancestor_boundary_v3.WORKFLOW
+    source_present = ancestor_boundary_v3.FILENAME in actual or path.exists() or path.is_symlink()
+    require(actor_present == custody_present == source_present == (managed and sealed),
+            "WORKFLOW_AUTHORITY_V3_CUSTODY_PAIR")
+    if not actor_present:
+        return manifest, actual, False
+    try:
+        historical = ancestor_boundary_v3_custody.verify_sources(
+            root, manifest, yaml_load_bytes=_ancestor_boundary_v3_yaml_bytes,
+            **_ancestor_boundary_v3_validation(managed=managed))
+    except (ValueError, OSError, TypeError, KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_V3_CUSTODY_DENIED") from None
+    require(ancestor_boundary_v3.FILENAME in actual, "WORKFLOW_AUTHORITY_V3_CATALOG")
+    return historical, actual - {ancestor_boundary_v3.FILENAME}, True
+
+
 def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
     row=_fci_namespace_v2_row(manifest,managed=managed)
     if row is None:return pins
@@ -1967,7 +2026,7 @@ def _preclaim_catalog_contract(root, manifest, *, managed):
     return set()
 
 
-def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False):
+def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False, v3_ci_projection=None):
     require((stage == "SOURCE_BRIDGE_HOLD" and ref is None and not managed)
             or (managed and stage == "CONFIGURED_MAIN" and ref == "main"), "COMPACT_ACTIVATION_NOT_ADMITTED")
     require(managed or MANAGED_REVISION not in manifest, "MANAGED_REVISION_STAGE_DENIED")
@@ -2554,15 +2613,29 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             require(expected == identity["previous_sha256"], "PROMOTE_IDENTITY_REVISION_INVALID")
             expected = identity["current_sha256"]
         path = root / WORKFLOWS / (migrated[name]["path"] if name in migrated else name)
-        if managed and path.name in managed_pins:
-            _managed_role(role, _yaml(path))
-            expected = managed_pins[path.name]
+        if role == "CI_OFFHOST" and v3_ci_projection is not None:
+            # New CI source was verified by V3 custody including inverse raw
+            # and semantic projection. Keep every historic CI check exactly
+            # over old bytes, separately require the actual new raw pin.
+            old_ci, new_pin = v3_ci_projection
+            require(hashlib.sha256(old_ci).hexdigest() == expected, "V3_CI_OLD_PIN")
+            doc = _ancestor_boundary_v3_yaml_bytes(old_ci)
+            _compact_role(role, doc)
+            _toolchain_measurement_contract(doc)
+            _control_custody_observation_contract(doc)
+            require(hashlib.sha256(ancestor_boundary_v3_custody._source_bytes(root,
+                    ancestor_boundary_v3_custody.CI_WORKFLOW, frozenset({ancestor_boundary_v3_custody.CI_WORKFLOW}))).hexdigest()==new_pin,
+                    "V3_CI_NEW_BYTES_DRIFT")
         else:
-            _compact_role(role, _yaml(path))
-        if role == "CI_OFFHOST":
-            _toolchain_measurement_contract(_yaml(path))
-            _control_custody_observation_contract(_yaml(path))
-        require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
+            if managed and path.name in managed_pins:
+                _managed_role(role, _yaml(path))
+                expected = managed_pins[path.name]
+            else:
+                _compact_role(role, _yaml(path))
+            if role == "CI_OFFHOST":
+                _toolchain_measurement_contract(_yaml(path))
+                _control_custody_observation_contract(_yaml(path))
+            require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
     probe_pins = {**new_probe["files_sha256"], **post_probe["current_probe_sha256"],
                   BOUNDED_POSTFLIGHT_HOST: bounded_pins[BOUNDED_POSTFLIGHT_HOST]}
     require(all((root / path).is_file() and not (root / path).is_symlink()
@@ -2617,7 +2690,31 @@ def verify(root=ROOT):
     retired_paths = set(retired) | {f"{WORKFLOWS}/{name}" for name in migrated}
     require(not ({f"{WORKFLOWS}/{name}" for name in actual} & retired_paths), "RETIRED_REINTRODUCED")
     if compact:
-        return _compact_verify(root, manifest, stage, ref, actual, catalog, managed=managed)
+        historical, historical_actual, has_v3 = _ancestor_boundary_v3_projection(
+            root, manifest, actual, managed=managed)
+        ci_projection = None
+        if has_v3:
+            # Reobserve exact new workflow bytes, pinned by independently
+            # validated custody row. No manifest-driven path/selectable role.
+            from scripts import rc6_ancestor_boundary_ci_selector_v3 as selector
+            ci_path = ancestor_boundary_v3_custody.CI_WORKFLOW
+            ci_raw = ancestor_boundary_v3_custody._source_bytes(root, ci_path, frozenset({ci_path}))
+            ci_pin = manifest[ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION]["current_source_sha256"][ci_path]
+            require(hashlib.sha256(ci_raw).hexdigest()==ci_pin, "V3_CI_NEW_BYTES_DRIFT")
+            old_ci = selector.project_previous_ci_bytes(ci_raw)
+            selector.verify_ci_extension(_ancestor_boundary_v3_yaml_bytes(old_ci), _ancestor_boundary_v3_yaml_bytes(ci_raw))
+            ci_projection = old_ci, ci_pin
+        result = _compact_verify(root, historical, stage, ref, historical_actual, catalog, managed=managed,
+                                 v3_ci_projection=ci_projection)
+        if has_v3:
+            # Report the actual source inventory; do not hide an admitted source
+            # extension from CI or claim it is runtime/release authorization.
+            # Local source seal proves inventory, not the exact historical/current
+            # same-run selector receipt. An actor MUST deny this unexecuted gate.
+            result = dict(result, catalog_size=len(actual), ancestor_boundary_v3_source_custody=True,
+                          ancestor_boundary_v3_selector_admitted=False,
+                          ancestor_boundary_v3_selector_state=ancestor_boundary_v3_custody.SELECTOR_STATE)
+        return result
     require(actual == set(catalog), "CATALOG_EXACT_MISMATCH")
     for name, role in catalog.items():
         _check_role(role, _yaml(directory / name), stage, ref)

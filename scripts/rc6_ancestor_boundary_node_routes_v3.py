@@ -1,0 +1,128 @@
+"""Pure private node routing proof; no modification of product/control runners.
+
+Existing product and control profiles remain distinct. Only explicit full
+nodeids with identical collection under both exact fixture checkouts can be
+executed at historical V2 instead of current V3. No global skip or retirement.
+"""
+from __future__ import annotations
+import hashlib
+import json
+from scripts import rc6_ancestor_boundary_catalog_custody_v3 as custody
+from scripts import rc6_ancestor_boundary_declaration_quorum_v3 as quorum
+
+SCOPE_SHA = "ef9512c26f5e0ca3fbac6720a0605035568022f1db4ed81824fe238d131174ea"
+PLAN_SHA = "5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf"
+SDK_SHA = "9b995ed0698f5d04f7a4b9ecdee11d5ae8337b2a86233a223950e62bd1fc63c3"
+ROUTES = {
+    "product": "PRODUCT_OFFLINE_UID1000_PYTHON3_12_16_ACTIVE_SDK_ABSENT",
+    "control": "CONTROL_PYTHON3_11_EXACT_INI_NO_CONFTEST",
+}
+MAX_NODES = 50000
+FALSE = {"delegation_authority":False,"skip_authority":False,"automatic_go":False,
+         "artifact_admission":False,"runtime_authority":False,"selector_admission":False}
+
+class RouteHold(ValueError): pass
+
+
+def need(ok, reason):
+    if not ok: raise RouteHold("V3_NODE_ROUTE_"+reason)
+
+
+def strict_pinned(raw, pin):
+    need(type(raw) is bytes and 0<len(raw)<=512*1024 and hashlib.sha256(raw).hexdigest()==pin,"POLICY_PIN")
+    def pairs(entries):
+        result={}
+        for k,v in entries:
+            need(k not in result,"DUPLICATE_KEY");result[k]=v
+        return result
+    value=json.loads(raw,object_pairs_hook=pairs);need(type(value) is dict,"POLICY_SHAPE");return value
+
+
+def fixed_routes(scope_raw, plan_raw, sdk_raw):
+    scope,plan,sdk=(strict_pinned(raw,pin) for raw,pin in ((scope_raw,SCOPE_SHA),(plan_raw,PLAN_SHA),(sdk_raw,SDK_SHA)))
+    current=set(scope["current_control"])|set(scope["added_current_control"])
+    f=plan["future_control"]; ex=set(plan["application_discovery"]["proposed_control_only"])
+    need(len(current)==78 and current==set(f["current_modules"]) and len(f["historical_modules"])==19
+         and len(f["historical_exact_nodes"])==95 and len(ex)==91,"PRIOR_CARDINALITY")
+    old=set(custody.LEGACY_V2_TEST_PATHS)
+    control=old&current; product=old-ex
+    sdk_modules=set(sdk["modules"])|{n.partition("::")[0] for n in sdk["nodeids"]}
+    need(len(old)==11 and len(control)==2 and len(product)==10 and len(control&product)==1
+         and product|control==old and not old&sdk_modules and not old&set(f["historical_modules"])
+         and not old&{n.partition("::")[0] for n in f["historical_exact_nodes"]},"LEGACY_ROUTE")
+    return {"product":sorted(product),"control":sorted(control)}
+
+
+def ids(value):
+    """Unrelated product discovery can include directory layouts beyond tests/."""
+    need(type(value) is list and 0<len(value)<=MAX_NODES and all(type(n) is str and 0<len(n)<=4096
+         and "::" in n and all(32<=ord(c)!=127 for c in n) for n in value)
+         and len(set(value))==len(value),"NODE_LIST")
+    return set(value)
+
+
+def build_private_route(route, *, current, immutable, current_sources, sources, pins, scope_raw,plan_raw,sdk_raw,
+                        moved, active=None, archive=None, previously_retired=()):
+    """Plan only: current is actual parent selected list; immutable is real
+    collection within same profile of exact historical legacy modules.
+
+    `moved` is an explicit subset of full node IDs, never a module/path ignore
+    or bare test base. Source inventory and old/current full route match are
+    mandatory even if moving one node. Caller independently validates profile,
+    both exact source/tree checkouts and actual original pytest reports.
+    """
+    routes=fixed_routes(scope_raw,plan_raw,sdk_raw);need(route in routes,"ROUTE")
+    current_set,immutable_set=ids(current),ids(immutable)
+    modules=set(routes[route]); old_locus=[n for n in current if n.partition("::")[0] in modules]
+    need(bool(old_locus) and set(old_locus)==immutable_set and len(old_locus)==len(immutable),"FULL_NODE_EQUIVALENCE")
+    need(type(sources) is dict and type(current_sources) is dict and type(pins) is dict
+         and set(sources)==set(current_sources)==set(pins)==modules and current_sources==sources,"SOURCE_SCOPE")
+    declaration=quorum.verify_declarations(immutable,immutable,sources=sources,pins=pins)
+    need(type(previously_retired) in (list,tuple) and all(type(n) is str for n in previously_retired)
+         and not any(n.partition("[")[0] in previously_retired for n in old_locus),"LEGACY_RETIRE_COLLISION")
+    if route=="product":
+        active_set,archive_set=ids(active),ids(archive)
+        need(not active_set&archive_set and active_set|archive_set==current_set and immutable_set<=active_set,"SDK_ROUTE")
+    else:need(active is None and archive is None,"CONTROL_ROUTE")
+    wanted=ids(moved)
+    need(wanted<=immutable_set,"MOVE_UNKNOWN_NODE")
+    # Exact node IDs in original order kept for private execution. Every
+    # original selected node must execute once, irrespective of route.
+    preserved=[n for n in current if n not in wanted]
+    delegated=[n for n in current if n in wanted]
+    need(len(preserved)+len(delegated)==len(current) and set(preserved)|set(delegated)==current_set
+         and not set(preserved)&set(delegated),"PARTITION")
+    return {"schema":"rc6.v3-private-node-route-plan.v1","route":route,"profile":ROUTES[route],
+            "current":preserved,"immutable":delegated,"original":list(current),
+            "all_legacy":old_locus,"declaration_quorum":declaration,**FALSE}
+
+
+def verify_completed(plan, current_report, immutable_report, *, expected_original, expected_moved):
+    """Verify exact phase-accounting of both same-profile parent subprocesses.
+
+    Still no authentication/selector/skip authority; caller verifies actual
+    subprocess execution, immutable source and same-run receipt independently.
+    """
+    need(type(plan) is dict and plan.get("schema")=="rc6.v3-private-node-route-plan.v1"
+         and plan.get("route") in ROUTES and plan.get("profile")==ROUTES[plan["route"]]
+         and all(plan.get(k) is False for k in FALSE),"PLAN")
+    need(plan.get("original")==expected_original and set(plan.get("immutable",[]))==ids(expected_moved)
+         and ids(plan["original"])==ids(expected_original),"INDEPENDENT_PLAN_BINDING")
+    seen=set()
+    for label,report in (("current",current_report),("immutable",immutable_report)):
+        expected=ids(plan[label]);need(not expected&seen,"DUPLICATE_ROUTE");seen|=expected
+        need(type(report) is dict and set(report)=={"collected","selected","phases","deselected","collect_errors","log_failures","exit_code"}
+            and all(type(report[k]) is int and report[k]==0 for k in ("deselected","collect_errors","log_failures","exit_code"))
+            and report["collected"]==report["selected"]==plan[label],"EXECUTION_COLLECTION")
+        phases=report["phases"];need(type(phases) is list and len(phases)==3*len(expected),"EXECUTION_PHASES")
+        wanted={(n,p) for n in expected for p in ("setup","call","teardown")}; actual=set()
+        for r in phases:
+            need(type(r) is list and len(r)==4 and type(r[0]) is str and type(r[1]) is str
+                 and r[2]=="passed" and r[3] is False,"EXECUTION_RED")
+            pair=(r[0],r[1]);need(pair in wanted and pair not in actual,"EXECUTION_PHASE_DUPLICATE");actual.add(pair)
+        need(actual==wanted,"EXECUTION_PHASES")
+    need(seen==ids(plan["original"]),"GLOBAL_COVERAGE")
+    return {"schema":"rc6.v3-node-route-coverage.v1","route":plan["route"],"profile":plan["profile"],
+            "original_count":len(plan["original"]),"current_count":len(plan["current"]),"immutable_count":len(plan["immutable"]),
+            "original_sha256":quorum.digest(sorted(plan["original"])),"covered_sha256":quorum.digest(sorted(seen)),
+            "immutable_nodeids_sha256":quorum.digest(sorted(plan["immutable"])),**FALSE}
