@@ -1,7 +1,8 @@
 """Additive current V3 successor tests. Historical original remains sealed.
 Derived reviewed assertions; V3 source authenticates all historical projections.
 """
-from rc6_v3_current_product_fixture import current_prior, current_plan_transition
+from rc6_v3_current_product_fixture import (current_prior, current_plan_transition,
+    copy_current_host_fixture, current_host_transition)
 
 
 from pathlib import Path
@@ -18,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_reviewed_catalog_has_exact_protected_readonly_extension():
     manifest=current_prior()
-    assert guard._preclaim_catalog_contract(ROOT,manifest,managed=True,v3_plan_transition=current_plan_transition())==set()
+    assert guard._preclaim_catalog_contract(ROOT,manifest,managed=True,v3_plan_transition=current_plan_transition(),
+        host_transition=current_host_transition(ROOT))==set()
     assert not (ROOT/guard.WORKFLOWS/guard.PRECLAIM_NAME).exists()
     assert not (ROOT/guard.WORKFLOWS/guard.ACCESS_NAME).exists()
     assert (ROOT/guard.ACCESS_ARCHIVE).is_file()
@@ -39,7 +41,9 @@ def test_preclaim_manifest_successor_and_source_pins_fail_closed(tmp_path,defect
         destination.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/rel,destination)
     (tmp_path/guard.WORKFLOWS).mkdir(parents=True,exist_ok=True)
-    assert guard._preclaim_catalog_contract(tmp_path,manifest,managed=True,v3_plan_transition=current_plan_transition())==set()
+    copy_current_host_fixture(tmp_path)
+    assert guard._preclaim_catalog_contract(tmp_path,manifest,managed=True,v3_plan_transition=current_plan_transition(),
+            host_transition=current_host_transition(tmp_path))==set()
     if defect=="missing":
         del manifest[guard.ACCESS_REVISION]
     elif defect=="authority":
@@ -77,4 +81,5 @@ def test_preclaim_manifest_successor_and_source_pins_fail_closed(tmp_path,defect
         path=tmp_path/(guard.ACCESS_NEW_FILES[0] if defect=="workflow_bytes" else guard.ACCESS_NEW_FILES[1])
         path.write_bytes((path.read_bytes() if path.exists() else b"")+b"\n# drift\n")
     with pytest.raises(guard.WorkflowAuthorityRed,match="(PRECLAIM|ACCESS|RETIRED_BUDGET)_(REVISION_INVALID|RETIREMENT_REVISION_INVALID|SOURCE_BYTES_DRIFT|WORKFLOW_REINTRODUCED|ARCHIVE_INVALID)"):
-        guard._preclaim_catalog_contract(tmp_path,manifest,managed=True,v3_plan_transition=current_plan_transition())
+        guard._preclaim_catalog_contract(tmp_path,manifest,managed=True,v3_plan_transition=current_plan_transition(),
+            host_transition=current_host_transition(tmp_path))

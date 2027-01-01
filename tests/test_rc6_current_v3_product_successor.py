@@ -13,6 +13,7 @@ import pytest
 from scripts import rc6_ancestor_boundary_contract_v3 as A
 from scripts import rc6_ancestor_boundary_catalog_custody_v3 as C
 from scripts import rc6_workflow_authority_guard as G
+from rc6_v3_current_product_fixture import copy_current_host_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -72,6 +73,7 @@ def current_catalog(tmp_path):
         target = tmp_path / p
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+    copy_current_host_fixture(tmp_path)
     assert G.verify(tmp_path)["ancestor_boundary_v3_source_custody"] is True
     return tmp_path
 
@@ -86,3 +88,27 @@ def test_current_full_catalog_detects_bytes_drift(current_catalog, path, reason)
     target.write_bytes(target.read_bytes() + b"\n# test-only drift\n")
     with pytest.raises(G.WorkflowAuthorityRed, match=reason):
         G.verify(current_catalog)
+
+
+def test_stage_zd_fixture_requires_complete_exact_transition_and_never_repairs_drift(tmp_path):
+    from rc6_v3_current_product_fixture import current_host_transition
+    module = G.p1_b4_source_transition
+    with pytest.raises(module.Hold, match="CURRENT_TEST_TRANSITION_MISSING"):
+        current_host_transition(tmp_path)
+    transition = copy_current_host_fixture(tmp_path)
+    assert set(transition) == module.INHERITED
+    name = sorted(module.PATHS)[0]
+    path = tmp_path / name
+    original = path.read_bytes()
+    modified = original + b"\n# fixture drift\n"
+    path.write_bytes(modified)
+    with pytest.raises(module.Hold, match="CURRENT_TEST_FIXTURE_DRIFT"):
+        copy_current_host_fixture(tmp_path)
+    assert path.read_bytes() == modified
+    path.write_bytes(original)
+    assert current_host_transition(tmp_path) == transition
+    path.unlink()
+    path.symlink_to(ROOT / name)
+    with pytest.raises(module.Hold, match="CURRENT_TEST_FIXTURE_ALIAS"):
+        copy_current_host_fixture(tmp_path)
+    assert path.is_symlink()

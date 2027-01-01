@@ -1,7 +1,7 @@
 """Additive current V3 successor tests. Historical original remains sealed.
 Derived reviewed assertions; V3 source authenticates all historical projections.
 """
-from rc6_v3_current_product_fixture import current_prior, current_v2_catalog
+from rc6_v3_current_product_fixture import current_prior, current_v2_catalog, copy_current_host_fixture
 
 
 from pathlib import Path
@@ -51,6 +51,7 @@ def test_exact_source_drift_denied(tmp_path):
         p = tmp_path / path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes((ROOT / path).read_bytes())
+    copy_current_host_fixture(tmp_path)
     def check():
         current_v2_catalog(tmp_path, m, yaml_load=guard._yaml, **validation())
         A.catalog_extension(tmp_path, actor_m,

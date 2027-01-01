@@ -1,7 +1,7 @@
 """Additive current V3 successor tests. Historical original remains sealed.
 Derived reviewed assertions; V3 source authenticates all historical projections.
 """
-from rc6_v3_current_product_fixture import current_prior, current_v2_catalog
+from rc6_v3_current_product_fixture import current_prior, current_v2_catalog, copy_current_host_fixture
 
 
 from pathlib import Path
@@ -114,6 +114,7 @@ def test_all_current_and_predecessor_bytes_are_checked(tmp_path):
         destination = tmp_path/name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT/name, destination)
+    copy_current_host_fixture(tmp_path)
     check = lambda: current_v2_catalog(
         tmp_path, live, yaml_load=guard._yaml, **guard._pre_repair_v2_custody_validation(managed=True))
     check()

@@ -56,6 +56,11 @@ def _primary_ppi(row):
             raw = json.loads(row.get("metadata_json") or "{}")
         except (TypeError, ValueError, json.JSONDecodeError):
             raw = {}
+        # A syntactically valid JSON scalar or array has no source fields.
+        # Treat it like absent metadata, not as PPI provenance and not as a
+        # batch-wide exception that suppresses all other exact identities.
+        if not isinstance(raw, dict):
+            raw = {}
     source = str(raw.get("_discovery_source") or "").upper()
     settlement_source = str(row.get("settlement_source") or "").upper()
     return source in {"PPI_PRIMARY", "LEGACY_CATALOG"} or settlement_source in {
@@ -192,21 +197,31 @@ def _caucion_maturity(value):
     return value
 
 
-def _ppi_caucion_identity(ppi, currency, term_days, side):
-    matches = []
-    for identity, row in ppi.items():
-        if identity.family != "CAUCIONES" or identity.currency != currency:
-            continue
-        raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
-        observed_term = _first(row, "term_days") or _first(raw, "term_days", "plazo_dias")
-        observed_side = str(_first(row, "side") or _first(raw, "side", "caucion_type") or "").upper()
-        if str(observed_term) == str(term_days) and observed_side == side:
-            matches.append(identity)
-    return matches[0] if len(matches) == 1 else None
+def _ppi_caucion_identity(ppi, currency, term_days, side, *, indexes=None):
+    # This cache belongs to the current, already reconciled PPI catalog only.
+    # Build lazily per queried currency to avoid touching unrelated metadata.
+    if indexes is None:
+        indexes = {}
+    lookup = indexes.get(currency)
+    if lookup is None:
+        lookup = {}
+        for identity, row in ppi.items():
+            if identity.family != "CAUCIONES" or identity.currency != currency:
+                continue
+            raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+            observed_term = _first(row, "term_days") or _first(raw, "term_days", "plazo_dias")
+            observed_side = str(_first(row, "side") or _first(raw, "side", "caucion_type") or "").upper()
+            key = (str(observed_term), observed_side)
+            # Two distinct full identities for one term and side remain
+            # ambiguous, including every later occurrence of that key.
+            lookup[key] = None if key in lookup else identity
+        indexes[currency] = lookup
+    return lookup.get((str(term_days), side))
 
 
 def _caucion_records(payload, ppi):
     accepted, blocked = [], []
+    indexes = {}
     rest_cache = payload.get("source") == "IOL_REST"
     for currency, rows in (payload.get("cauciones") or {}).items():
         source_state = str((payload.get("section_states") or {}).get("caucion:"+str(currency))
@@ -218,7 +233,8 @@ def _caucion_records(payload, ppi):
                 continue
             term_days = _first(row, "term_days", "term", "days", "plazo")
             side = str(_first(row, "side", "caucion_type") or "COLOCADORA").upper()
-            identity = _ppi_caucion_identity(ppi, str(currency).upper(), term_days, side)
+            identity = _ppi_caucion_identity(ppi, str(currency).upper(), term_days, side,
+                                             indexes=indexes)
             if rest_cache or row.get("reference_only") is True:
                 reason = ("IOL_REST_REPO_BOOK_CLOCK_UNVERIFIED" if row.get("transport") == "IOL_REST"
                           else "IOL_PREVIOUS_TRANSPORT_REFERENCE")
