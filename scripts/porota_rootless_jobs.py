@@ -35,7 +35,7 @@ from scripts.porota_rootless_host import (
     read_regular, read_release_state, require, runtime_roles, user_lock, write_json,
     DEPLOY_ADMISSION_LOCK, private_lock_fd,
 )
-from scripts.rc6_candle_inmarket_evidence import JOURNAL_SCHEMA, PPI_SAMPLE_SOURCE, SAMPLE_SOURCE_BY_PROVIDER, journal_evidence
+from scripts.rc6_candle_inmarket_evidence import JOURNAL_SCHEMA, IOL_SAMPLE_SOURCE, journal_evidence
 
 POSTCLOSE = "porota-snapshot-postclose-rc6.service"
 # Keep one cumulative deadline bounded by the existing seven-minute
@@ -1302,20 +1302,14 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                     paper_recovery = {"source": "PAPER_RELEASE_REVALIDATION", "result": "NO_GO_PAPER_SCALPING",
                                       "reason": "PAPER_INTRADAY_REVALIDATION_TIMEOUT", "exit_code": 2}
         elif unit == INMARKET:
-            sample_source = SAMPLE_SOURCE_BY_PROVIDER.get(current.get("market_provider", "PPI"))
-            require(sample_source is not None, "INMARKET_MARKET_PROVIDER_UNVERIFIED")
-            baseline_args = ()
-            if sample_source == PPI_SAMPLE_SOURCE:
-                baseline_path = identity.state / "inmarket-baseline-20260917"
-                if not baseline_path.exists():
-                    baseline_path = Path("/var/lib/porota/rc6-candle-inmarket-baseline-20260917")
-                baseline = read_regular(baseline_path, 128).decode().strip()
-                require(re.fullmatch(r"[0-9]{1,20}", baseline), "INMARKET_BASELINE_UNVERIFIED")
-                baseline_args = ("--baseline-cursor", baseline)
+            # This is an operational scheduler, never a historical replay.
+            # An absent or retired profile must not select a legacy baseline.
+            require(current.get("market_provider") == "IOL_REST", "INMARKET_MARKET_PROVIDER_UNVERIFIED")
+            sample_source = IOL_SAMPLE_SOURCE
             require(manager.check_role(current, "observer")["State"].get("Running") is True, "SCHEDULER_RUNTIME_STOPPED")
             cid = current["roles"]["observer"]
             child = manager.docker.command_result("container", "exec", cid, "python",
-                "/app/scripts/rc6_candle_inmarket_evidence.py", *baseline_args, "--sample-source", sample_source,
+                "/app/scripts/rc6_candle_inmarket_evidence.py", "--sample-source", sample_source,
                 "--summary-path", "/app/data/validation/candle_inmarket_latest.json", "--journal-receipt", timeout=600)
             job_receipt["candle_evidence"] = read_candle_journal(child, sample_source)
             if child.returncode != 0:

@@ -12,11 +12,18 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+# Direct CLI execution starts in scripts/, while scheduler imports use the root.
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from rc6_operational_market_profile import current_source_scope
 
 SCHEMA_VERSION = 3
 FRESHNESS_TTL_SECONDS = 900
@@ -38,14 +45,16 @@ COLLECTION_FAILURES = {"MISSING_REQUIRED_TABLES", "CANDLE_WORKER_STATE_MISSING",
                        "SQLITE_INTERRUPT", "SQLITE_CANTOPEN", "SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_IOERR"}
 
 
-def _selected_sample_source(sample_source: str | None) -> str:
+def _selected_sample_source(sample_source: str | None, *, observed_at: str) -> str:
     if sample_source is None:
-        provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+        provider = os.getenv("POROTA_RC6_MARKET_PROVIDER")
         if provider not in SAMPLE_SOURCE_BY_PROVIDER:
             raise ValueError("CANDLE_EVIDENCE_MARKET_PROVIDER_UNVERIFIED")
-        return SAMPLE_SOURCE_BY_PROVIDER[provider]
+        sample_source = SAMPLE_SOURCE_BY_PROVIDER[provider]
     if sample_source not in SAMPLE_SOURCES:
         raise ValueError("CANDLE_EVIDENCE_SAMPLE_SOURCE_INVALID")
+    if sample_source == PPI_SAMPLE_SOURCE and current_source_scope(_parse_iso(observed_at)):
+        raise ValueError("CANDLE_EVIDENCE_PPI_SOURCE_RETIRED")
     return sample_source
 
 
@@ -154,7 +163,7 @@ def collect_inputs(*, db_path: str, observed_at: str, sample_source: str | None 
     that unrelated multi-GB scan in this ten-minute evidence producer evicts
     the live PAPER working set; a candle proof must not claim global integrity.
     """
-    sample_source = _selected_sample_source(sample_source)
+    sample_source = _selected_sample_source(sample_source, observed_at=observed_at)
     if (type(query_budget_seconds) not in (int, float)
             or not 0 < query_budget_seconds <= QUERY_BUDGET_SECONDS):
         raise ValueError("CANDLE_EVIDENCE_QUERY_BUDGET_INVALID")
@@ -235,7 +244,7 @@ def build_summary(
     iol_sampled_progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build fail-closed proof. Open bars are reported but never treated as dirty."""
-    sample_source = _selected_sample_source(sample_source)
+    sample_source = _selected_sample_source(sample_source, observed_at=observed_at)
     iol_selected = sample_source == IOL_SAMPLE_SOURCE
     baseline = (None if iol_selected and baseline_cursor is None
                 else _as_nonnegative_int(baseline_cursor, "baseline_cursor"))
@@ -445,11 +454,19 @@ def main() -> int:
                         help="Emit the public check codes for this invocation as one JSON object")
     args = parser.parse_args()
     try:
-        sample_source = _selected_sample_source(args.sample_source)
+        sample_source = _selected_sample_source(
+            args.sample_source, observed_at=args.observed_at or datetime.now(timezone.utc).isoformat())
     except ValueError as exc:
         parser.error(str(exc))
-    if sample_source == PPI_SAMPLE_SOURCE and args.baseline_cursor is None:
-        parser.error("--baseline-cursor is required for PPI evidence")
+    if sample_source == PPI_SAMPLE_SOURCE:
+        # Historical replay requires an explicit date and archival output.
+        # Backdating must not publish live scheduler receipts or replace latest.
+        if (not args.observed_at or args.journal_receipt
+                or args.summary_path.name == "candle_inmarket_latest.json"
+                or args.summary_path.resolve().name == "candle_inmarket_latest.json"):
+            parser.error("CANDLE_EVIDENCE_PPI_ARCHIVE_ONLY")
+        if args.baseline_cursor is None:
+            parser.error("--baseline-cursor is required for PPI evidence")
     collection_failure = None
     try:
         def collect():
