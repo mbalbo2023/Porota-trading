@@ -56,7 +56,7 @@ margin-top:14px}.tarjeta,section,.card{padding:14px!important}th,td{padding:9px!
 
 def _sanitize(value: str) -> str:
     try:
-        from c_ppi_client import obfuscate_secret
+        from rc6_secret_redaction import obfuscate_secret
         return obfuscate_secret(str(value))
     except Exception:
         return "[contenido omitido porque no pudo sanearse]"

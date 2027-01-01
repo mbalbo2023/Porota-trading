@@ -236,7 +236,7 @@ def latest_event(component: str) -> dict:
 def record_telegram(direction: str, event_type: str, status: str, summary: str = "") -> None:
     """Registra metadatos de Telegram; limita texto y ofusca secretos."""
     try:
-        from c_ppi_client import obfuscate_secret
+        from rc6_secret_redaction import obfuscate_secret
         safe = obfuscate_secret(str(summary)).replace("\n", " ")[:300]
     except Exception:
         safe = "[contenido no disponible]"
