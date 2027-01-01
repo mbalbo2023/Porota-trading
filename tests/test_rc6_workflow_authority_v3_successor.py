@@ -312,7 +312,10 @@ def test_managed_suspended_runtime_transition_is_mandatory(monkeypatch):
             return custody["prior_source_sha256"][path], custody["current_source_sha256"][path]
         context = dict(v3_ci_projection=(old_ci, ci_pin),
                        v3_scope_test_transition=transition(guard.ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST),
-                       v3_plan_transition=transition(guard.ancestor_boundary_v3_custody.DUAL_PLAN))
+                       v3_plan_transition=transition(guard.ancestor_boundary_v3_custody.DUAL_PLAN),
+                       host_transition=guard.p1_b4_source_transition.observe(
+                           ROOT, managed=True, has_v3=has_v3,
+                           expected_digest=guard.P1_B4_SOURCE_TRANSITION_SHA256))
         def verify_projected(manifest):
             return guard._compact_verify(ROOT, manifest, "CONFIGURED_MAIN", "main",
                 historical_actual, current["workflow_catalog"], managed=True, **context)
