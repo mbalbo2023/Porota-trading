@@ -13,7 +13,7 @@ import json
 import re
 
 from be_paper_engine import Quote
-from bs_instrument_contracts import FAMILIES, aware_datetime, decimal_value
+from bs_instrument_contracts import ARCHIVED_SPOT_UNIT_CONVENTION, FAMILIES, aware_datetime, decimal_value
 from iol_rest_readonly_rc6 import IOLRestError
 from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, etf_quantity_conflict
 from rc6_multisource_discovery import canonical_family
@@ -346,16 +346,26 @@ class IOLMarketReader:
         # The independently admitted native one-unit spot contract must
         # renew that exact economics on the live asset, not only on the
         # collector's prior reference. A later contradiction vetoes the key.
+        from rc6_etf_native_paper_model import exact_variant
+        local_etf = family == "ETFS" and exact_variant(identity)
+        archived_spot = False
         if contract is not None:
             from rc6_iol_reference_inventory import NATIVE_SPOT_SOURCE
-            if contract.metadata_source == NATIVE_SPOT_SOURCE and (
+            from rc6_operational_market_profile import current_source_scope
+            # A live read does not requalify generic or explicit archived
+            # economics. Preserve held EXIT; final admission independently
+            # rechecks the native catalog receipt or exact local ETF model.
+            archived_spot = (not exit_only and family in {"ACCIONES", "CEDEARS", "ETFS"}
+                             and current_source_scope(self.clock())
+                             and contract.metadata_source != NATIVE_SPOT_SOURCE
+                             and not (local_etf and contract.metadata_source == "BYMA_FIMA_MERV_REFERENCE"))
+            if (contract.metadata_source == NATIVE_SPOT_SOURCE or
+                    (archived_spot and contract.metadata_source == ARCHIVED_SPOT_UNIT_CONVENTION)) and (
                     asset.get("term") != TERMS[term] or not _one_rest_lot(asset.get("units_per_lot"))):
                 raise IOLRestError("IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED")
         # Preserve the unmodified asset, quote, depth and hashes. The quote
         # emitted to the ledger always uses the exact five-part local key.
         wire_currency = asset["currency"]
-        from rc6_etf_native_paper_model import exact_variant
-        local_etf = family == "ETFS" and exact_variant(identity)
         require_rest_lots = local_etf and asset.get("units_per_lot") is None
         native_term = asset.get("term")
         if self.catalog_received and isinstance(native_term, str) and native_term.strip().upper() == venue_key[2]:
@@ -458,7 +468,8 @@ class IOLMarketReader:
                       metadata_source="IOL_REST", book_at=book.provider_at,
                       trade_at=current.provider_at if current else None,
                       last_kind="TRADE" if current else "REFERENCE",
-                      opening_block_reason="IOL_EXIT_OBSERVATION_ONLY" if exit_only else "",
+                      opening_block_reason=("IOL_EXIT_OBSERVATION_ONLY" if exit_only else
+                                            "IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED" if archived_spot else ""),
                       iol_trade_evidence=evidence)
         quote.monetary_identity()
         error = quote.time_error(_instant(self.clock()).isoformat(), require_trade=not exit_only,

@@ -14,6 +14,9 @@ import unicodedata
 
 FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS",
                       "OBLIGACIONES", "OPCIONES", "FUTUROS", "CAUCIONES", "FCI"})
+# Immutable archived economics label: not admission or current-source evidence.
+ARCHIVED_SPOT_UNIT_CONVENTION = "PPI_SEARCH_INSTRUMENT + BYMA_SPOT_UNIT_CONVENTION"
+
 SPOT_FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS",
                            "OBLIGACIONES"})
 _ALIASES = {"ACCION": "ACCIONES", "EQUITY": "ACCIONES", "CEDEAR": "CEDEARS",

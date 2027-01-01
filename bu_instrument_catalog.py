@@ -14,7 +14,8 @@ from decimal import Decimal, getcontext
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
-from bs_instrument_contracts import InstrumentContract, cash_currency, family_name, contract_from_metadata
+from bs_instrument_contracts import (ARCHIVED_SPOT_UNIT_CONVENTION, InstrumentContract, cash_currency,
+                                     family_name, contract_from_metadata)
 from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
 from rc6_sqlite_index_contract import initialize_fresh_indexes, require_schema_owner_ready
 from rc6_reference_observation_status import OBSERVED_REFERENCE, reference_status_for_publication
@@ -247,7 +248,7 @@ def contract_for(record):
         # devolvió estos campos. No extrapolar a VN, derivados ni FCI.
         return InstrumentContract(record["ticker"], family, record["currency"], record["market"],
                                   record["settlement"], Decimal(1), Decimal(1),
-                                  "PPI_SEARCH_INSTRUMENT + BYMA_SPOT_UNIT_CONVENTION")
+                                  ARCHIVED_SPOT_UNIT_CONVENTION)
     raise ValueError({"BONOS": "NEEDS_NOMINAL_UNITS", "LETRAS": "NEEDS_NOMINAL_UNITS",
                       "OBLIGACIONES": "NEEDS_NOMINAL_UNITS", "OPCIONES": "NEEDS_OPTION_CONTRACT",
                       "FUTUROS": "NEEDS_FUTURES_MARGIN_AND_CONTRACT", "CAUCIONES": "NEEDS_CAUCION_TERMS",
@@ -1448,6 +1449,16 @@ def quote_terms(record, *, now=None, iol_live_settlement=False):
     holiday_reason = rc6_underlying_opening_block(record["ticker"], record["instrument_type"])
     if holiday_reason:
         reason = holiday_reason if not reason else f"{reason}; {holiday_reason}"
+    # Current spot authority must be earned by the native receipt or exact
+    # local ETF reference branches above. A fallback contract remains useful
+    # for discovery, valuation and held positions; any source label embedded
+    # in its archived economics (even a native-looking one) is not proof.
+    from rc6_operational_market_profile import current_source_scope
+    archived_spot = (record["instrument_type"] in {"ACCIONES", "CEDEARS", "ETFS"}
+                     and current_source_scope(checked))
+    if archived_spot:
+        reason = reason or "IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED"
     return {"currency": record["currency"], "market": record["market"], "contract": spec,
-            "metadata_source": f"PPI_CATALOG:{record['last_seen_at']}", "opening_block_reason": reason}
+            "metadata_source": None if archived_spot else f"PPI_CATALOG:{record['last_seen_at']}",
+            "opening_block_reason": reason}
 
