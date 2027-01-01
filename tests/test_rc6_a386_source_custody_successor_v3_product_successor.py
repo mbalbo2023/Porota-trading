@@ -1,7 +1,7 @@
 """Additive current V3 successor tests. Historical original remains sealed.
 Derived reviewed assertions; V3 source authenticates all historical projections.
 """
-from rc6_v3_current_product_fixture import current_prior, current_v2_catalog
+from rc6_v3_current_product_fixture import current_prior, current_v2_catalog, copy_current_host_fixture
 
 from copy import deepcopy
 
@@ -100,6 +100,7 @@ class ExactA386SourceCustodyTests(unittest.TestCase):
             dst = self.root/p
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT/p, dst)
+        copy_current_host_fixture(self.root)
 
     def test_exact_current_source_and_predecessor_rows(self):
         row,old = successor.validate_row(self.manifest, **opts())
