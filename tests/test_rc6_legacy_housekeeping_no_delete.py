@@ -12,7 +12,7 @@ class LegacyHousekeepingNoDeleteTest(unittest.TestCase):
         safety={'required_runtime_mode':'PRODUCTION_PAPER','required_real_orders_sent':0,'ppi_watch_must_remain_untouched':True}
         back={'root':self.tmp.name,'glob':'*.never','keep_newest':0}
         self.policy={'disk':{'green_free_bytes':700,'auto_cleanup_below_bytes':700,'post_cleanup_min_free_bytes':200,'critical_free_bytes':100},'tmp':{'root':self.tmp.name,'prefixes':['porota'],'min_age_days':7},'backups':{'general':back,'paper':back,'history':back,'suspended':True,'protected_paths':[]},'apt':{'clean_cache':False,'clean_lists':False},'journal':{'max_bytes':1},'safety':safety}
-        self.runtime={'observer':{'mode':'PRODUCTION_PAPER','real_orders_sent':0},'containers':{},'ppi_watch':[]}
+        self.runtime={'observer':{'mode':'PRODUCTION_PAPER','real_orders_sent':0},'containers':{},'ppi_watch':{'state':'NO_VERIFICADO','reason':'RETIRED_NOT_QUERIED_BY_POLICY','queried':False}}
     def run_mode(self,mode,free):
         # Patch all real runtime and external commands. Legacy baseline still
         # attempts deletion of the disposable fixture only; no host resources.

@@ -203,15 +203,17 @@ def _container_state() -> dict[str, dict]:
     return states
 
 
-def _ppi_watch_state() -> list[str]:
-    shell = r"""
-for unit in $(systemctl list-unit-files --no-legend 2>/dev/null | awk 'tolower($1) ~ /ppi/ && tolower($1) ~ /watch/ {print $1}' | sort); do
-  printf '%s|%s|%s\n' "$unit" "$(systemctl is-enabled "$unit" 2>/dev/null || true)" "$(systemctl is-active "$unit" 2>/dev/null || true)"
-done
-"""
-    cp = _run(["bash", "-lc", shell], timeout=30)
-    return [line for line in cp.stdout.splitlines() if line.strip()]
+def _ppi_watch_state() -> dict:
+    """Compatibility receipt only: PPI Watch is retired from Porota scope.
 
+    The retired unit names, state and absence are not observable here.
+    Never enumerate, probe, or infer them, including in read-only audits.
+    """
+    return {
+        "state": "NO_VERIFICADO",
+        "reason": "RETIRED_NOT_QUERIED_BY_POLICY",
+        "queried": False,
+    }
 
 def runtime_snapshot() -> dict:
     return {
@@ -243,9 +245,14 @@ def compare_runtime(before: dict, after: dict, policy: dict) -> None:
         raise RuntimeError("observer safety state changed during housekeeping")
     if before["containers"] != after["containers"]:
         raise RuntimeError("container state/image/restart count changed during housekeeping")
-    if policy["safety"]["ppi_watch_must_remain_untouched"]:
-        if before["ppi_watch"] != after["ppi_watch"]:
-            raise RuntimeError("PPI Watch state changed during housekeeping")
+    # Validate only the non-operational receipt, not physical PPI state.
+    # Equality of two unknown observations is not evidence of continuity.
+    for receipt in (before.get("ppi_watch"), after.get("ppi_watch")):
+        if (type(receipt) is not dict or set(receipt) != {"state", "reason", "queried"}
+                or receipt["state"] != "NO_VERIFICADO"
+                or receipt["reason"] != "RETIRED_NOT_QUERIED_BY_POLICY"
+                or receipt["queried"] is not False):
+            raise RuntimeError("PPI_WATCH_RETIREMENT_RECEIPT_UNVERIFIED")
 
 
 def _docker_observation() -> str:
