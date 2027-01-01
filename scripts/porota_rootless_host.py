@@ -57,6 +57,8 @@ LEGACY_LAUNCHER_SHA256 = "b7d04b707d5ee583e82e7f000fc375734953a39a61cb64ba9b8da7
 BOOTSTRAP_LAUNCHER_SHA256 = "98a0f7fcbe197743e1d5ab0542b95d14862a7b6a30fdb6b2296beb1bfd9fdca5"
 # Exact #322 writer-intent launcher (reader used O_RDWR in hardened units).
 WRITER_INTENT_V2_LAUNCHER_SHA256 = "05fe298d9b5a9c1a06760ab2328ba1fc69cf589158664c66ab97802db8f116c4"
+# Exact read-only V2 predecessor prior to optimization-safe custody checks.
+READONLY_WRITER_INTENT_V2_LAUNCHER_SHA256 = "296e5e9049fbc8e73736209061f38266eaae5bb0440f7cb6cd7123866569e782"
 # These existing non-privileged units run checkout files rather than the
 # versioned scheduler dispatcher. Install their narrowly scoped sources too.
 PRESERVED_SOURCE_UNITS = {
@@ -736,7 +738,8 @@ def scheduler_launcher_plan(identity):
     target = LAUNCHER.encode()
     observed = hashlib.sha256(raw).hexdigest()
     expected = hashlib.sha256(target).hexdigest()
-    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, WRITER_INTENT_V2_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
+    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, WRITER_INTENT_V2_LAUNCHER_SHA256,
+                         READONLY_WRITER_INTENT_V2_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
     return {"dev": meta.st_dev, "ino": meta.st_ino, "sha256": observed,
             "expected_sha256": expected}, target
 
@@ -1487,6 +1490,15 @@ def required_free_bytes(release):
     members = release["members"]
     return (members["porota-predeploy-image.tar.gz"]["bytes"] + 2 * release["image_size_bytes"] +
             2 * members["porota-deploy-bundle-v2.tgz"]["bytes"] + 2147483648)
+
+
+def require_inode_reserve(path, minimum, reason):
+    from scripts.rc6_disk_space_guard import inode_reserve_satisfied
+    try:
+        probe = os.statvfs(path)
+    except OSError:
+        raise Hold(reason) from None
+    require(inode_reserve_satisfied(probe, minimum), reason)
 
 
 def image_present(docker, image_id):
@@ -2545,6 +2557,7 @@ class Host:
     def deploy(self, release_dir, source_sha, source_tree, attempt, *, transition=None, guard=None,
                fi_admin=None):
         from scripts.porota_release import verify_release
+        from scripts.rc6_disk_space_guard import DISK_POLICY_PATH, verified_inode_minimum
         require(SHA.fullmatch(source_sha) and SHA.fullmatch(source_tree) and ATTEMPT.fullmatch(attempt),
                 "RELEASE_COORDINATES_INVALID")
         if fi_admin is not None:
@@ -2566,6 +2579,10 @@ class Host:
         manifest = read_regular(release_dir / "porota-deploy-bundle-v2-manifest.json", 2 * 1024**2)
         require(hashlib.sha256(manifest).hexdigest() ==
                 release["members"]["porota-deploy-bundle-v2-manifest.json"]["sha256"], "MANIFEST_CHANGED")
+        try:
+            min_inode = verified_inode_minimum(read_regular(REPO / DISK_POLICY_PATH, 65536), manifest)
+        except (OSError, KeyError, ValueError, TypeError, Hold):
+            raise Hold("ROOTLESS_DISK_POLICY_UNVERIFIED") from None
         require(IMAGE_ID.fullmatch(release["image_id"]), "IMAGE_ID_INVALID")
         self.receipt.update({key: release[key] for key in ("source_sha", "source_tree", "image_id")})
         self.receipt.update(download)
@@ -2730,6 +2747,8 @@ class Host:
                 "data_device": (self.root / "data").stat().st_dev}
             require(disk_before >= required, "ROOTLESS_DISK_CAPACITY")
             require(data_free >= 2147483648, "DATA_DISK_CAPACITY")
+            require_inode_reserve(self.identity.store, min_inode, "ROOTLESS_INODE_CAPACITY")
+            require_inode_reserve(self.root / "data", min_inode, "DATA_INODE_CAPACITY")
             self.receipt["release_manifest_sha256"] = persist_release(self.identity, release_dir, release, manifest)
             host_sources = preserved_source_plan(self.root, self.identity, release, manifest) if transition is None else []
             journal = directory / "receipt.json"
@@ -2766,6 +2785,8 @@ class Host:
                         "LOADED_IMAGE_SOURCE_MISMATCH")
                 require(shutil.disk_usage(self.identity.store).free >= 2147483648, "ROOTLESS_POSTLOAD_RESERVE")
                 require(shutil.disk_usage(self.root / "data").free >= 2147483648, "DATA_POSTLOAD_RESERVE")
+                require_inode_reserve(self.identity.store, min_inode, "ROOTLESS_POSTLOAD_INODE_RESERVE")
+                require_inode_reserve(self.root / "data", min_inode, "DATA_POSTLOAD_INODE_RESERVE")
                 self.receipt["phase"] = "MAPPING_PROBE"
                 self.receipt["uid_mapping"] = self.effective_mapping_probe(release["image_id"], attempt)
                 if self.receipt.get("market_provider") == "IOL_REST":

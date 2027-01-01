@@ -2,16 +2,24 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
 
 
-def load_policy(path: str | Path) -> dict:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if int(data.get("schema_version", 0)) != 1:
+DISK_POLICY_PATH = "ops/policy/rc6-disk-housekeeping-v1.json"
+
+
+def _policy_document(raw) -> dict:
+    data = json.loads(raw)
+    if type(data) is not dict or int(data.get("schema_version", 0)) != 1:
         raise ValueError("unsupported disk policy schema")
     return data
+
+
+def load_policy(path: str | Path) -> dict:
+    return _policy_document(Path(path).read_bytes())
 
 
 def _nonnegative_int(value, label: str) -> int:
@@ -28,6 +36,43 @@ def _percentage(value, label: str) -> float:
     if not 0 <= value <= 100 or not math.isfinite(value):
         raise ValueError("INVALID_DISK_NUMERIC:" + label)
     return float(value)
+
+
+def inode_minimum(policy: dict) -> float:
+    return _percentage(policy["disk"]["min_inode_free_percent"], "min_inode_free_percent")
+
+
+def verified_inode_minimum(raw_policy: bytes, raw_manifest: bytes) -> float:
+    """Bind a staged policy to the immutable, already verified release manifest."""
+    manifest = json.loads(raw_manifest)
+    if type(manifest) is not dict or type(manifest.get("files")) is not list:
+        raise ValueError("DISK_POLICY_RELEASE_MISMATCH")
+    rows = [row for row in manifest["files"]
+            if type(row) is dict and row.get("path") == DISK_POLICY_PATH]
+    if (len(rows) != 1 or type(rows[0]["bytes"]) is not int
+            or rows[0]["bytes"] != len(raw_policy)
+            or rows[0]["sha256"] != hashlib.sha256(raw_policy).hexdigest()):
+        raise ValueError("DISK_POLICY_RELEASE_MISMATCH")
+    return inode_minimum(_policy_document(raw_policy))
+
+
+def inode_reserve_satisfied(probe, minimum):
+    """Validate capacity available to this (non-root) deploy identity.
+
+    This pure function also runs verbatim in the remote pre-transfer probe,
+    before the reviewed source bundle exists on the host.
+    """
+    total = getattr(probe, "f_files", None)
+    available = getattr(probe, "f_favail", None)
+    free = getattr(probe, "f_ffree", None)
+    if (type(total) is not int or total <= 0 or type(available) is not int
+            or type(free) is not int or not 0 <= available <= free <= total
+            or type(minimum) not in (int, float)
+            or not 0 <= minimum <= 100):
+        return False
+    # Avoid rounded percentages at the exact reserve boundary.
+    numerator, denominator = minimum.as_integer_ratio()
+    return available * 100 * denominator >= total * numerator
 
 
 def required_pretransfer_free(
@@ -56,7 +101,7 @@ def evaluate(
     required_bytes: int,
     policy: dict,
 ) -> tuple[bool, dict]:
-    min_inode = _percentage(policy["disk"]["min_inode_free_percent"], "min_inode_free_percent")
+    min_inode = inode_minimum(policy)
     available_bytes = _nonnegative_int(available_bytes, "available_bytes")
     required_bytes = _nonnegative_int(required_bytes, "required_bytes")
     inode_free_percent = _percentage(inode_free_percent, "inode_free_percent")

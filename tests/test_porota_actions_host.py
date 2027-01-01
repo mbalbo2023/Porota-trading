@@ -11,6 +11,24 @@ from unittest.mock import patch
 from scripts import porota_actions_host as host
 
 
+def disk_policy_fixture(repo, *, release=None):
+    rel = Path('ops/policy/rc6-disk-housekeeping-v1.json')
+    raw = (host.REPO/rel).read_bytes()
+    target = repo / ('source' if release else '') / rel
+    target.parent.mkdir(parents=True)
+    target.write_bytes(raw)
+    if release:
+        manifest = json.dumps({
+            'files': [{'path': str(rel), 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}]
+        }).encode()
+        (release/'porota-deploy-bundle-v2-manifest.json').write_bytes(manifest)
+        release_path = release/'release.json'
+        doc = json.loads(release_path.read_bytes())
+        doc['members']['porota-deploy-bundle-v2-manifest.json'] = {
+            'sha256': hashlib.sha256(manifest).hexdigest(), 'bytes': len(manifest)}
+        release_path.write_text(json.dumps(doc))
+
+
 def detail_counts(rows=3):
     return {"available": rows, **dict.fromkeys(host.DASHBOARD_DETAIL_CHECKS, rows),
             "daily_risk_contract": True,
@@ -335,8 +353,9 @@ class HostTransportTests(unittest.TestCase):
             release_dir.mkdir()
             (release_dir/'release.json').write_text(json.dumps(release))
             (repo/'download.json').write_bytes(raw)
+            disk_policy_fixture(repo, release=release_dir)
             env = {'GITHUB_RUN_ID': '99', 'GITHUB_RUN_ATTEMPT': '1'}
-            with patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
+            with patch.object(host, 'REPO', repo), patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
                  patch.object(host, 'ssh_run', side_effect=remote), \
                  patch.object(host.subprocess, 'run', side_effect=transfer), \
                  patch('scripts.porota_release.verify_release', return_value=release), \
@@ -475,7 +494,8 @@ class HostTransportTests(unittest.TestCase):
             release_dir.mkdir()
             (release_dir / 'release.json').write_text(json.dumps(release))
             (repo / 'download.json').write_bytes(raw)
-            with patch.object(host, 'connection', return_value=nullcontext(([], [], 'user@host'))), \
+            disk_policy_fixture(repo, release=release_dir)
+            with patch.object(host, 'REPO', repo), patch.object(host, 'connection', return_value=nullcontext(([], [], 'user@host'))), \
                  patch.object(host, 'ssh_run', side_effect=remote), \
                  patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
                  patch('scripts.porota_release.verify_release', return_value=release), \
@@ -501,7 +521,8 @@ class HostTransportTests(unittest.TestCase):
             release_dir.mkdir()
             (release_dir / 'release.json').write_text(json.dumps(release))
             (repo / 'download.json').write_bytes(raw)
-            with patch.object(host, 'connection', return_value=nullcontext(([], [], 'user@host'))), \
+            disk_policy_fixture(repo, release=release_dir)
+            with patch.object(host, 'REPO', repo), patch.object(host, 'connection', return_value=nullcontext(([], [], 'user@host'))), \
                  patch.object(host, 'ssh_run', side_effect=AssertionError('must not stage after preflight rejection')), \
                  patch('scripts.porota_release.verify_release', return_value=release), \
                  patch('scripts.porota_actions_release.promotion_source', return_value=(release['source_sha'], release['source_tree'])), \
@@ -873,7 +894,7 @@ class HostTransportTests(unittest.TestCase):
         with patch.dict(host.os.environ, ambient, clear=True):
             with patch.object(host, 'connection', side_effect=ValueError('OFFHOST_TEST_STOP')) as connection:
                 with self.assertRaisesRegex(ValueError, 'OFFHOST_TEST_STOP'):
-                    host.execute('inspect', Path('.'), env={})
+                    host.execute('inspect', host.REPO, env={})
                 connection.assert_called_once_with({})
 
     def test_receipt_has_size_bound_and_rejects_duplicate_keys(self):
@@ -899,9 +920,10 @@ class HostTransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
             (repo/'scripts').mkdir()
+            disk_policy_fixture(repo)
             for name in ('porota_rootless_setup.py', 'porota_rootless_host.py'):
                 (repo/'scripts'/name).write_text('# fixture\n')
-            with patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
+            with patch.object(host, 'REPO', repo), patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
                  patch.object(host, 'ssh_run', side_effect=remote), \
                  patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')):
                 with self.assertRaises(host.HostFailure) as caught:
@@ -920,9 +942,10 @@ class HostTransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
             (repo/'scripts').mkdir()
+            disk_policy_fixture(repo)
             for name in ('porota_rootless_setup.py', 'porota_rootless_host.py'):
                 (repo/'scripts'/name).write_text('# fixture\n')
-            with patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
+            with patch.object(host, 'REPO', repo), patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
                  patch.object(host, 'ssh_run', side_effect=remote), \
                  patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')):
                 with self.assertRaises(host.HostFailure):
@@ -941,9 +964,10 @@ class HostTransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
             (repo/'scripts').mkdir()
+            disk_policy_fixture(repo)
             for name in ('porota_rootless_setup.py', 'porota_rootless_host.py'):
                 (repo/'scripts'/name).write_text('# fixture\n')
-            with patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
+            with patch.object(host, 'REPO', repo), patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
                  patch.object(host, 'ssh_run', side_effect=remote), \
                  patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')):
                 with self.assertRaises(host.HostFailure) as caught:
@@ -959,6 +983,7 @@ class HostTransportTests(unittest.TestCase):
                             'schema': 'porota.rootless.prepare.v1'}
                 repo = Path(temporary)
                 (repo/'scripts').mkdir()
+                disk_policy_fixture(repo)
                 for name in ('porota_rootless_setup.py', 'porota_rootless_host.py'):
                     (repo/'scripts'/name).write_text('# fixture\n')
 
@@ -970,7 +995,7 @@ class HostTransportTests(unittest.TestCase):
                         raise ValueError('SSH_TRANSPORT_FAILED')
                     return subprocess.CompletedProcess(command, exitcode, json.dumps(observed).encode(), b'')
 
-                with patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
+                with patch.object(host, 'REPO', repo), patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
                      patch.object(host, 'ssh_run', side_effect=remote), \
                      patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')):
                     with self.assertRaises(host.HostFailure) as caught:
