@@ -256,7 +256,7 @@ def no_alias(path):
 def read_regular(path, limit=131072):
     path = no_alias(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
         raise Hold("REQUIRED_FILE_UNREADABLE") from exc
     try:
@@ -705,7 +705,7 @@ def private_lock_fd(path, uid, *, create=False, existing_fd=None):
     try:
         if fd is None:
             flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
-            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         meta, named = os.fstat(fd), path.lstat()
         require(stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and
                 meta.st_nlink == 1 and not meta.st_mode & 0o077 and
@@ -722,7 +722,7 @@ def scheduler_launcher_plan(identity):
     from scripts.porota_rootless_jobs import LAUNCHER
     path = no_alias(identity.state / SCHEDULER_LAUNCHER)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             meta, named = os.fstat(fd), path.lstat()
             require(stat.S_ISREG(meta.st_mode) and meta.st_uid == identity.uid and
@@ -2096,18 +2096,52 @@ class Host:
         return running or predecessor.get("Restarting") is True
 
     def retirement_lock_held(self, fd):
-        # The very same file descriptor yielded by deploy_owner_lock is
-        # required, and a separately opened descriptor must see its EX lock.
+        # Contention on an independent fd alone does not identify the lock
+        # owner or mode: another owner or even our own SH lock can block EX.
+        # Require kernel fdinfo evidence for the supplied open description,
+        # exact named inode, this owner process and a whole-file WRITE flock.
+        # This is a point-in-time cooperative lock check, NOT a mandatory B4
+        # fence against writers that replace names or ignore advisory locks.
         lock = self.identity.state / "deploy.lock"
-        require(type(fd) is int, "RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED")
-        private_lock_fd(lock, self.identity.uid, existing_fd=fd)
+        reason = "RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED"
+        require(type(fd) is int and fd >= 0, reason)
+
+        def verify_description():
+            private_lock_fd(lock, self.identity.uid, existing_fd=fd)
+            try:
+                meta = os.fstat(fd)
+                with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+                    raw = info.read(4097)
+                require(len(raw) <= 4096, reason)
+                rows = [line for line in raw.splitlines() if line.startswith(b"lock:")]
+                require(len(rows) == 1, reason)
+                match = re.fullmatch(
+                    rb"lock:\s+[0-9]+:\s+FLOCK\s+ADVISORY\s+WRITE\s+"
+                    rb"([0-9]+)\s+([0-9a-fA-F]+):([0-9a-fA-F]+):([0-9]+)\s+0\s+EOF", rows[0])
+                require(match is not None, reason)
+                pid, major, minor, ino = match.groups()
+                require(int(pid) == os.getpid() and
+                        (int(major, 16), int(minor, 16), int(ino)) ==
+                        (os.major(meta.st_dev), os.minor(meta.st_dev), meta.st_ino), reason)
+                after = os.fstat(fd)
+                require((after.st_dev, after.st_ino) == (meta.st_dev, meta.st_ino), reason)
+            except (OSError, ValueError, OverflowError) as exc:
+                raise Hold(reason) from exc
+            private_lock_fd(lock, self.identity.uid, existing_fd=fd)
+            return meta.st_dev, meta.st_ino
+
+        expected_inode = verify_description()
         probe = private_lock_fd(lock, self.identity.uid)
         try:
+            probe_meta = os.fstat(probe)
+            require((probe_meta.st_dev, probe_meta.st_ino) == expected_inode, reason)
             try:
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                private_lock_fd(lock, self.identity.uid, existing_fd=probe)
+                require(verify_description() == expected_inode, reason)
                 return
-            raise Hold("RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED")
+            raise Hold(reason)
         finally:
             os.close(probe)
 
