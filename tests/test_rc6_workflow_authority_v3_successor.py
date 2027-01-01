@@ -101,6 +101,53 @@ def restore_exact_pre_v3_fixture(destination):
         path.write_bytes(data)
 
 
+# Exact pre-P1/B4 main bytes, for the historical temporary fixture ONLY.
+# Current-source checks still see ROOT; never change historical custody pins.
+_PRE_P1_B4_FIXTURE = ROOT / "tests/fixtures/rc6_exact_pre_p1_b4_hold_fixture_20270101.json"
+_PRE_P1_B4_FILES = {'scripts/porota_rootless_host.py': (177701, '1f580167cacd9d1dee251e3b797c2ccc17fff317d5cc75ccc4506286a140a630', '6f975081219692c20a1de8839fb2c618dce44c63'), 'tests/test_porota_rootless_host.py': (155297, 'b1d02c812226f88312bd3d4db4859568f4349e6f5ce4b56971d80ab0c4ce3bc8', '1c821c5c6cda460b89de7c5c6c5872a1997743b2')}
+
+
+def restore_exact_pre_p1_b4_fixture(destination):
+    with _PRE_P1_B4_FIXTURE.open("rb") as stream:
+        raw = stream.read(256 * 1024 + 1)
+    if not 0 < len(raw) <= 256 * 1024:
+        raise ValueError("PRE_P1_B4_FIXTURE_SIZE")
+    fixture = json.loads(raw)
+    if (set(fixture) != {"schema", "commit", "tree", "files"}
+            or fixture["schema"] != "rc6.exact-pre-p1-b4-hold-fixture-source.v1"
+            or fixture["commit"] != "22937d5d15ad3b5c02784cc2e286f34785234cf1"
+            or fixture["tree"] != "6b988a4ec59850754cb53e2b0df0d9aa0f50de2c"
+            or set(fixture["files"]) != set(_PRE_P1_B4_FILES)):
+        raise ValueError("PRE_P1_B4_FIXTURE_IDENTITY")
+    validated = {}
+    for name, (size, digest, blob) in _PRE_P1_B4_FILES.items():
+        row = fixture["files"][name]
+        if (set(row) != {"size", "sha256", "git_blob", "zlib_base64"}
+                or type(row["size"]) is not int
+                or (row["size"], row["sha256"], row["git_blob"]) != (size, digest, blob)):
+            raise ValueError("PRE_P1_B4_FIXTURE_PIN")
+        inflater = zlib.decompressobj()
+        data = inflater.decompress(base64.b64decode(row["zlib_base64"], validate=True), size + 1)
+        actual_blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        if (not inflater.eof or inflater.unused_data or inflater.unconsumed_tail
+                or len(data) != size or hashlib.sha256(data).hexdigest() != digest
+                or actual_blob != blob):
+            raise ValueError("PRE_P1_B4_FIXTURE_BYTES")
+        validated[name] = data
+    # Both fixed members must validate before either synthetic path is written.
+    destination = Path(destination)
+    if destination.is_symlink() or not destination.is_dir():
+        raise ValueError("PRE_P1_B4_FIXTURE_DESTINATION")
+    for name in validated:
+        path = destination / name
+        if (path.parent.is_symlink() or not path.parent.is_dir()
+                or path.is_symlink() or not path.is_file()
+                or path.stat().st_nlink != 1):
+            raise ValueError("PRE_P1_B4_FIXTURE_DESTINATION")
+    for name, data in validated.items():
+        (destination / name).write_bytes(data)
+
+
 @pytest.fixture
 def repo(tmp_path):
     work = tmp_path / guard.WORKFLOWS
@@ -120,6 +167,7 @@ def repo(tmp_path):
     # by flipping booleans or removing the current authority controls.
     restore_exact_hold_fixture(tmp_path)
     restore_exact_pre_v3_fixture(tmp_path)
+    restore_exact_pre_p1_b4_fixture(tmp_path)
     # The historical HOLD catalogue has no V3 actor or custody row. Remove
     # only the one successor workflow from this synthetic temporary tree.
     (tmp_path / guard.ancestor_boundary_v3.WORKFLOW).unlink(missing_ok=True)
