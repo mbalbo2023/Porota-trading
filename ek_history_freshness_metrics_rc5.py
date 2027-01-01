@@ -175,6 +175,10 @@ def freshness_qualified_metrics(observer_connection, path: Path | None = None, f
             groups[tuple(str(x or "").upper() for x in r[:5])]=(int(r[5] or 0),r[6],r[7])
 
         depths=Counter(); freshness=Counter(); stale_ge90=[]; instrument_rows=[]
+        # Calendar facts are immutable within this cut, but different
+        # families/venues/settlements have different source-only clocks.
+        # Retain only this invocation's exact calendar contexts.
+        freshness_by_context={}
         fresh_ge30=fresh_ge90=fresh_ge180=fresh_total=0
         for partial in sorted(partial_keys):
             symbol,family,market,settlement=partial
@@ -183,7 +187,11 @@ def freshness_qualified_metrics(observer_connection, path: Path | None = None, f
             rows,first,last=groups.get(key,(0,None,None))
             dep=_depth(rows)
             last_day=date.fromisoformat(str(last)[:10]) if last else None
-            fr,gap=_freshness(last_day,expected,family,market=market,settlement=settlement)
+            context=(last_day,expected,family,market,settlement)
+            if context not in freshness_by_context:
+                freshness_by_context[context]=_freshness(last_day,expected,family,
+                                                          market=market,settlement=settlement)
+            fr,gap=freshness_by_context[context]
             instrument_rows.append({
                 "symbol":symbol,"family":family,"market":market,"currency":currency,
                 "settlement":settlement,"price_basis":basis[0],"adjustment_basis":basis[1],
