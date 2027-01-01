@@ -64,7 +64,7 @@ def sanitize(report):
         "last_market_data_at", "real_orders_sent", "http_allowed", "http_blocked",
         "market_provider",
     ))
-    if observer["market_provider"] not in {"IOL_REST", "PPI"}:
+    if observer["market_provider"] not in {"IOL_REST", "PPI", "NO_VERIFICADO"}:
         observer.pop("market_provider")
     workers = {}
     for name, value in (report.get("workers") or {}).items():
