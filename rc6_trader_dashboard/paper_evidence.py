@@ -581,6 +581,15 @@ def _book_origin(record, contract_identity):
         if (not clock(record["book_at"]) or clock(record["book_at"]) != clock(verified["book_at"])
                 or not clock(verified["observed_at"]) or clock(verified["observed_at"]) > clock(record["observed_at"])):
             return None, "reloj del libro incompatible con el recibo"
+        # Retained PPI books are historical evidence only.  Require all three
+        # clocks to precede the canonical ART cutover, not the query's clock:
+        # historical positions remain auditable after cutover, but no late
+        # receipt or re-timed snapshot can populate a current executable mark.
+        from rc6_operational_market_profile import current_source_scope
+        archival_clocks = (clock(verified["book_at"]), clock(verified["observed_at"]),
+                           clock(record["observed_at"]))
+        if any(at is None or current_source_scope(at) for at in archival_clocks):
+            return None, "recibo PPI fuera del período histórico autorizado"
         return "PPI", None
     except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError, RecursionError):
         return None, "recibo histórico inválido o contrato distinto"
@@ -731,6 +740,7 @@ def _close_analysis(row, fills):
 def book_window(store, row, side, as_of, budget, deadline):
     """Measure valid, unique source books across the position's own holding window."""
     from rc6_trader_dashboard.primitives import UNKNOWN
+    from rc6_operational_market_profile import current_source_scope
     identity_fields = identity(row)
     opening = clock(row.get("opened_at"))
     result = {"mfe": "NO_MEDIDO", "mae": "NO_MEDIDO", "executable_mark": UNKNOWN}
@@ -785,10 +795,10 @@ def book_window(store, row, side, as_of, budget, deadline):
                     previous, sources = versions[values]
                     if source in sources:
                         repeated += 1
-                    sources.add(source)
+                    sources[source] = min(sources.get(source, read_at), read_at)
                     versions[values] = (min(previous, read_at), sources)
                 else:
-                    versions[values] = (read_at, {source})
+                    versions[values] = (read_at, {source: read_at})
     except sqlite3.Error:
         reason = ("Se agotó el tiempo de consulta antes de completar la trayectoria."
                   if time.monotonic() >= deadline else "SQLite no pudo completar la lectura de libros del período.")
@@ -820,8 +830,15 @@ def book_window(store, row, side, as_of, budget, deadline):
             rejected += 1
             continue
         evidence.append(PriceObservation(contract,arrival.isoformat(),price,kind,source,event.isoformat()))
-        if event == max_event and (as_of-event).total_seconds() <= budget:
-            current = (event, arrival, price, depth)
+        # A pre-cutover archival book still measures the holding trajectory,
+        # but cannot provide a current executable mark after IOL took over.
+        # The trajectory retains the earliest proven receipt; a current mark
+        # must instead retain the IOL receipt even for identical cross-source
+        # events, never borrow the earlier archival receipt clock.
+        current_arrival = sources.get("IOL_REST") if current_source_scope(as_of) else arrival
+        if (event == max_event and (as_of-event).total_seconds() <= budget
+                and current_arrival is not None):
+            current = (event, current_arrival, price, depth)
     if current:
         event, arrival, price, depth = current
         result.update(bid_depth=str(depth), executable_mark="Libro fresco con profundidad observada",
