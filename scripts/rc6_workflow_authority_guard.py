@@ -1642,7 +1642,7 @@ def _a14_route_transition(root, *, managed):
 
 MANAGED_INSPECT_AUTHORITY_SHA256="19945abb8f2c63abe49da001a51104f2f292720de27ef7f1e8721765480fa343"
 MANAGED_INSPECTOR_SHA256="26591a9fd1b86c8120223849f70b4c7235ba7778259968477fc27ce3a91f8ead"
-A14_ROUTE_TRANSITION_SHA256="89f9d34c664e3a5c051cdcc6f68292558337e983eb993b9666be0ff6a546d635"
+A14_ROUTE_TRANSITION_SHA256="96ce4500ea04563d6559371176ac6caf4de9c5a2937569f191329b5023660948"
 
 def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
     # Authenticate the entire successor and exact pinned source before any
@@ -1663,6 +1663,7 @@ def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
     try:
         historical = ancestor_boundary_v3_custody.verify_sources(
             root, manifest, yaml_load_bytes=_ancestor_boundary_v3_yaml_bytes,
+            expected_a14_module_sha256=A14_ROUTE_TRANSITION_SHA256,
             **_ancestor_boundary_v3_validation(managed=managed))
     except (ValueError, OSError, TypeError, KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_V3_CUSTODY_DENIED") from None

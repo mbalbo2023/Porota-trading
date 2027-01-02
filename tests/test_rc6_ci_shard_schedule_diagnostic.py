@@ -96,6 +96,10 @@ class TimingContractTest(unittest.TestCase):
         args = ["--source-engineering", "--source-sha", SHA, "--source-tree-sha", TREE,
                 "--repo", str(REPO), "--shards", "16", "--output-junit", "/not-written"]
         from scripts import rc6_dual_suite_plan as dual
+        from scripts import rc6_a14_prior_acquisition as acquisition
+        # Mocked runner only: exact committed sanitized certificate supplies
+        # the same historical-input validation, not a claim of hosted receipt.
+        args += ["--a14-prior-evidence", str(REPO/acquisition.CERT)]
         observed = []
         with patch.object(dual, "source_engineering_retired", return_value=[]), patch.object(runner, "run", run):
             for flag in ([], ["--schedule-diagnostic"]):

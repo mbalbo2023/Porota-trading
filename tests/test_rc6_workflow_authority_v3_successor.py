@@ -327,7 +327,9 @@ def test_managed_suspended_runtime_transition_is_mandatory(monkeypatch):
         custody = current[guard.ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION]
         ci_path = guard.ancestor_boundary_v3_custody.CI_WORKFLOW
         ci_raw = (ROOT / ci_path).read_bytes()
-        ci_pin = custody["current_source_sha256"][ci_path]
+        from scripts import rc6_a14_guard_transition as a14
+        a14_transition = guard._a14_route_transition(ROOT, managed=True)
+        ci_pin = a14.effective(custody["current_source_sha256"], a14_transition)[ci_path]
         assert hashlib.sha256(ci_raw).hexdigest() == ci_pin
         old_ci = selector.project_previous_ci_bytes(ci_raw)
         selector.verify_ci_extension(guard._ancestor_boundary_v3_yaml_bytes(old_ci),
@@ -337,6 +339,7 @@ def test_managed_suspended_runtime_transition_is_mandatory(monkeypatch):
         context = dict(v3_ci_projection=(old_ci, ci_pin),
                        v3_scope_test_transition=transition(guard.ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST),
                        v3_plan_transition=transition(guard.ancestor_boundary_v3_custody.DUAL_PLAN),
+                       a14_transition=a14_transition,
                        host_transition=guard.p1_b4_source_transition.observe(
                            ROOT, managed=True, has_v3=has_v3,
                            expected_digest=guard.P1_B4_SOURCE_TRANSITION_SHA256))

@@ -901,13 +901,10 @@
       "id": "ARCH-SCC-003",
       "reason": "Pre-existing possible-import SCC in pinned candidate. Explicit debt, not permission for any new cyclic edge.",
       "members": [
-        "bb_runtime_status.py",
         "c_ppi_client.py",
         "x_ppi_websocket.py"
       ],
       "edges": [
-        ["bb_runtime_status.py", "c_ppi_client.py"],
-        ["c_ppi_client.py", "bb_runtime_status.py"],
         ["c_ppi_client.py", "x_ppi_websocket.py"],
         ["x_ppi_websocket.py", "c_ppi_client.py"]
       ]

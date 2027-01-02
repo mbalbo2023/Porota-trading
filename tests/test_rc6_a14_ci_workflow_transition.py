@@ -73,6 +73,35 @@ class ExactExistingCI(unittest.TestCase):
             if defect=="workflow":changed["on"]={}
             with self.subTest(defect=defect),self.assertRaises(t.Hold):t.project_semantic(changed)
 
+    def test_only_a14_exact_current_suite_gets_bounded_longer_timeout(self):
+        from unittest.mock import patch
+        from scripts import rc6_main_ci_scope as scope
+        node = "tests/test_rc6_a14_ci_workflow_transition.py::ExactExistingCI::test_only_a14_exact_current_suite_gets_bounded_longer_timeout"
+        with patch.object(scope, "_git_output", side_effect=["1"*40, "2"*40]), \
+             patch.object(scope.subprocess, "run", side_effect=subprocess.TimeoutExpired("pytest", 1)) as run:
+            for options, expected in (({},120), ({"isolated":True},120),
+                                      ({"isolated":True,"exact_nodes":[node]},300)):
+                with self.subTest(options=options), self.assertRaisesRegex(scope.ScopeError,"CI_CONTROL_TESTS_TIMEOUT"):
+                    scope._run_control_suite(ROOT,[node],**options)
+                self.assertEqual(run.call_args.kwargs["timeout"],expected)
+            with self.assertRaisesRegex(scope.ScopeError,"CI_CONTROL_A14_CURRENT_SCOPE"):
+                scope._run_control_suite(ROOT,[node],exact_nodes=[node])
+            self.assertEqual(run.call_count,3)
+
+    def test_v3_transition_requires_exact_externally_sealed_module_digest(self):
+        import json
+        from scripts import rc6_ancestor_boundary_catalog_custody_v3 as custody
+        from scripts import rc6_ancestor_boundary_contract_v3 as actor
+        manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes())
+        opts=g._ancestor_boundary_v3_validation(managed=True)
+        for pin in (None,"f"*64):
+            with self.subTest(pin=pin),self.assertRaises(ValueError):
+                custody.verify_sources(ROOT,manifest,yaml_load_bytes=g._ancestor_boundary_v3_yaml_bytes,
+                                       expected_a14_module_sha256=pin,**opts)
+        previous=custody.verify_sources(ROOT,manifest,yaml_load_bytes=g._ancestor_boundary_v3_yaml_bytes,
+                                        expected_a14_module_sha256=g.A14_ROUTE_TRANSITION_SHA256,**opts)
+        self.assertEqual(actor.digest_row(previous),actor.BASE_MANIFEST_CANONICAL_SHA)
+
     def test_effective_pins_only_exact_current_sources(self):
         from scripts import rc6_a14_guard_transition as a
         binding=g._a14_route_transition(ROOT,managed=True)

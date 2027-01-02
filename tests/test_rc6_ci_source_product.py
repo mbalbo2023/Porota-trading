@@ -320,15 +320,30 @@ def _native_source_diagnostic():
     return repo, tree, error, base
 
 
+def _unit_a14_certificate(repo, directory):
+    # Private copy of exact committed sanitized projection for mocked child
+    # only; this fixture does not replace independently authenticated CI.
+    from scripts import rc6_a14_prior_acquisition as acquisition
+    path = directory/"unit-a14-prior.json"
+    path.write_bytes((repo/acquisition.CERT).read_bytes())
+    return path
+
+
 def test_source_cli_and_wrapper_preserve_static_typed_red_without_raw_output(tmp_path, monkeypatch, capsys):
     import json
     repo, tree, error, base = _native_source_diagnostic()
+    certificate = _unit_a14_certificate(repo,tmp_path.parent)
     monkeypatch.setattr(guard.dual, "source_engineering_retired", lambda _: [])
     def red(*args, **kwargs):
         raise error
     monkeypatch.setattr(guard.parallel, "run", red)
     argv = ["--source-engineering", "--source-sha", SHA, "--source-tree-sha", tree,
             "--repo", str(repo), "--shards", "16", "--output-junit", str(tmp_path / "unused.xml")]
+    # Missing history remains fail-closed, even in the absence of real child.
+    assert guard.parallel.main(argv) == 2
+    missing = capsys.readouterr()
+    assert "SHARD_PYTEST_NONZERO" not in missing.err
+    argv += ["--a14-prior-evidence",str(certificate)]
     assert guard.parallel.main(argv) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -343,7 +358,7 @@ def test_source_cli_and_wrapper_preserve_static_typed_red_without_raw_output(tmp
     monkeypatch.setattr(guard, "quiet", lambda *args, **kwargs: SimpleNamespace(
         returncode=2, stdout="", stderr=captured.err))
     with pytest.raises(guard.SourceProductRed, match="SOURCE_PRODUCT_RUNNER_RED"):
-        guard.run(repo, SHA, tree)
+        guard.run(repo, SHA, tree,a14_archive=certificate)
     wrapper = capsys.readouterr()
     assert wrapper.out == ""
     assert guard.parallel.parse_source_red_diagnostic(wrapper.err, repo, SHA, tree) == value
@@ -366,6 +381,7 @@ def test_source_cli_and_wrapper_preserve_static_typed_red_without_raw_output(tmp
 def test_malformed_child_diagnostics_rejected_not_echoed(tmp_path, monkeypatch, capsys, mutation):
     import json
     repo, tree, error, _ = _native_source_diagnostic()
+    certificate = _unit_a14_certificate(repo,tmp_path.parent)
     value = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
     mutation(value)
     stderr = guard.parallel.SOURCE_RED_PREFIX + json.dumps(value)
@@ -373,7 +389,7 @@ def test_malformed_child_diagnostics_rejected_not_echoed(tmp_path, monkeypatch, 
     monkeypatch.setattr(guard, "quiet", lambda *args, **kwargs: SimpleNamespace(
         returncode=2, stdout="", stderr=stderr))
     with pytest.raises(guard.SourceProductRed, match="SOURCE_PRODUCT_RUNNER_RED"):
-        guard.run(repo, SHA, tree)
+        guard.run(repo, SHA, tree,a14_archive=certificate)
     assert capsys.readouterr().err == ""
     assert list(tmp_path.iterdir()) == []
 

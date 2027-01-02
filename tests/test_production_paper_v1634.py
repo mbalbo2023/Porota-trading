@@ -522,13 +522,11 @@ def test_actualizacion_fallida_preserva_catalogo_fresco_y_no_inventa_disponibili
     assert after == before
 
 
-def test_cotizacion_mep_del_catalogo_no_gasta_ars_ni_usd_generico(tmp_path, real_catalog, monkeypatch):
-    store = PaperStore(str(tmp_path / "paper.db"))
+def _mep_archived_catalog_quote(real_catalog, monkeypatch, fixed_now):
     raw = next(r for r in real_catalog if r["ticker"] == "AAPLD")
     # US/BYMA normal session, independent of the CI runner's clock.
     # Preserve the real catalog policy, freshness and final engine admission.
     from am_us_equity_calendar_rc6 import cedear_opening_gate
-    fixed_now = datetime.fromisoformat("2026-12-30T15:00:00-03:00")
     assert cedear_opening_gate("CEDEARS", fixed_now)[0]
     real_terms = catalog.quote_terms
     real_block = catalog.rc6_underlying_opening_block
@@ -550,9 +548,20 @@ def test_cotizacion_mep_del_catalogo_no_gasta_ars_ni_usd_generico(tmp_path, real
     source_at = observer.now_iso()
     q = observer.normalize_quote("AAPLD", "CEDEARS", "INMEDIATA", {"price": 100, "date": source_at},
                                  {"bid": 99, "ask": 100, "bidsize": 10000, "asksize": 10000, "date": source_at}, metadata=metadata)
-    broker = PaperBroker(store, initial_cash="1000000", initial_cash_usd="10000")
     assert q.currency == "USD_MEP" and q.contract.currency == "USD_MEP"
     assert q.observed_at == q.book_at == q.trade_at == observed_at
+    return q
+
+
+def test_cotizacion_mep_del_catalogo_no_gasta_ars_ni_usd_generico(tmp_path, real_catalog, monkeypatch):
+    # Historical replay only: the positive synthetic PPI ledger scenario must
+    # remain on the PPI side of the explicit IOL-only cutover (26 Dec ART).
+    from rc6_operational_market_profile import current_source_scope
+    fixed_now = datetime.fromisoformat("2026-12-23T15:00:00-03:00")
+    assert not current_source_scope(fixed_now)
+    q = _mep_archived_catalog_quote(real_catalog, monkeypatch, fixed_now)
+    store = PaperStore(str(tmp_path / "paper.db"))
+    broker = PaperBroker(store, initial_cash="1000000", initial_cash_usd="10000")
     assert not q.opening_block_reason
     assert broker._open(q, D("0.8"), {})[0] is False
     assert broker._cash(currency="USD", as_of=q.observed_at) == 10000
@@ -579,6 +588,30 @@ def test_cotizacion_mep_del_catalogo_no_gasta_ars_ni_usd_generico(tmp_path, real
     values = funded.mark_equity({}, as_of=closing.observed_at)
     assert values["ARS"]["realized_pnl"] == 0
     assert values["USD_MEP"]["realized_pnl"] == D(closed["net_pnl"])
+
+
+
+def test_cotizacion_mep_archivada_post_cutover_no_tiene_autoridad_de_apertura(tmp_path, real_catalog, monkeypatch):
+    # The same exact archived identity retains its denomination but cannot
+    # acquire live IOL opening authority, even with cash to buy it.
+    from rc6_operational_market_profile import current_source_scope
+    fixed_now = datetime.fromisoformat("2026-12-30T15:00:00-03:00")
+    assert current_source_scope(fixed_now)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    q = _mep_archived_catalog_quote(real_catalog, monkeypatch, fixed_now)
+    assert q.opening_block_reason == "IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED"
+    assert q.metadata_source is None
+    store = PaperStore(str(tmp_path / "funded-current-mep.db"))
+    funded = PaperBroker(store, initial_cash="1000000", initial_cash_usd="10000",
+                         initial_cash_by_currency={"USD_MEP": "10000"}, daily_loss_pct="100")
+    currencies = ("ARS", "USD", "USD_MEP", "USD_CCL")
+    before = {c: funded._cash(currency=c, as_of=q.observed_at) for c in currencies}
+    assert before == {"ARS": 1000000, "USD": 10000, "USD_MEP": 10000, "USD_CCL": 0}
+    opened, reason, _ = funded._open(q, D("0.8"), {})
+    assert not opened
+    assert reason == q.opening_block_reason
+    assert not store.open_positions()
+    assert {c: funded._cash(currency=c, as_of=q.observed_at) for c in currencies} == before
 
 
 def test_senal_no_mezcla_moneda_ni_mercado(tmp_path):

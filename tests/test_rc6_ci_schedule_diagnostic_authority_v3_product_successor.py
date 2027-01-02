@@ -1,7 +1,7 @@
 """Additive current V3 successor tests. Historical original remains sealed.
 Derived reviewed assertions; V3 source authenticates all historical projections.
 """
-from rc6_v3_current_product_fixture import current_prior, current_plan_transition
+from rc6_v3_current_product_fixture import current_prior, current_plan_transition, current_a14_transition
 
 from copy import deepcopy
 
@@ -36,7 +36,8 @@ class ScheduleAuthorityTest(unittest.TestCase):
     def effective(self, manifest=None, prior=None, managed=True):
         return guard._managed_schedule_diagnostic_effective_pins(
             ROOT, self.manifest if manifest is None else manifest,
-            self.prior if prior is None else prior, managed=managed, v3_plan_transition=current_plan_transition())
+            self.prior if prior is None else prior, managed=managed, v3_plan_transition=current_plan_transition(),
+            a14_transition=current_a14_transition())
 
     def assert_structural_red(self, modify):
         manifest = deepcopy(self.manifest)

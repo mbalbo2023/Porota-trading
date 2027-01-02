@@ -6,12 +6,9 @@ computed from untrusted input as approval. No host or dispatch authority.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
 import hashlib
 import json
-import os
 from pathlib import Path
-import stat
 
 from scripts import rc6_ancestor_boundary_contract_v3 as actor
 
@@ -35,19 +32,11 @@ CI_WORKFLOW = ".github/workflows/ci.yml"
 CI_PREVIOUS_RAW_SHA = "8176feff02f4c85076c384b8b42b093d06a69155644cfbcf952c674f30e807f2"
 # The historical measurement test source pin remains immutable; V3
 # explicitly transitions only this current test to the additive CI graph.
-CURRENT_SCOPE_TEST="tests/test_rc6_main_ci_scope.py"
-CURRENT_SCOPE_TEST_PRIOR_SHA="62b3a9ab64280b800859631169fe79acb6994343a68199594e7458bb670b7517"
-CURRENT_SCOPE_TEST_PRIOR_ROW="source_hold_hosted_toolchain_measurement_revision_20261227"
-DUAL_PLAN="ops/policy/rc6-dual-suite-plan-v1.json"
-DUAL_PLAN_PRIOR_SHA="5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf"
-DUAL_PLAN_CURRENT_SHA="8a8d02d938ef5f7a386a59ea9cdf2748c4f2ef945e0f3fc515f1ea28a3deaa51"
-_DUAL_PLAN_PRIOR_SCOPE_ROW={
-    "classification":"CONTROL_ONLY_SOURCE_BOUND","declared_selector_count":60,
-    "declared_selector_sha256":"420220d7288f6be95f07c36137a177b34aa062da5827280501fa7ee8647e97f0",
-    "historical_exact_nodes":[],"path":CURRENT_SCOPE_TEST,
-    "source_blob":"15bf8bf6180930f13ef3b6d5474dab98d11bc0f8",
-    "source_sha256":CURRENT_SCOPE_TEST_PRIOR_SHA,"whole_historical":False,
-}
+from scripts.rc6_ancestor_boundary_source_primitives_v3 import (
+    CURRENT_SCOPE_TEST, CURRENT_SCOPE_TEST_PRIOR_SHA, CURRENT_SCOPE_TEST_PRIOR_ROW,
+    DUAL_PLAN, DUAL_PLAN_PRIOR_SHA, DUAL_PLAN_CURRENT_SHA, _DUAL_PLAN_PRIOR_SCOPE_ROW,
+    MAX_SOURCE_BYTES, _source_bytes,
+)
 
 NEW_PINS = frozenset({MODULE, "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py", SELECTOR_MODULE, SELECTOR_TEST, DECLARATION_MODULE, REST_CONSUMER_MODULE}) | DIAGNOSTIC_MODULES
 FALSE_FIELDS = actor.FALSE_FIELDS
@@ -57,7 +46,6 @@ hex_digest = actor.hex_digest
 # No migration of any immutable V2 legacy fixture. The only reviewed
 # current test transition is the source-only topology test outside that set.
 TRANSITION = frozenset({CI_WORKFLOW,CURRENT_SCOPE_TEST,DUAL_PLAN})
-MAX_SOURCE_BYTES = 2 * 1024 * 1024
 CURRENT_V3_TEST_PATHS = frozenset(p for p in (actor.NEW_PATHS | NEW_PINS) if p.startswith("tests/"))
 # Exact V2 fixture files whose old catalog/manifest assertions must still
 # execute at the immutable V2 SHA, not against an altered 53-row fixture.
@@ -184,54 +172,7 @@ def validate(manifest, **verification):
     return validate_row(manifest, **verification)[3]
 
 
-def _stamp(s):
-    return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
-
-def _source_bytes(root, path, allowed):
-    # Descriptor-relative, exact caller-owned source paths only. O_NONBLOCK
-    # before fstat avoids FIFO blocking. All FDs closed independently on fault.
-    need(type(path) is str and path in allowed and all(p not in ("", ".", "..") for p in path.split("/")), "PATH")
-    root = Path(root).absolute()
-    need(not any(p.is_symlink() for p in (root, *root.parents)), "ROOT")
-    dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-    try:
-        with ExitStack() as stack:
-            current = os.open(root, dirs)
-            stack.callback(os.close, current)
-            root_fd = current
-            root_pin = _stamp(os.fstat(root_fd))
-            need(root_pin == _stamp(root.lstat()), "ROOT_ALIAS")
-            ancestry = []
-            parts = path.split("/")
-            for part in parts[:-1]:
-                parent = current
-                current = os.open(part, dirs, dir_fd=parent)
-                stack.callback(os.close, current)
-                before = _stamp(os.fstat(current))
-                need(before == _stamp(os.stat(part, dir_fd=parent, follow_symlinks=False)), "PATH_ALIAS")
-                ancestry.append((parent, part, current, before))
-            leaf = os.open(parts[-1], flags, dir_fd=current)
-            stack.callback(os.close, leaf)
-            st = os.fstat(leaf)
-            before = _stamp(st)
-            need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 < st.st_size <= MAX_SOURCE_BYTES and
-                 before == _stamp(os.stat(parts[-1], dir_fd=current, follow_symlinks=False)), "SOURCE")
-            raw = bytearray()
-            while len(raw) <= MAX_SOURCE_BYTES:
-                chunk = os.read(leaf, min(8192, MAX_SOURCE_BYTES+1-len(raw)))
-                if not chunk:
-                    break
-                raw.extend(chunk)
-            need(len(raw) == st.st_size and before == _stamp(os.fstat(leaf)) ==
-                 _stamp(os.stat(parts[-1], dir_fd=current, follow_symlinks=False)), "SOURCE_DRIFT")
-            for parent, part, fd, pin in ancestry:
-                need(pin == _stamp(os.fstat(fd)) == _stamp(os.stat(part, dir_fd=parent, follow_symlinks=False)), "PATH_ALIAS")
-            need(root_pin == _stamp(os.fstat(root_fd)) == _stamp(root.lstat()), "ROOT_DRIFT")
-            return bytes(raw)
-    except OSError:
-        raise Hold("ANCESTOR_BOUNDARY_V3_CATALOG_SOURCE_IO") from None
 
 
 def project_previous_dual_plan(raw, current_test):
@@ -272,15 +213,21 @@ def effective_dual_plan_pins(pins, transition=None):
     return {**pins,DUAL_PLAN:DUAL_PLAN_CURRENT_SHA}
 
 
-def verify_sources(root, manifest, *, yaml_load_bytes, **verification):
+def verify_sources(root, manifest, *, yaml_load_bytes, expected_a14_module_sha256=None, **verification):
     row, actor_row, _, historical = validate_row(manifest, **verification)
     pins = {**legacy_fixture_pins(historical), **historical[actor.PREVIOUS_REVISION]["new_files_sha256"], **actor.HISTORICAL_SOURCE_PINS,
             **actor_row["new_files_sha256"], **row["new_files_sha256"], **row["current_source_sha256"],
             **row["selector_scope"]["selector_identity_source_sha256"]}
     from scripts import rc6_a14_guard_transition as a14
-    if (Path(root)/a14.MARKER).exists() or (Path(root)/a14.MARKER).is_symlink():
-        from scripts import rc6_workflow_authority_guard as guard
-        pins=a14.effective(pins,guard._a14_route_transition(root,managed=verification["managed_stage"]))
+    a14_present=(Path(root)/a14.MARKER).exists() or (Path(root)/a14.MARKER).is_symlink()
+    if a14_present:
+        # Caller supplies the independently sealed digest, never an arbitrary
+        # callback or a source-derived approval. Observe the actual exact bytes.
+        need(hex_digest(expected_a14_module_sha256),"A14_MODULE_PIN_REQUIRED")
+        transition=a14.observe(root,managed=verification["managed_stage"],
+                               expected_module_sha256=expected_a14_module_sha256)
+        need(transition is not None,"A14_TRANSITION_REQUIRED")
+        pins=a14.effective(pins,transition)
     allowed = frozenset(pins)
     workflow_raw = None
     ci_raw = None
@@ -297,7 +244,7 @@ def verify_sources(root, manifest, *, yaml_load_bytes, **verification):
             plan_raw = raw
         if path == CURRENT_SCOPE_TEST:
             test_raw = raw
-    if hashlib.sha256(plan_raw).hexdigest()==a14.COMBINED_PLAN_SHA:
+    if a14_present:
         plan_raw=a14.project_v3_plan(plan_raw)
     project_previous_dual_plan(plan_raw,test_raw)
     # Parse exact pinned bytes, never reopen a potentially changed path.

@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def _authenticated():
     m=json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes())
     opts=G._ancestor_boundary_v3_validation(managed=True)
-    prior=C.verify_sources(ROOT,m,yaml_load_bytes=G._ancestor_boundary_v3_yaml_bytes,**opts)
+    prior=C.verify_sources(ROOT,m,yaml_load_bytes=G._ancestor_boundary_v3_yaml_bytes,
+                           expected_a14_module_sha256=G.A14_ROUTE_TRANSITION_SHA256,**opts)
     assert A.digest_row(prior)==A.BASE_MANIFEST_CANONICAL_SHA
     row=m[C.REVISION]
     transition=(row["prior_source_sha256"][C.DUAL_PLAN],row["current_source_sha256"][C.DUAL_PLAN])

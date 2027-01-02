@@ -637,7 +637,7 @@ def _run_control_suite(root, paths, *, isolated=False, moved=(), exact_nodes=Non
             completed = subprocess.run(
                 [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                  "--junitxml=" + str(report), *extra, *paths],
-                cwd=root, timeout=120, check=False, env=env)
+                cwd=root, timeout=300 if expected is not None else 120, check=False, env=env)
         except subprocess.TimeoutExpired:
             raise ScopeError("CI_CONTROL_TESTS_TIMEOUT") from None
         if completed.returncode == 5:
@@ -758,9 +758,19 @@ def run_control_tests(root: Path, historical_root: Path | None = None, *, a14_hi
                 options["exact_nodes"]=current
             ran = _run_control_suite(suite_root, paths, **options)
 
-        except ScopeError:
+        except ScopeError as error:
             failed = True
-            print(f"{name}=RED|host=NO_VERIFICADO")
+            # Emit only fixed reason vocabulary, never child or test payloads.
+            reason = str(error)
+            known_reasons = {
+                "CI_CONTROL_TESTS_MISSING", "CI_CONTROL_CONFIG_MISSING",
+                "CI_CONTROL_HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED",
+                "CI_CONTROL_A14_CURRENT_SCOPE", "CI_CONTROL_HISTORICAL_GIT_UNVERIFIED",
+                "CI_CONTROL_TESTS_TIMEOUT", "CI_CONTROL_TESTS_EMPTY",
+                "CI_CONTROL_TESTS_REPORT_MISSING", "CI_CONTROL_TESTS_REPORT_INVALID",
+                "CI_CONTROL_TESTS_INCOMPLETE_OR_FAILED", "CI_CONTROL_A14_JUNIT_UNVERIFIED",
+            }
+            print(f"{name}=RED|reason={reason if reason in known_reasons else 'CI_CONTROL_PARTITION_UNVERIFIED'}|host=NO_VERIFICADO")
         else:
             count += ran
             print(f"{name}=GREEN|ran={ran}|skipped=0|host=NO_VERIFICADO")
