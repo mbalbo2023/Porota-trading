@@ -165,6 +165,30 @@ def _legacy_fixtures(repo_root: Path, *, required: bool) -> dict[str, dict]:
     return fixtures
 
 
+# Independently pinned, single source-only migration of the existing R334
+# fixture. The existing policy and historical exception bytes remain exact.
+# The long raw test payload is unchanged; only its pytest display ID differs.
+_R334_FIXTURE_PATH = "tests/test_rc6_r334_root_env_genesis.py"
+_R334_FIXTURE_PRE = "5bdb3a6b6435d2ab73f420eaa5f87a2a01697ee9fb8824022d70bcdae27f0f5c"
+_R334_FIXTURE_POST = "6171a5b900d1f42aae7742b847aa8c586df31e0352ff6f60d71313c0a0ad5e98"
+_R334_PARAM_PRE = b" b'x' * 65537,"
+_R334_PARAM_POST = b" pytest.param(b'x' * 65537, id='oversized-source-65537-bytes'),"
+
+
+def _fixture_bytes_match(rel: str, raw: bytes, reviewed_sha256: str) -> bool:
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest == reviewed_sha256:
+        return True
+    # No generic successor list, digest supplied by source, or credential
+    # exception. Accept precisely the independently pinned postimage, with
+    # exactly one literal replacement recovering the old immutable hash.
+    if (rel != _R334_FIXTURE_PATH or reviewed_sha256 != _R334_FIXTURE_PRE
+            or digest != _R334_FIXTURE_POST or raw.count(_R334_PARAM_POST) != 1):
+        return False
+    original = raw.replace(_R334_PARAM_POST, _R334_PARAM_PRE, 1)
+    return hashlib.sha256(original).hexdigest() == reviewed_sha256
+
+
 def scan_repository(repo_root: Path, paths: list[str] | None = None) -> dict:
     findings: list[dict[str, object]] = []
     exempted = 0
@@ -213,9 +237,10 @@ def scan_repository(repo_root: Path, paths: list[str] | None = None) -> dict:
         scanned += 1
         detected = scan_text(rel, text)
         if fixture is not None:
-            if hashlib.sha256(raw).hexdigest() != fixture["sha256"]:
+            if not _fixture_bytes_match(rel, raw, fixture["sha256"]):
                 findings.append(_policy_finding(rel, "LEGACY_FIXTURE_CONTENT_DRIFT"))
-                # A single changed byte revokes every exception in this file.
+                # Every byte outside the one exact reviewed migration revokes
+                # all exceptions in this file.
             else:
                 expected = Counter(_finding_key(f) for f in fixture["findings"])
                 observed = Counter(_finding_key(f) for f in detected)
