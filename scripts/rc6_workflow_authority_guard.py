@@ -1676,9 +1676,9 @@ def _a14_route_transition(root, *, managed):
     except (ValueError,OSError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_A14_EXACT_SOURCE_TRANSITION_DENIED") from None
 
-MANAGED_INSPECT_AUTHORITY_SHA256="3a8d4d64b7c99128076f5817d8a0dc98bb8d1c3e42fde9f8caf07747a2d82771"
+MANAGED_INSPECT_AUTHORITY_SHA256="0b6f5274ea372d700d876f5f690e9d392a18201c2a93277877ef0ef85e65aa8d"
 MANAGED_INSPECTOR_SHA256="26591a9fd1b86c8120223849f70b4c7235ba7778259968477fc27ce3a91f8ead"
-A14_ROUTE_TRANSITION_SHA256="673c32d1324719b89ea734f43f7fa0aa7348112c23992a77fc7906c455c89e80"
+A14_ROUTE_TRANSITION_SHA256="ba07824e9cc50506fbcaa2fa3c62c2e01acb8bec417c80128cdf6dd39e16d8c9"
 
 def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
     # Authenticate the entire successor and exact pinned source before any

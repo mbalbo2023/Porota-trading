@@ -17,7 +17,62 @@ MODULE="scripts/rc6_managed_inspect_authority.py"
 REGRESSION="tests/test_rc6_managed_inspect_authority.py"
 WORKFLOW_PREVIOUS_SHA256="eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d"
 WORKFLOW_INSPECT_ONLY_SHA256="1a002542a18a33ad6b06a3403cd2db961bcd8a68d2c5c1bd5eca872a46b4512f"
-WORKFLOW_CURRENT_SHA256="0dc5d767ec363c26e3c19ca4af7167f266fb57ef84a8f585fb47251499653325"
+WORKFLOW_AAH_PREVIOUS_SHA256="0dc5d767ec363c26e3c19ca4af7167f266fb57ef84a8f585fb47251499653325"
+WORKFLOW_CURRENT_SHA256="3be4ed613594a529de7d40d8a946c6da644d48d9bab42dada1fc2985ee599ee2"
+ACCOUNT_STAGE_PINS={'scripts/rc6_account_stage_remote_envelope.py': '163d79c9d4a2be4fccca1f7282552b98ab282c4b26afa319e099c650cc994ffb',
+ 'scripts/rc6_account_stage_runner.py': '4d58dfd168e08c0acc4107fe54953fd38c79d0e62c2a60628e7b79d3f0b2884d',
+ 'scripts/rc6_account_stage_transport.py': '5eb898eeb260d0c587897740ae73b096be7da03e319224ee3ef36fc6e7adfa1e',
+ 'scripts/rc6_droplet_identity_guard.py': 'b5be41ce88e21f9b11c2d130385a148159c90609ca8a58dd71b320926bfa0ccc',
+ 'scripts/rc6_managed_account_stage_metadata.py': '7e4ddc14249389884df93f7ca62603e46d8ebcbc5e7cd5016e240954e8d15830',
+ 'tests/test_rc6_account_stage_main_transition.py': 'f2e341b5832587763aa2ebd6169af51d48968c2d18708e49aa2f91a96c74ea32',
+ 'tests/test_rc6_account_stage_transport.py': 'a3b2ef7b9a2fe8ef4870e602f9b767d6111688c9372b306f07c40c33143a987e',
+ 'tests/test_rc6_managed_account_stage_metadata.py': '23174d3187f57f0582175c35f62af635c653489fd40b045eb7e31473bd4803bb'}
+MAIN_MAINTENANCE_FIXTURE="tests/fixtures/rc6_main_account_stage_bootstrap_postimages_20270102.json"
+MAIN_MAINTENANCE_FIXTURE_SHA256="098f4fdcc03ce88b9f411822c104194f8113692aadfa2f2939a1f1eca1c7ae4f"
+MAIN_MAINTENANCE_SCOPE=('.github/workflows/porota-rootless-host-production.yml',
+ 'scripts/rc6_account_stage_remote_envelope.py',
+ 'scripts/rc6_account_stage_runner.py',
+ 'scripts/rc6_account_stage_transport.py',
+ 'scripts/rc6_managed_account_stage_metadata.py',
+ 'scripts/rc6_root_storage_bootstrap_authority.py',
+ 'scripts/rc6_workflow_authority_guard.py',
+ 'tests/test_rc6_account_stage_main_transition.py',
+ 'tests/test_rc6_account_stage_transport.py',
+ 'tests/test_rc6_managed_account_stage_metadata.py')
+MAIN_MAINTENANCE_BOOTSTRAP_SHA256="76f74c8d075482649cd5d5fbaa80fbcb4042e1808ffdd411eab10a53c80d8307"
+EXPECTED_ACCOUNT_STAGE_JOB={'environment': 'production',
+ 'if': "${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == "
+       "'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor "
+       "== 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && "
+       "github.run_attempt == 1 && inputs.operation == 'inspect-account-stage-metadata' }}",
+ 'runs-on': 'ubuntu-24.04',
+ 'steps': [{'name': 'Checkout exact inspected source',
+            'timeout-minutes': 2,
+            'uses': 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683',
+            'with': {'fetch-depth': 1, 'persist-credentials': False, 'ref': '${{ github.sha }}'}},
+           {'name': 'Verify exact account diagnostic source before host credentials',
+            'run': 'set -Eeuo pipefail\n'
+                   'test "$RUNNER_ENVIRONMENT" = github-hosted\n'
+                   'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"\n'
+                   'python3 -B -m scripts.rc6_managed_inspect_authority --verify-diagnostic\n',
+            'shell': 'bash'},
+           {'env': {'DO_HOST': '${{ secrets.RC6_PRODUCTION_HOST }}',
+                    'DO_KNOWN_HOSTS': '${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}',
+                    'DO_SSH_KEY': '${{ secrets.RC6_PRODUCTION_SSH_KEY }}',
+                    'DO_USER': '${{ secrets.RC6_PRODUCTION_USER }}',
+                    'RC6_EXPECTED_DO_ID': '${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}',
+                    'RC6_EXPECTED_DO_REGION': '${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}'},
+            'name': 'Observe account stage metadata without sudo or mutation',
+            'run': 'set -Eeuo pipefail\npython3 -B -m scripts.rc6_account_stage_runner\n',
+            'shell': 'bash'},
+           {'if': 'always()',
+            'name': 'Preserve sanitized bounded account-stage receipt',
+            'uses': 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02',
+            'with': {'if-no-files-found': 'error',
+                     'name': 'porota-account-stage-metadata-${{ github.run_id }}-${{ github.run_attempt }}',
+                     'path': '${{ runner.temp }}/account-stage-metadata.json',
+                     'retention-days': 30}}],
+ 'timeout-minutes': 5}
 ROOT_AUDIT="scripts/rc6_managed_root_disk_audit.py"
 ROOT_AUDIT_SHA256="bfaffed624a3887aa7b9771cf5c5e1395dd2007bc88792cfd7ad745c1ec3acf1"
 ROOT_AUDIT_SIZE=50023
@@ -53,10 +108,26 @@ def root_storage_successor():
     d["jobs"]["root-storage"]=job
     return d
 
+def project_account_stage_previous(raw):
+    need(type(raw) is bytes and sha(raw)==WORKFLOW_CURRENT_SHA256,"ACCOUNT_STAGE_CURRENT_WORKFLOW")
+    marker=b"\n  account-stage-metadata:\n"
+    need(raw.count(marker)==1,"ACCOUNT_STAGE_BOUNDARY")
+    prior=raw.split(marker,1)[0]
+    for current,old in (
+      (b"options: [inspect, inspect-root-storage, inspect-account-stage-metadata]",b"options: [inspect, inspect-root-storage]"),
+      (b"${{ (inputs.operation == 'inspect-root-storage' || inputs.operation == 'inspect-account-stage-metadata') && 'rc6-unified-paper-deploy' || format('porota-inspect-{0}', github.run_id) }}",
+       b"${{ inputs.operation == 'inspect-root-storage' && 'rc6-unified-paper-deploy' || format('porota-inspect-{0}', github.run_id) }}"),
+    ):
+        need(prior.count(current)==1,"ACCOUNT_STAGE_HEADER")
+        prior=prior.replace(current,old,1)
+    need(sha(prior)==WORKFLOW_AAH_PREVIOUS_SHA256,"ACCOUNT_STAGE_PREVIOUS")
+    return prior
+
 def project_inspect_workflow_bytes(raw):
+    raw=project_account_stage_previous(raw)
     # Raw successor seal plus exact inverse of only three reviewed header
     # changes and one trailing job. Prior inspect and older held SHA remain.
-    need(type(raw) is bytes and sha(raw)==WORKFLOW_CURRENT_SHA256,"WORKFLOW_CURRENT")
+    need(type(raw) is bytes and sha(raw)==WORKFLOW_AAH_PREVIOUS_SHA256,"WORKFLOW_CURRENT")
     boundary=b"\n  root-storage:\n"
     need(raw.count(boundary)==1,"ROOT_STORAGE_BOUNDARY")
     predecessor=raw.split(boundary,1)[0]
@@ -71,7 +142,19 @@ def project_inspect_workflow_bytes(raw):
     return predecessor
 
 
+def account_stage_successor():
+    doc=root_storage_successor()
+    doc["on"]["workflow_dispatch"]["inputs"]["operation"]["options"].append("inspect-account-stage-metadata")
+    doc["concurrency"]["group"]="${{ (inputs.operation == 'inspect-root-storage' || inputs.operation == 'inspect-account-stage-metadata') && 'rc6-unified-paper-deploy' || format('porota-inspect-{0}', github.run_id) }}"
+    doc["jobs"]["account-stage-metadata"]=deepcopy(EXPECTED_ACCOUNT_STAGE_JOB)
+    return doc
+
 def project_inspect_only(doc):
+    need(type(doc) is dict and canonical(doc)==canonical(account_stage_successor()),"ACCOUNT_STAGE_SEMANTICS")
+    doc=deepcopy(doc)
+    del doc["jobs"]["account-stage-metadata"]
+    doc["on"]["workflow_dispatch"]["inputs"]["operation"]["options"].remove("inspect-account-stage-metadata")
+    doc["concurrency"]=deepcopy(root_storage_successor()["concurrency"])
     # Check complete successor first, then exact inverse of new operation.
     need(type(doc) is dict and canonical(doc)==canonical(root_storage_successor()),"ROOT_STORAGE_SEMANTICS")
     old=deepcopy(doc)
@@ -101,7 +184,7 @@ def verify_document(doc):
 def read(root,name):
     # Descriptor-relative, no symlink/alias or FIFO while verifying the
     # exact active source bytes. Caller has no arbitrary paths.
-    allowed={WORKFLOW,FIXTURE,INSPECTOR,INSPECTOR_TEST,MODULE,REGRESSION,ROOT_AUDIT,ROOT_AUDIT_TEST,BOOTSTRAP_MODULE,BOOTSTRAP_FIXTURE,BOOTSTRAP_MUTEX,*PAIRS}
+    allowed={WORKFLOW,FIXTURE,INSPECTOR,INSPECTOR_TEST,MODULE,REGRESSION,ROOT_AUDIT,ROOT_AUDIT_TEST,BOOTSTRAP_MODULE,BOOTSTRAP_FIXTURE,BOOTSTRAP_MUTEX,MAIN_MAINTENANCE_FIXTURE,*ACCOUNT_STAGE_PINS,*PAIRS}
     need(name in allowed,"PATH")
     root=Path(root).absolute()
     need(not any(p.is_symlink() for p in (root,*root.parents)),"ROOT")
@@ -149,11 +232,13 @@ def observe(root, *, managed, inspector_sha256, module_sha256, yaml_load):
     pins={WORKFLOW:WORKFLOW_CURRENT_SHA256,FIXTURE:WORKFLOW_PREVIOUS_SHA256,
           INSPECTOR:inspector_sha256,INSPECTOR_TEST:INSPECTOR_TEST_SHA256,MODULE:module_sha256,REGRESSION:REGRESSION_SHA256,
           ROOT_AUDIT:ROOT_AUDIT_SHA256,ROOT_AUDIT_TEST:ROOT_AUDIT_TEST_SHA256,
-          **{name:pair[1] for name,pair in PAIRS.items()}}
+          **{name:pair[1] for name,pair in PAIRS.items()},
+          **ACCOUNT_STAGE_PINS,MAIN_MAINTENANCE_FIXTURE:MAIN_MAINTENANCE_FIXTURE_SHA256}
     for name,pin in pins.items():
         need(type(pin) is str and len(pin)==64 and all(c in "0123456789abcdef" for c in pin)
              and sha(read(root,name))==pin,"PIN")
     verify_bootstrap_ancestor(root)
+    verify_main_maintenance_ancestor(root)
     project_inspect_workflow_bytes(read(root,WORKFLOW))
     verify_document(yaml_load(root/WORKFLOW))
     project_plan(read(root,"ops/policy/rc6-dual-suite-plan-v1.json"))
@@ -162,13 +247,24 @@ def observe(root, *, managed, inspector_sha256, module_sha256, yaml_load):
 def verify_bootstrap_ancestor(root):
     """Bind reviewed support postimages without admitting them as current source."""
     import base64,types,zlib
-    helper_raw=read(root,BOOTSTRAP_MODULE)
+    need(sha(read(root,BOOTSTRAP_MODULE))==MAIN_MAINTENANCE_BOOTSTRAP_SHA256,"BOOTSTRAP_CURRENT_PIN")
     fixture_raw=read(root,BOOTSTRAP_FIXTURE)
-    need(sha(helper_raw)==BOOTSTRAP_MODULE_SHA256 and sha(fixture_raw)==BOOTSTRAP_FIXTURE_SHA256,"BOOTSTRAP_PIN")
-    # No module cache or import path can furnish pre-pin code.
+    need(sha(fixture_raw)==BOOTSTRAP_FIXTURE_SHA256,"BOOTSTRAP_PIN")
+    fixture=json.loads(fixture_raw)
+    # The historical bootstrap is preserved inside the already-pinned exact
+    # fixture, not relabeled as the post-maintenance active source.
+    old_row=fixture["files"][BOOTSTRAP_MODULE]
+    need(type(old_row) is dict and set(old_row)=={"blob","sha256","size","zlib_base64"}
+         and old_row["sha256"]==BOOTSTRAP_MODULE_SHA256 and type(old_row["size"]) is int
+         and 0<old_row["size"]<=2*1024*1024,"BOOTSTRAP_HISTORICAL_ROW")
+    inflater=zlib.decompressobj()
+    helper_raw=inflater.decompress(base64.b64decode(old_row["zlib_base64"],validate=True),old_row["size"]+1)
+    need(inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail
+         and len(helper_raw)==old_row["size"] and sha(helper_raw)==BOOTSTRAP_MODULE_SHA256
+         and hashlib.sha1(b"blob "+str(len(helper_raw)).encode()+bytes([0])+helper_raw).hexdigest()==old_row["blob"],
+         "BOOTSTRAP_HISTORICAL_BYTES")
     helper=types.ModuleType("_rc6_pinned_bootstrap_ancestor")
     exec(compile(helper_raw,"<pinned-storage-bootstrap-ancestor>","exec"),helper.__dict__)
-    fixture=json.loads(fixture_raw)
     need(type(fixture) is dict and set(fixture)=={"schema","base_main_sha","support_head","support_tree","files"}
          and fixture["schema"]=="rc6.root-storage-bootstrap-proposal.v1"
          and fixture["base_main_sha"]=="80585afce2887328bb4e4448e096856375199c1b"
@@ -197,14 +293,58 @@ def verify_bootstrap_ancestor(root):
     return {"scope":"HISTORICAL_PROPOSAL_SOURCE_ONLY","runtime":"NO_VERIFICADO"}
 
 
+def verify_main_maintenance_ancestor(root):
+    # Independent exact source ancestry of the MAIN-only maintenance
+    # successor. Keep the product workflow projection separate from
+    # MAIN's held-host authority graph; this is source custody, not a GO.
+    import base64,types,zlib
+    raw=read(root,MAIN_MAINTENANCE_FIXTURE)
+    need(sha(raw)==MAIN_MAINTENANCE_FIXTURE_SHA256,"MAIN_MAINTENANCE_FIXTURE_PIN")
+    f=json.loads(raw)
+    need(type(f) is dict and set(f)=={"schema","base_main","maintenance_head","maintenance_tree","protected_main_merge","protected_main_parents","files"}
+         and f["schema"]=="rc6.main-account-stage-bootstrap-proposal.v1"
+         and f["base_main"]=="ce4deac91ec91bc7f905385873e9d4b96e35451f"
+         and f["maintenance_head"]=="9acb499ef37e48ae7257c3790f72b38927c90d46"
+         and f["maintenance_tree"]=="4bfb28239480cc9cf63fc9fee541b190c951d3fb"
+         and f["protected_main_merge"]=="45cbad9dba1c4c42c1a3d55ab65a85177e7b5f1f"
+         and f["protected_main_parents"]==[f["base_main"],f["maintenance_head"]],"MAIN_MAINTENANCE_COORDINATES")
+    files=f["files"];need(type(files) is dict and set(files)==set(MAIN_MAINTENANCE_SCOPE),"MAIN_MAINTENANCE_SCOPE")
+    decoded={}
+    for name,row in files.items():
+        need(type(row) is dict and set(row)=={"blob","sha256","size","zlib_base64"}
+             and type(row["size"]) is int and 0<row["size"]<=2*1024*1024,"MAIN_MAINTENANCE_ROW")
+        inflater=zlib.decompressobj()
+        data=inflater.decompress(base64.b64decode(row["zlib_base64"],validate=True),row["size"]+1)
+        need(inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail
+             and len(data)==row["size"] and sha(data)==row["sha256"]
+             and hashlib.sha1(b"blob "+str(len(data)).encode()+bytes([0])+data).hexdigest()==row["blob"],
+             "MAIN_MAINTENANCE_BYTES")
+        decoded[name]=data
+    current=read(root,BOOTSTRAP_MODULE)
+    need(current==decoded[BOOTSTRAP_MODULE] and sha(current)==MAIN_MAINTENANCE_BOOTSTRAP_SHA256,"MAIN_MAINTENANCE_BOOTSTRAP")
+    helper=types.ModuleType("_rc6_exact_main_maintenance_bootstrap")
+    exec(compile(current,"<verified-main-maintenance-bootstrap>","exec"),helper.__dict__)
+    need(sha(helper.project_account_stage_previous(decoded[WORKFLOW]))==helper.WORKFLOW_MAIN_PREVIOUS_SHA256
+         and sha(helper.project_previous(decoded[WORKFLOW]))==WORKFLOW_PREVIOUS_SHA256,
+         "MAIN_MAINTENANCE_WORKFLOW_ANCESTRY")
+    for path,pin in helper.ACCOUNT_STAGE_PINS.items():
+        data=decoded[path] if path in decoded else read(root,path)
+        need(sha(data)==pin,"MAIN_MAINTENANCE_ACCOUNT_PIN")
+    for path,pin in ACCOUNT_STAGE_PINS.items():
+        need(sha(read(root,path))==pin,"ACCOUNT_STAGE_CURRENT_SOURCE")
+    return {"scope":"MAIN_MAINTENANCE_SOURCE_ANCESTOR_ONLY","runtime":"NO_VERIFICADO"}
+
+
 def verify_diagnostic_sources(root):
     """Credential-free exact source gate; no host or release authority."""
     pins={WORKFLOW:WORKFLOW_CURRENT_SHA256,FIXTURE:WORKFLOW_PREVIOUS_SHA256,
           ROOT_AUDIT:ROOT_AUDIT_SHA256,ROOT_AUDIT_TEST:ROOT_AUDIT_TEST_SHA256,
-          BOOTSTRAP_MODULE:BOOTSTRAP_MODULE_SHA256,BOOTSTRAP_FIXTURE:BOOTSTRAP_FIXTURE_SHA256}
+          BOOTSTRAP_MODULE:MAIN_MAINTENANCE_BOOTSTRAP_SHA256,BOOTSTRAP_FIXTURE:BOOTSTRAP_FIXTURE_SHA256,
+          MAIN_MAINTENANCE_FIXTURE:MAIN_MAINTENANCE_FIXTURE_SHA256,**ACCOUNT_STAGE_PINS}
     for name,pin in pins.items():need(sha(read(root,name))==pin,"DIAGNOSTIC_PIN")
     project_inspect_workflow_bytes(read(root,WORKFLOW))
     verify_bootstrap_ancestor(root)
+    verify_main_maintenance_ancestor(root)
     return {"scope":"DIAGNOSTIC_SOURCE_ONLY","runtime":"NO_VERIFICADO","automatic_go":False}
 
 
