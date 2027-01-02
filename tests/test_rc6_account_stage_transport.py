@@ -69,7 +69,7 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn(secret,raw)
     def test_exact_predecessor_ssh_options_preserved_and_only_tightened(self):
         source=(BASE/"scripts/porota_actions_host.py").read_bytes()
-        self.assertEqual(m.sha(source),"42692329106a30edc16adb3e267efd215b21ca6587c7ff38d5f3c5066c13a867")
+        self.assertEqual(m.sha(source),"7b577eafac88bd2a14a0bebcc483ef55e7b24bad455fe7609e38dd99dcbdc213")
         module=ast.parse(source)
         connection=next(n for n in module.body if isinstance(n,ast.FunctionDef) and n.name=="connection")
         assignment=next(n for n in ast.walk(connection) if isinstance(n,ast.Assign)

@@ -20,6 +20,7 @@ from rc6_fixed_income_event_ledger import (
 )
 from rc6_fixed_income_portfolio_bridge import _valuation_from_view, position_at, valuation_at
 from rc6_fixed_income_runtime import _digest
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 PAPER_ONLY = True
 REAL_ROUTES_USED = ()
@@ -281,9 +282,7 @@ def apply_reviewed_maturity(store, *, paper_id, request_id,
         db.execute("BEGIN IMMEDIATE")
         if not _table(db):
             raise ValueError("FI_TERMINAL_SCHEMA_MISSING")
-        state = db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if (state is None or state[0] != "PRODUCTION_PAPER" or
-                type(state[1]) is not int or state[1] != 0):
+        if not exact_paper_ledger_zero(db):
             raise ValueError("FI_TERMINAL_PAPER_SAFETY_REQUIRED")
         previous = terminal_row(db, paper_id)
         if previous is not None:

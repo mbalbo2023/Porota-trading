@@ -227,8 +227,7 @@ def test_context_denied_before_transport_credentials():
 
 def test_reviewed_catalog_has_exact_protected_readonly_extension():
     manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_text())
-    assert guard._preclaim_catalog_contract(ROOT,manifest,managed=True,
-        bootstrap_transition=guard._root_storage_bootstrap_transition(ROOT,managed=True))==set()
+    assert guard._preclaim_catalog_contract(ROOT,manifest,managed=True)==set()
     assert not (ROOT/guard.WORKFLOWS/guard.PRECLAIM_NAME).exists()
     assert not (ROOT/guard.WORKFLOWS/guard.ACCESS_NAME).exists()
     assert (ROOT/guard.ACCESS_ARCHIVE).is_file()
@@ -262,13 +261,11 @@ def test_readonly_workflow_contract_denies_scope_drift(defect):
     "budget_missing","budget_lineage","budget_authority","budget_limit","budget_source_bytes"])
 def test_preclaim_manifest_successor_and_source_pins_fail_closed(tmp_path,defect):
     manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_text())
-    helper=guard._root_storage_bootstrap_module(ROOT)
-    helper.verify_sources(ROOT,expected_module_sha256=guard.ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256)
+    import shutil
     for rel in guard.ACCESS_RETIREMENT_FILES:
         destination=tmp_path/rel
         destination.parent.mkdir(parents=True,exist_ok=True)
-        raw=(ROOT/rel).read_bytes()
-        destination.write_bytes(helper.project_source(rel,raw) if rel in helper.PIN_PAIRS else raw)
+        shutil.copyfile(ROOT/rel,destination)
     (tmp_path/guard.WORKFLOWS).mkdir(parents=True,exist_ok=True)
     assert guard._preclaim_catalog_contract(tmp_path,manifest,managed=True)==set()
     if defect=="missing":

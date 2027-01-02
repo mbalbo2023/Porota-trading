@@ -9,20 +9,20 @@ from tests.test_rc6_managed_release import make_job, make_run, stamp, REPO
 @pytest.fixture
 def snapshot():
     base, head, main, tree, blob = (n * 40 for n in 'abcde')
-    run = make_run(701, 61, head, managed.CI_PATH, managed.CI_NAME, 'pull_request', 2, 40)
+    run = copy.deepcopy(make_run(701, 61, head, managed.CI_PATH, managed.CI_NAME, 'pull_request', 2, 40))
     run.update(path=managed.CI_PATH, head_branch='feature/x', pull_requests=[])
     jobs = []
     for i, (name, steps) in enumerate(managed.CI_REQUIRED.items()):
-        start, end = [(3,8),(9,17),(9,24),(25,28)][i]
+        start, end = [(3,8),(9,17),(9,24),(9,18),(25,28)][i]
         jobs.append(make_job(name, steps, 701, head, start, end, 800+i))
-    for i, name in enumerate(sorted(managed.CI_OBSERVATIONS)):
+    for i, name in enumerate(sorted(managed.CI_OBSERVATIONS | managed.CI_PUSH_SKIPPED_OBSERVATIONS)):
         jobs.append(make_job(name, (), 701, head, 3, 4, 810+i, 'skipped'))
     return dict(branch={'name':'main','protected':True,'commit':{'sha':main}},
         main_commit={'sha':main,'tree':{'sha':tree},'parents':[{'sha':base}]},
         head_commit={'sha':head,'tree':{'sha':tree}}, associated_pr_numbers=[19],
         pr={'number':19,'created_at':stamp(0),'merged_at':stamp(42),'merged':True,'state':'closed',
-            'draft':False,'merge_commit_sha':main,'head':{'sha':head,'ref':'feature/x','repo':REPO},
-            'base':{'sha':base,'ref':'main','repo':REPO}},
+            'draft':False,'merge_commit_sha':main,'head':{'sha':head,'ref':'feature/x','repo':copy.deepcopy(REPO)},
+            'base':{'sha':base,'ref':'main','repo':copy.deepcopy(REPO)}},
         workflow={'id':61,'name':managed.CI_NAME,'path':managed.CI_PATH,'state':'active'},
         workflow_blobs={'base':blob,'head':blob,'main':blob},run=run,attempt=copy.deepcopy(run),
         jobs={'total_count':len(jobs),'jobs':jobs},
@@ -59,3 +59,25 @@ def test_missing_or_changed_evidence_denies_diagnostic(snapshot,path,value):
     for key in path[:-1]: node=node[key]
     node[path[-1]]=value
     with pytest.raises(equiv.TreeEquivalenceHold): equiv.analyze(snapshot)
+
+
+@pytest.mark.parametrize('outcome', ['missing', 'failure', 'success', 'skipped'])
+def test_pr_only_observation_roster_remains_exact_and_non_authorizing(snapshot, outcome):
+    name = 'Authenticate prior exact V3 route diagnostics (HOLD)'
+    assert name in managed.CI_PUSH_SKIPPED_OBSERVATIONS
+    rows = snapshot['jobs']['jobs']
+    row = next(item for item in rows if item['name'] == name)
+    if outcome == 'missing':
+        rows.remove(row)
+        snapshot['jobs']['total_count'] -= 1
+    else:
+        row['conclusion'] = outcome
+    if outcome in ('missing', 'failure'):
+        with pytest.raises(equiv.TreeEquivalenceHold):
+            equiv.analyze(snapshot)
+    else:
+        result = equiv.analyze(snapshot)
+        assert result['main_ci_required'] is True
+        assert all(result[key] is False for key in (
+            'skip_tests', 'automatic_go', 'artifact_admission', 'runtime_authority',
+            'authenticated_acquisition'))

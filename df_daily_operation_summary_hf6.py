@@ -16,6 +16,7 @@ Invariants
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -76,31 +77,34 @@ def _day_state(results: dict[str, dict]) -> str:
 
 
 def _load_risk(connection, limit_days: int) -> tuple[list[str], dict[str, dict[str, dict]]]:
-    rows = [dict(r) for r in connection.execute(
-        """SELECT day,currency,baseline_equity,last_equity,daily_pnl,state,evaluated_at,detail
-           FROM paper_daily_risk ORDER BY day DESC,currency"""
-    )]
     days = []
     by_day: dict[str, dict[str, dict]] = defaultdict(dict)
-    for row in rows:
-        day = str(row.get("day") or "")
-        if not day:
-            continue
-        try:
-            if not es_dia_habil_operativo(datetime.fromisoformat(day).date()):
+    # Retain exactly the newest eligible days and every currency on those days.
+    # Stream from SQLite: older rows are not materialized in Python just to be
+    # discarded. Close the cursor on both the early stop and any exception.
+    with closing(connection.execute(
+        """SELECT day,currency,baseline_equity,last_equity,daily_pnl,state,evaluated_at,detail
+           FROM paper_daily_risk ORDER BY day DESC,currency"""
+    )) as rows:
+        for raw_row in rows:
+            row = dict(raw_row)
+            day = str(row.get("day") or "")
+            if not day:
                 continue
-        except ValueError:
-            continue
-        if day not in by_day:
-            days.append(day)
-            if len(days) > limit_days:
-                break
-        if day in days[:limit_days]:
-            item = dict(row)
-            item["return_pct"] = _return_pct(row.get("daily_pnl"), row.get("baseline_equity"))
-            by_day[day][str(row.get("currency") or "UNKNOWN")] = item
+            try:
+                if not es_dia_habil_operativo(datetime.fromisoformat(day).date()):
+                    continue
+            except ValueError:
+                continue
+            if day not in by_day:
+                days.append(day)
+                if len(days) > limit_days:
+                    break
+            if day in days[:limit_days]:
+                item = dict(row)
+                item["return_pct"] = _return_pct(row.get("daily_pnl"), row.get("baseline_equity"))
+                by_day[day][str(row.get("currency") or "UNKNOWN")] = item
     return days[:limit_days], by_day
-
 
 def _load_fills(connection, first_day: str, day_set: set[str]) -> dict[str, dict]:
     out: dict[str, dict] = defaultdict(lambda: {

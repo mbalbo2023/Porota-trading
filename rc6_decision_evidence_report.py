@@ -135,11 +135,22 @@ def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS, as_of: da
 def write(payload: dict[str, Any], *, root: Path | str | None = None) -> Path:
     target = output_path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, prefix=".decision-evidence-", suffix=".tmp", delete=False) as handle:
-        json.dump(payload, handle, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        handle.write("\n"); handle.flush(); os.fsync(handle.fileno())
-        temporary = Path(handle.name)
-    os.replace(temporary, target)
+    temporary = None
+    try:
+        with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, prefix=".decision-evidence-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            handle.write("\n"); handle.flush(); os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    except BaseException as exc:
+        # Only remove this invocation's private staging file. Never sweep
+        # another publisher's files or touch the last complete report.
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                exc.add_note("DECISION_EVIDENCE_TEMP_CLEANUP_FAILED")
+        raise
     return target
 
 

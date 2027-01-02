@@ -24,6 +24,13 @@ BEFORE UPDATE ON paper_fi_capacity_capture BEGIN
 CREATE TRIGGER IF NOT EXISTS paper_fi_capacity_capture_no_delete
 BEFORE DELETE ON paper_fi_capacity_capture BEGIN
     SELECT RAISE(ABORT,'IMMUTABLE_FI_CAPACITY_CAPTURE'); END;
+-- REPLACE can bypass DELETE triggers when recursive_triggers=OFF.
+-- Protect both keys before SQLite removes any original factual locator.
+CREATE TRIGGER IF NOT EXISTS paper_fi_capacity_capture_no_replace
+BEFORE INSERT ON paper_fi_capacity_capture
+WHEN EXISTS(SELECT 1 FROM paper_fi_capacity_capture WHERE id=NEW.id)
+    OR EXISTS(SELECT 1 FROM paper_fi_capacity_capture WHERE decision_key=NEW.decision_key)
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE_FI_CAPACITY_CAPTURE'); END;
 """
 
 

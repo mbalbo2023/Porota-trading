@@ -80,8 +80,8 @@ def run(env,*,args,verify_sources,observe):
     return 0 if result.get("state")=="OBSERVED" else 2
 
 def main():
-    from scripts import rc6_root_storage_bootstrap_authority as bootstrap
-    return run(os.environ,args=sys.argv[1:],verify_sources=bootstrap.verify_sources,
+    from scripts import rc6_managed_inspect_authority as authority
+    return run(os.environ,args=sys.argv[1:],verify_sources=authority.verify_diagnostic_sources,
                observe=transport.proposed_observation)
 
 if __name__=="__main__":raise SystemExit(main())

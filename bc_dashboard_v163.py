@@ -8,6 +8,7 @@ import html
 import io
 import json
 import os
+from pathlib import Path
 import re
 import zipfile
 from typing import Optional
@@ -55,7 +56,7 @@ margin-top:14px}.tarjeta,section,.card{padding:14px!important}th,td{padding:9px!
 
 def _sanitize(value: str) -> str:
     try:
-        from c_ppi_client import obfuscate_secret
+        from rc6_secret_redaction import obfuscate_secret
         return obfuscate_secret(str(value))
     except Exception:
         return "[contenido omitido porque no pudo sanearse]"
@@ -152,7 +153,7 @@ def _rewrite_html(path: str, content: str) -> str:
         marker = "</p>"
         extra = ("<p><a href='/telegram'>✈️ Telegram</a> · "
                  "<a href='/dashboard/logs'>📄 Logs</a> · "
-                 "<a href='/api/diagnostics/download'>📦 Diagnóstico completo</a></p>")
+                 "<a href='/api/diagnostics/download'>📦 Diagnóstico saneado</a></p>")
         pos = content.find(marker)
         if pos >= 0 and "/api/diagnostics/download" not in content[:pos + len(marker)]:
             content = content[:pos + len(marker)] + extra + content[pos + len(marker):]
@@ -196,54 +197,66 @@ def _telegram_page() -> str:
         f"<th>Tipo</th><th>Estado</th><th>Resumen saneado</th></tr>{body}</table></body></html>"
 
 
-def _diagnostic_zip() -> bytes:
+def _diagnostic_zip(database_path=None) -> bytes:
+    """Only structured RO evidence and a single bounded sanitized export tail."""
+    summary = {
+        "generated_at": runtime_status.now_iso(), "version": VERSION,
+        "timezone": runtime_status.SERVER_TIMEZONE,
+        "scope": "Diagnóstico acotado de solo lectura; sin archivos arbitrarios",
+        "runtime": {"state": "NO_VERIFICADO"},
+        "logs": {"state": "NO_VERIFICADO", "view": "/sistema/logs"},
+        "ppi_auth": {"state": "NO_VERIFICADO", "view": "/sistema/integraciones"},
+        "ppi_rest": {"state": "NO_VERIFICADO", "view": "/sistema/integraciones"},
+        "stream": {"state": "NO_VERIFICADO", "view": "/sistema/integraciones"},
+        "trading_gate": {"state": "NO_VERIFICADO", "view": "/sistema/evidencia"},
+        "telegram_recent": {"state": "NO_VERIFICADO", "view": "/sistema/workers"},
+        "historical": {"state": "NO_VERIFICADO", "view": "/analitica/historico"},
+    }
+    presence = {}
+    log_text = None
+    if database_path is not None:
+        from rc6_trader_dashboard.projection import Store, Projection
+        from rc6_trader_dashboard.datasets import logs
+        with Store(database_path()) as store:
+            projection = Projection(store)
+            state = projection.runtime
+            freshness = state.get("heartbeat_freshness")
+            mode = state.get("mode")
+            orders = state.get("real_orders_sent")
+            summary["runtime"] = {
+                "state": freshness if freshness in ("FRESH", "STALE") else "NO_VERIFICADO",
+                "source": "observer_state",
+                "mode": mode if mode in ("PRODUCTION_PAPER", "SIMULATION", "SHADOW", "PAPER") else None,
+                "real_orders_sent": orders if type(orders) is int and orders >= 0 else None,
+            }
+            target = Path(runtime_status.CONFIG_PRESENCE_PATH)
+            manifest, status = projection.bounded_file(target.name, root=target.parent)
+            if status == "AVAILABLE" and manifest.get("schema") == 1:
+                configured = manifest.get("configured")
+                if isinstance(configured, dict) and all(type(v) is bool for v in configured.values()):
+                    presence = configured
+            page = logs(projection, diagnostic_export=True)
+            if page.state == "AVAILABLE":
+                summary["logs"]["state"] = "AVAILABLE"
+                log_text = "\n".join(row["line"] for row in page.rows) + "\n"
+    safe_config = {}
+    for var, section, _description, default, sensitive in CONFIG_METADATA:
+        protected = bool(sensitive or var in env_guard.CRITICAL_VARS)
+        configured = presence.get(var)
+        if configured is not True and configured is not False:
+            configured = True if str(os.getenv(var, "")).strip() else None
+        safe_config[var] = {"section": section, "default": None if protected else default,
+                            "configured": configured, "protected": protected}
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        summary = {
-            "generated_at": runtime_status.now_iso(), "version": VERSION,
-            "timezone": runtime_status.SERVER_TIMEZONE,
-            "ppi_auth": runtime_status.latest_event("PPI_AUTH"),
-            "ppi_rest": runtime_status.latest_event("PPI_REST"),
-            "stream": runtime_status.latest_event("STREAM"),
-            "trading_gate": runtime_status.latest_event("TRADING_GATE"),
-            "telegram_recent": runtime_status.telegram_activity(100),
-        }
-        try:
-            import al_historical_ingest as history
-            summary["historical"] = history.estado_del_archivo()
-        except Exception as exc:
-            summary["historical"] = {"error": str(exc)}
-        archive.writestr("resumen.json", _sanitize(json.dumps(
-            summary, ensure_ascii=False, indent=2, default=str)))
-        safe_config = {}
-        for var, section, _description, default, sensitive in CONFIG_METADATA:
-            safe_config[var] = {
-                "section": section, "default": default, "configured": _configured(var),
-                "protected": bool(sensitive or var in env_guard.CRITICAL_VARS),
-            }
-        archive.writestr("configuracion_saneada.json", json.dumps(
-            safe_config, ensure_ascii=False, indent=2))
-        paths = []
-        if os.path.isdir(LOG_DIR):
-            paths.extend(os.path.join(LOG_DIR, name) for name in os.listdir(LOG_DIR))
-        if os.path.isdir("data"):
-            paths.extend(os.path.join("data", name) for name in os.listdir("data")
-                         if name.endswith((".json", ".jsonl", ".log", ".txt")))
-        used = set()
-        for path in paths:
-            try:
-                if (not os.path.isfile(path) or os.path.getsize(path) > 25 * 1024 * 1024
-                        or os.path.abspath(path) in used):
-                    continue
-                used.add(os.path.abspath(path))
-                content = open(path, encoding="utf-8", errors="replace").read()
-                archive.writestr("archivos/" + os.path.basename(path), _sanitize(content))
-            except Exception:
-                continue
+        archive.writestr("resumen.json", json.dumps(summary, ensure_ascii=False, indent=2))
+        archive.writestr("configuracion_saneada.json", json.dumps(safe_config, ensure_ascii=False, indent=2))
+        if log_text is not None:
+            archive.writestr("archivos/log_tail.txt", log_text)
     return buffer.getvalue()
 
 
-def install(app, check_auth) -> None:
+def install(app, check_auth, *, diagnostics_database_path=None) -> None:
     global _installed
     if _installed:
         return
@@ -294,7 +307,10 @@ def install(app, check_auth) -> None:
             except TypeError:
                 check_auth(token, authorization)
             stamp = runtime_status.now_local().strftime("%Y%m%d_%H%M%S")
-            return Response(_diagnostic_zip(), media_type="application/zip", headers={
-                "Content-Disposition": f"attachment; filename=porota_diagnostico_{stamp}.zip"
+            return Response(_diagnostic_zip(diagnostics_database_path), media_type="application/zip", headers={
+                "Content-Disposition": f"attachment; filename=porota_diagnostico_{stamp}.zip",
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
             })
         app.add_api_route("/api/diagnostics/download", diagnostics, methods=["GET"])

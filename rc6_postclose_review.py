@@ -11,6 +11,9 @@ from zoneinfo import ZoneInfo
 
 from rc6_postclose_source_contract import (PENDING as EOD_PENDING,
                                           verified_current_source)
+from rc6_report_numeric_contract import (finite_report_number as _number,
+                                         nonnegative_report_count)
+from bs_instrument_contracts import CASH_CURRENCIES
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 COM19031_EFFECTIVE = datetime(2026, 11, 2).date()
@@ -43,13 +46,6 @@ def verified_snapshot_paper_safety(snapshot: dict) -> bool:
     return isinstance(snapshot, dict) and not paper_safety_findings(snapshot)
 
 
-def _number(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _today(value):
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -59,11 +55,58 @@ def _today(value):
 
 
 def build_review(snapshot: dict, now: datetime) -> dict:
-    operations = [row for row in (snapshot.get("operations") or []) if isinstance(row, dict)]
+    operations = [dict(row) for row in (snapshot.get("operations") or []) if isinstance(row, dict)]
     metrics = snapshot.get("metrics") if isinstance(snapshot.get("metrics"), dict) else {}
-    closed = int(metrics.get("closed_operations") or len(operations))
+    # Preserve a measured zero; legacy omitted count may use the actual
+    # operation sample, but a supplied invalid count cannot be coerced.
+    closed = nonnegative_report_count(metrics.get("closed_operations", len(operations)))
+    if closed is not None and closed < len(operations):
+        closed = None
+    decisions = nonnegative_report_count(metrics.get("decisions_observed", snapshot.get("decision_count")))
     net_pnl = _number(metrics.get("net_pnl_ars"))
     win_rate = _number(metrics.get("win_rate_pct"))
+    if win_rate is not None and (not 0 <= win_rate <= 100 or closed == 0):
+        win_rate = None
+    metrics_invalid = (closed is None or decisions is None or net_pnl is None
+                       or (win_rate is None and (closed != 0 or metrics.get("win_rate_pct") is not None)))
+    # Modern snapshots provide aggregate P&L by exact cash currency. A
+    # malformed non-ARS total still invalidates report evidence; do not
+    # allow a finite ARS total and win rate to conceal it.
+    if "net_pnl_by_currency" in metrics:
+        totals = metrics["net_pnl_by_currency"]
+        if not isinstance(totals, dict):
+            metrics_invalid = True
+            net_pnl = None
+        else:
+            for currency, raw in totals.items():
+                if currency not in CASH_CURRENCIES:
+                    metrics_invalid = True
+                    net_pnl = None
+                    continue
+                value = _number(raw)
+                if value is None:
+                    metrics_invalid = True
+                    if currency == "ARS":
+                        net_pnl = None
+                elif currency == "ARS" and value != net_pnl:
+                    metrics_invalid = True
+                    net_pnl = None
+    for row in operations:
+        currency = row.get("currency")
+        if "currency" in row and (not isinstance(currency, str) or currency not in CASH_CURRENCIES):
+            metrics_invalid = True
+            net_pnl = None
+        for field in ("net_pnl", "net_pnl_ars"):
+            if field not in row:
+                continue
+            raw = row[field]
+            value = _number(raw)
+            if value is None and (raw is not None or field == "net_pnl" or row.get("currency") == "ARS"):
+                metrics_invalid = True
+                row[field] = None
+                win_rate = None
+                if field == "net_pnl_ars" or row.get("currency") in ("ARS", None, "NO_VERIFICADO"):
+                    net_pnl = None
     snapshot_fresh = (snapshot.get("phase") == "postclose" and
                       _today(snapshot.get("generated_at")) ==
                       now.astimezone(TZ).date().isoformat())
@@ -93,6 +136,10 @@ def build_review(snapshot: dict, now: datetime) -> dict:
                      EOD_PENDING if eod_required and not snapshot_current else
                      "VERIFIED" if snapshot_current else "INSUFFICIENT_EVIDENCE")
     findings, next_actions = [], []
+    if metrics_invalid:
+        review_status = "INSUFFICIENT_EVIDENCE"
+        findings.append("POSTCLOSE_METRICS_UNVERIFIED")
+        next_actions.append("RECONCILE_POSTCLOSE_METRICS_WITH_LEDGER")
     if not snapshot_fresh:
         findings.append("POSTCLOSE_SNAPSHOT_MISSING_OR_STALE")
         next_actions.append("REGENERATE_READ_ONLY_POSTCLOSE_SNAPSHOT")
@@ -131,7 +178,7 @@ def build_review(snapshot: dict, now: datetime) -> dict:
         "postclose_eod_source": receipt if eod_required else {"state": "NOT_APPLICABLE"},
         "metrics": {
             "closed_operations": closed, "net_pnl_ars": net_pnl,
-            "win_rate_pct": win_rate, "decisions_observed": int(metrics.get("decisions_observed") or snapshot.get("decision_count") or 0),
+            "win_rate_pct": win_rate, "decisions_observed": decisions,
         },
         "operations": operations,
         "findings": findings,
@@ -146,7 +193,7 @@ def write_review(review: dict, output: Path = OUTPUT) -> None:
     fd, temporary = tempfile.mkstemp(prefix=".postclose-review.", suffix=".json", dir=output.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(review, handle, ensure_ascii=False, sort_keys=True, indent=2)
+            json.dump(review, handle, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
             handle.write("\n")
         os.replace(temporary, output)
     finally:

@@ -19,6 +19,7 @@ from rc6_dynamic_universe.common import digest, stamp
 from rc6_dynamic_universe.live import plan_observations
 from rc6_dynamic_universe.runtime import read_runtime
 from rc6_dynamic_universe.sources import source_observations
+from rc6_operational_market_profile import current_source_scope
 from rc6_observation_clock import session_context
 from rc6_paper_evidence_files import EvidenceFiles
 import rc6_paper_preopen_revision as preopen_revision
@@ -306,6 +307,18 @@ class PaperSelectionCore:
                 errors.append({"source": "BYMA", "reason": "SOURCE_UNAVAILABLE_OR_INVALID"})
         return reports, errors
 
+    def _runtime_configuration(self, at, capacity_policy):
+        # Historical tags are solely checkpoint fingerprint compatibility.
+        # Start a new causal observation generation at the source-policy
+        # cutover: old radar counters/events cannot attest native-only lineage.
+        config = {"runtime": self.configuration,
+            "capacity_policy": capacity_policy["fingerprint"],
+            "entry_signal_lab": "rc6.runtime-entry-signals.v1",
+            "operational_funnel": "rc6.prospective-operational-funnel.v1"}
+        if current_source_scope(at):
+            config["radar_source_scope"] = "NATIVE_IOL_AND_PUBLIC_BYMA_POST_CUTOVER_V1"
+        return digest(config)
+
     def _radar(self, observations, old, at, opening):
         """Only observed last-trade timestamps count, never total venue volume.
 
@@ -313,11 +326,46 @@ class PaperSelectionCore:
         retained prospectively support same-window spread/price/new-trade events.
         """
         cutoff = at - timedelta(minutes=10)
-        points = {digest((o["identity"], o.get("source"), o["source_at"])): o for o in old.get("points", [])
-                  if cutoff <= stamp(o["source_at"]) <= at}
-        counters = dict(old.get("counters", {}))
-        last = dict(old.get("last_trade", {}))
-        for o in sorted(observations, key=lambda r: (r["source_at"], r["received_at"])):
+        current_scope = current_source_scope(at)
+
+        def accepted(o):
+            # The live consumer's actual input domains: native ledger and
+            # the public BYMA adapter. Replay retains its historical sources.
+            return (not current_scope or
+                    o.get("source") in ("IOL_REST", "BYMA_PUBLIC_SCRAPER"))
+
+        def causal(o):
+            if not current_scope:
+                return True
+            try:
+                return stamp(o["source_at"]) <= stamp(o["received_at"]) <= at
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                return False
+
+        clock_lineage = "SOURCE_LE_RECEIPT_LE_DECISION_V1"
+        old_points = old.get("points", [])
+        # Prior counters cannot be authenticated under the stronger clock
+        # predicate. Retain valid original observations, but do not carry
+        # over cumulative trades or rewrite the immutable preopen snapshot.
+        mixed = current_scope and (old.get("clock_lineage") != clock_lineage
+                                  or any(not accepted(o) or not causal(o) for o in old_points))
+        points = {}
+        for o in old_points:
+            # Exclude retired/noncausal rows before inspecting their fields.
+            if not accepted(o) or not causal(o) or not cutoff <= stamp(o["source_at"]) <= at:
+                continue
+            if current_scope and (mixed or o.get("source") != "IOL_REST"):
+                fields = {**o.get("fields", {})}
+                fields.pop("trades", None)
+                o = {**o, "fields": fields,
+                     "trade_count_basis": "NO_VERIFICADO_COUNTER_LINEAGE"}
+            points[digest((o["identity"], o.get("source"), o["source_at"]))] = o
+        # Even an expired retired row can have affected the cumulative
+        # per-session counters. Do not try to reconstruct missing prior data.
+        counters = {} if mixed else dict(old.get("counters", {}))
+        last = {} if mixed else dict(old.get("last_trade", {}))
+        for o in sorted((r for r in observations if accepted(r) and causal(r)),
+                        key=lambda r: (r["source_at"], r["received_at"])):
             if not o.get("useful") or o.get("endpoint") not in {"current", "radar"}:
                 continue
             when = stamp(o["source_at"])
@@ -325,20 +373,27 @@ class PaperSelectionCore:
                 continue
             ident = digest(o["identity"])
             previous = stamp(last[ident]) if ident in last else None
-            if o.get("is_trade") and (previous is None or when > previous):
+            native_trade = (o.get("is_trade") is True and o.get("source") == "IOL_REST"
+                            if current_scope else o.get("is_trade"))
+            if native_trade and (previous is None or when > previous):
                 counters[ident] = counters.get(ident, 0) + 1
                 last[ident] = when.isoformat()
             # Preserve the originally observed count on repeat/revision.
             key = digest((o["identity"], o.get("source"), o["source_at"]))
             fields = dict(o.get("fields", {}))
-            if o.get("is_trade"):
+            if native_trade:
                 fields["trades"] = points.get(key, {}).get("fields", {}).get("trades", counters.get(ident))
+            elif current_scope:
+                fields.pop("trades", None)
             points[key] = {**o, "endpoint": "radar", "fields": fields,
                 "trade_count_basis": ("WORKER_OBSERVED_DISTINCT_NATIVE_LAST_TRADE_TIMESTAMPS"
-                    if o.get("is_trade") else "NATIVE_SOURCE_FIELDS_ONLY; no inferred trade count")}
+                    if native_trade else "NATIVE_SOURCE_FIELDS_ONLY; no inferred trade count")}
         if len(points) > self.row_limit:
             raise ValueError("PAPER_RADAR_CAPACITY_REACHED")
-        return {"points": list(points.values()), "counters": counters, "last_trade": last}
+        result = {"points": list(points.values()), "counters": counters, "last_trade": last}
+        if current_scope:
+            result["clock_lineage"] = clock_lineage
+        return result
 
     def tick(self, as_of, *, planned_attempt=None):
         # Safety clock bounds the optional causal trace within the native poll.
@@ -346,12 +401,7 @@ class PaperSelectionCore:
         at = stamp(as_of)
         with self.files as files:
             capacity_policy = paper_capacity_no_promotion()
-            # These two historical tags are solely checkpoint fingerprint
-            # compatibility. Neither lab exists in this selector.
-            configuration = digest({"runtime": self.configuration,
-                "capacity_policy": capacity_policy["fingerprint"],
-                "entry_signal_lab": "rc6.runtime-entry-signals.v1",
-                "operational_funnel": "rc6.prospective-operational-funnel.v1"})
+            configuration = self._runtime_configuration(at, capacity_policy)
             checkpoint_name = "live-selection-checkpoint.json.gz"
             previous = files.read(checkpoint_name) or {}
             if previous and stamp(previous["as_of"]) > at:
@@ -448,7 +498,8 @@ class PaperSelectionCore:
                     "sources": {k: v for k, v in sources.items() if k != "IOL_FAMILY_REFERENCE"}}
                 result = plan_observations(bundle, previous=compatible)
                 from rc6_paper_selection_native_evidence import enrich_pipeline
-                result = enrich_pipeline(self.database, result, as_of=at, compact_missing=True)
+                result = enrich_pipeline(self.database, result, as_of=at, compact_missing=True,
+                                         expected_source_identity=source_id)
                 report = {**result, **base, "status": "OBSERVATION_PLAN_READY",
                     "preopen_quality": frozen["quality"],
                     "preopen_immutable": True, "preopen_file": freeze_name,

@@ -413,7 +413,9 @@ def _read_gate(path, *, root_owned):
         parent = os.lstat(path.parent)
         if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022):
             raise ValueError("PAPER_V2_PREOPEN_ROOT_DIRECTORY_UNTRUSTED")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    # A malformed FIFO can block even before fstat; open nonblocking so
+    # the existing regular-file and custody checks can reject it immediately.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         entry = os.fstat(fd)
         if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
@@ -597,15 +599,21 @@ def _pending_identity_material_change(connection, identity):
          AND curr.source_class=ch.source_class AND curr.evidence_hash=ch.current_hash
         WHERE ch.family=? AND ch.ticker=? AND ch.market=? AND ch.currency=?
           AND ch.settlement=? AND ch.status='CHANGED_REVIEW_REQUIRED'
-    """, identity).fetchall()
-    for previous, current in rows:
-        if previous is None or current is None:
-            return True
-        previous, current = json.loads(previous), json.loads(current)
-        if (not isinstance(previous, dict) or not isinstance(current, dict)
-                or material_evidence_hash(previous) != material_evidence_hash(current)):
-            return True
-    return False
+    """, identity)
+    # Unresolved changes are append-only and may recur even between the same
+    # two snapshots. Stream the exact identity to the first durable veto;
+    # no finite result limit may hide a later material change.
+    try:
+        for previous, current in rows:
+            if previous is None or current is None:
+                return True
+            previous, current = json.loads(previous), json.loads(current)
+            if (not isinstance(previous, dict) or not isinstance(current, dict)
+                    or material_evidence_hash(previous) != material_evidence_hash(current)):
+                return True
+        return False
+    finally:
+        rows.close()
 
 
 def _current_option_dependency_contract(connection, record, now):
@@ -811,12 +819,21 @@ def _iol_option_official_contract_reason(store, record, contract, now):
             # its provider label is irrelevant. Live native IOL underlying
             # trade/Book1 and same-generation checks remain in the strategy.
             parent = exact[0]
-            available = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status
-                FROM financial_instrument_catalog WHERE ticker=? AND status IN ('AVAILABLE','STALE')
-                AND market NOT IN ('','UNKNOWN','NO_VERIFICADO') AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')""",
-                (parent[0],)).fetchall()
-            if (not any(tuple(row[:5]) == parent and row[5] == "AVAILABLE" for row in available)
-                    or any(tuple(row[:4]) != parent[:4] for row in available)):
+            # Evaluate existence and ambiguity together in one SQLite
+            # statement/snapshot. Do not materialize every settlement variant
+            # or limit the input census (a late conflict must still veto).
+            proof = connection.execute("""SELECT EXISTS(
+                    SELECT 1 FROM financial_instrument_catalog
+                    WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)
+                    AND status='AVAILABLE'
+                ) AS exact_available, EXISTS(
+                    SELECT 1 FROM financial_instrument_catalog WHERE ticker=?
+                    AND status IN ('AVAILABLE','STALE')
+                    AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                    AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                    AND (instrument_type IS NOT ? OR market IS NOT ? OR currency IS NOT ?)
+                ) AS conflicting""", (*parent, *parent[:4])).fetchone()
+            if proof is None or tuple(proof) != (1, 0):
                 return "OPTION_CURRENT_UNDERLYING_UNVERIFIED"
         return ""
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError):

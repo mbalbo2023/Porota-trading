@@ -79,11 +79,14 @@ def identity(row):
 
 def payload(receipt, key):
     raw = receipt.get("payload_json")
-    if not isinstance(raw, str) or hashlib.sha256(raw.encode()).hexdigest() != receipt.get("payload_sha256"):
+    if not isinstance(raw, str):
         return {}
     try:
+        if hashlib.sha256(raw.encode()).hexdigest() != receipt.get("payload_sha256"):
+            return {}
         item = json.loads(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        # Invalid signed evidence must not crash the read-only dashboard.
         return {}
     return item if isinstance(item, dict) and item.get("decision_key") == key else {}
 
@@ -578,6 +581,15 @@ def _book_origin(record, contract_identity):
         if (not clock(record["book_at"]) or clock(record["book_at"]) != clock(verified["book_at"])
                 or not clock(verified["observed_at"]) or clock(verified["observed_at"]) > clock(record["observed_at"])):
             return None, "reloj del libro incompatible con el recibo"
+        # Retained PPI books are historical evidence only.  Require all three
+        # clocks to precede the canonical ART cutover, not the query's clock:
+        # historical positions remain auditable after cutover, but no late
+        # receipt or re-timed snapshot can populate a current executable mark.
+        from rc6_operational_market_profile import current_source_scope
+        archival_clocks = (clock(verified["book_at"]), clock(verified["observed_at"]),
+                           clock(record["observed_at"]))
+        if any(at is None or current_source_scope(at) for at in archival_clocks):
+            return None, "recibo PPI fuera del período histórico autorizado"
         return "PPI", None
     except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError, RecursionError):
         return None, "recibo histórico inválido o contrato distinto"
@@ -728,6 +740,7 @@ def _close_analysis(row, fills):
 def book_window(store, row, side, as_of, budget, deadline):
     """Measure valid, unique source books across the position's own holding window."""
     from rc6_trader_dashboard.primitives import UNKNOWN
+    from rc6_operational_market_profile import current_source_scope
     identity_fields = identity(row)
     opening = clock(row.get("opened_at"))
     result = {"mfe": "NO_MEDIDO", "mae": "NO_MEDIDO", "executable_mark": UNKNOWN}
@@ -782,10 +795,10 @@ def book_window(store, row, side, as_of, budget, deadline):
                     previous, sources = versions[values]
                     if source in sources:
                         repeated += 1
-                    sources.add(source)
+                    sources[source] = min(sources.get(source, read_at), read_at)
                     versions[values] = (min(previous, read_at), sources)
                 else:
-                    versions[values] = (read_at, {source})
+                    versions[values] = (read_at, {source: read_at})
     except sqlite3.Error:
         reason = ("Se agotó el tiempo de consulta antes de completar la trayectoria."
                   if time.monotonic() >= deadline else "SQLite no pudo completar la lectura de libros del período.")
@@ -817,8 +830,15 @@ def book_window(store, row, side, as_of, budget, deadline):
             rejected += 1
             continue
         evidence.append(PriceObservation(contract,arrival.isoformat(),price,kind,source,event.isoformat()))
-        if event == max_event and (as_of-event).total_seconds() <= budget:
-            current = (event, arrival, price, depth)
+        # A pre-cutover archival book still measures the holding trajectory,
+        # but cannot provide a current executable mark after IOL took over.
+        # The trajectory retains the earliest proven receipt; a current mark
+        # must instead retain the IOL receipt even for identical cross-source
+        # events, never borrow the earlier archival receipt clock.
+        current_arrival = sources.get("IOL_REST") if current_source_scope(as_of) else arrival
+        if (event == max_event and (as_of-event).total_seconds() <= budget
+                and current_arrival is not None):
+            current = (event, current_arrival, price, depth)
     if current:
         event, arrival, price, depth = current
         result.update(bid_depth=str(depth), executable_mark="Libro fresco con profundidad observada",
@@ -986,7 +1006,7 @@ def exit_details(row, assessments, sellers, final, side, now):
 
 
 def position_terms(row, fills, sample, receipts, trigger, assessments, store, now, *, detailed, deadline, closed, partial_source):
-    from rc6_trader_dashboard.primitives import json_object, freshness, UNKNOWN
+    from rc6_trader_dashboard.primitives import json_object, mark_freshness, UNKNOWN
     features = row["features"]
     side = entry_side(row, fills)
     policy = object_terms(features.get("exit_policy"))
@@ -1014,16 +1034,24 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     if closed:
         row["freshness"] = "Cierre histórico a la hora del asiento" if clock(row["as_of"]) else UNKNOWN
     elif row.get("mark_as_of"):
-        mark_states = {freshness(row.get(field), now, budget) for field in ("mark_as_of", "mark_recorded_at")}
-        row["freshness"] = UNKNOWN if UNKNOWN in mark_states else "STALE" if "STALE" in mark_states else "FRESH"
-    sellers = [fill for fill in fills if fill["side"] == "SELL_SIMULATED" and fill["source"] == row.get("source")]
+        row["freshness"] = mark_freshness(row.get("mark_as_of"), row.get("mark_recorded_at"),
+                                          row.get("opened_at"), now, budget)
+    # Use the same causal cut as the residual lot projection. A later
+    # persisted sale is not an executed sale at this cut; a malformed or
+    # pre-entry clock makes cash/count evidence unverified, not zero.
+    opened_at = clock(row.get("opened_at"))
+    sales_with_clocks = [(fill, clock(fill.get("filled_at"))) for fill in fills
+                         if fill["side"] == "SELL_SIMULATED" and fill["source"] == row.get("source")]
+    sale_cut_verified = (opened_at is not None and opened_at <= now
+                         and all(at is not None and opened_at <= at for _, at in sales_with_clocks))
+    sellers = [fill for fill, at in sales_with_clocks if at <= now] if sale_cut_verified else []
     final_at = clock(row.get("closed_at"))
     final = sellers[-1] if closed and sellers and final_at and clock(sellers[-1].get("filled_at")) == final_at else None
     partial_count = len(sellers) - int(final is not None)
     if partial_count:
         row["sale_summary"] = (f"{partial_count} ventas parciales acreditadas" if partial_count > 1
                                else "Una venta parcial acreditada")
-    elif side and partial_source:
+    elif side and partial_source and sale_cut_verified:
         row["sale_summary"] = "Sin ventas parciales"
     else:
         row["sale_summary"] = "El ledger no pudo conciliar las ventas de esta posición."
@@ -1034,9 +1062,9 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     row["exit_fills_reason"] = "El ledger no acredita ventas simuladas para esta posición."
     if not closed:
         fees = [number(f.get("costs")) for f in sellers]
-        if side and all(v is not None for v in fees):
+        if side and sale_cut_verified and all(v is not None for v in fees):
             row["paid_exit_cost"] = str(sum(fees))
-        row["paid_exit_cost_reason"] = ("No hubo ventas que generasen costos de salida." if not sellers and side else
+        row["paid_exit_cost_reason"] = ("No hubo ventas que generasen costos de salida." if not sellers and side and sale_cut_verified else
                                        "No se pudo conciliar el costo de los fills de salida.")
     else:
         row["paid_exit_cost"] = row.get("exit_cost")

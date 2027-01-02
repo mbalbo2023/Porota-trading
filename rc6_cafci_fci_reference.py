@@ -33,10 +33,11 @@ MAX_UNCOMPRESSED_BYTES = 20_000_000
 MAX_ZIP_FILES = 40
 MAX_ROWS = 8_000
 MAX_CLASSES = 6_000
+MAX_CELL_CHARS = 500
 
 _NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _FILE_NAME = re.compile(r"^(20\d{6})_Planilla_Diaria_A\.xlsx$")
-_COLUMN_NAME = re.compile(r"^([A-Z]+)([1-9][0-9]*)$")
+_COLUMN_NAME = re.compile(r"^([A-Z]{1,2})([1-9][0-9]{0,3})$")
 _HEADER = {
     1: "Fondo", 5: "Fecha", 6: "Valor (mil cuotapartes)",
     19: "Codigo CNV", 21: "Código CAFCI", 24: "Sociedad Gerente",
@@ -129,10 +130,12 @@ def _utc(value: datetime | str, label: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _column(cell_ref: str) -> int:
+def _column(cell_ref: str, row_number: int) -> int:
     match = _COLUMN_NAME.fullmatch(cell_ref)
     if not match:
         raise ValueError("CAFCI_CELL_REFERENCE_INVALID")
+    if int(match.group(2)) != row_number:
+        raise ValueError("CAFCI_CELL_ROW_MISMATCH")
     index = 0
     for character in match.group(1):
         index = index * 26 + ord(character) - 64
@@ -169,7 +172,10 @@ def _xlsx_rows(payload: bytes) -> list[dict[int, str]]:
     rows: list[dict[int, str]] = []
     prior_row = 0
     for row in sheet.findall(f"{_NS}row"):
-        rownum = int(row.attrib.get("r", "0"))
+        raw_row = row.attrib.get("r", "")
+        if not re.fullmatch(r"[1-9][0-9]{0,3}", raw_row):
+            raise ValueError("CAFCI_ROW_RANGE_OR_ORDER_INVALID")
+        rownum = int(raw_row)
         if not prior_row < rownum <= MAX_ROWS:
             raise ValueError("CAFCI_ROW_RANGE_OR_ORDER_INVALID")
         prior_row = rownum
@@ -177,7 +183,7 @@ def _xlsx_rows(payload: bytes) -> list[dict[int, str]]:
         for cell in row.findall(f"{_NS}c"):
             if cell.find(f"{_NS}f") is not None:
                 raise ValueError("CAFCI_FORMULA_REJECTED")
-            col = _column(cell.attrib.get("r", ""))
+            col = _column(cell.attrib.get("r", ""), rownum)
             if col in values:
                 raise ValueError("CAFCI_DUPLICATE_CELL")
             kind = cell.attrib.get("t", "n")
@@ -189,15 +195,18 @@ def _xlsx_rows(payload: bytes) -> list[dict[int, str]]:
             elif kind in ("n", "str", "s"):
                 raw = cell.findtext(f"{_NS}v") or ""
                 if kind == "s":
-                    try:
-                        value = strings[int(raw)]
-                    except (ValueError, IndexError) as exc:
-                        raise ValueError("CAFCI_SHARED_STRING_INVALID") from exc
+                    # The XLSX index is unsigned, not a Python list offset.
+                    if not re.fullmatch(r"[0-9]{1,9}", raw):
+                        raise ValueError("CAFCI_SHARED_STRING_INVALID")
+                    index = int(raw)
+                    if index >= len(strings):
+                        raise ValueError("CAFCI_SHARED_STRING_INVALID")
+                    value = strings[index]
                 else:
                     value = raw
             else:
                 raise ValueError("CAFCI_UNSUPPORTED_CELL_TYPE")
-            if len(value) > 500:
+            if len(value) > MAX_CELL_CHARS:
                 raise ValueError("CAFCI_CELL_VALUE_TOO_LARGE")
             values[col] = value.strip()
         rows.append(values)
@@ -214,6 +223,13 @@ def _decimal(value: str | None, code: str, *, missing_allowed: bool = False) -> 
     except InvalidOperation as exc:
         raise ValueError(f"CAFCI_{code}_INVALID") from exc
     if not number.is_finite() or number < 0:
+        raise ValueError(f"CAFCI_{code}_INVALID")
+    # Scientific notation is supported, but its expansion must respect the
+    # same bounded cell contract as ordinary decimal text. This prevents a
+    # short exponent from allocating a huge integer or overflowing arithmetic.
+    parts = number.as_tuple()
+    if (len(parts.digits) > MAX_CELL_CHARS or abs(parts.exponent) > MAX_CELL_CHARS
+            or not -MAX_CELL_CHARS <= number.adjusted() < MAX_CELL_CHARS):
         raise ValueError(f"CAFCI_{code}_INVALID")
     return number
 

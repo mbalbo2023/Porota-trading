@@ -59,6 +59,14 @@ def _safe(report):
             and type(report.get("provider_requests")) is int and report["provider_requests"] == 0)
 
 
+def publication_safety(report):
+    """Shared publisher/reader authority for observation only, never entry."""
+    return (_safe(report) and report.get("schema") == REPORT_SCHEMA
+            and report.get("mode") == "PRODUCTION_PAPER"
+            and report.get("selection_authority") == AUTHORITY
+            and report.get("entry_authority") is False)
+
+
 def _keys(values):
     if not isinstance(values, list):
         raise ValueError("PAPER_SELECTION_KEYS_INVALID")
@@ -115,9 +123,8 @@ def operational_report(computed):
 
 
 def envelope(report, receipt, *, source_sha, source_tree):
-    if (not _hex(source_sha, 40) or not _hex(source_tree, 40) or not _safe(report)
-            or report.get("schema") != REPORT_SCHEMA or report.get("mode") != "PRODUCTION_PAPER"
-            or report.get("selection_authority") != AUTHORITY or report.get("entry_authority") is not False):
+    if (not _hex(source_sha, 40) or not _hex(source_tree, 40)
+            or not publication_safety(report)):
         raise ValueError("PAPER_SELECTION_PUBLICATION_INVALID")
     return {"schema": SCHEMA, "publisher": PUBLISHER, "report": report,
             "sha256": digest(report), "source_sha": source_sha, "source_tree": source_tree,

@@ -263,7 +263,14 @@ def collect_review(client, *, db_path, root, now=None):
         prior = _load(root)
         reviews, buckets = {}, {}
         release = inventory._release()
-        for label in pool:
+        for label, (state, cap) in pool.items():
+            parts = label.split("|")
+            # The catalogue preserves provider ticker text; a delimiter inside
+            # a ticker must never become a routable prefix or another key.
+            if len(parts) != len(IDENTITY_FIELDS) or not SYMBOL.fullmatch(parts[0]):
+                reviews[label] = {"reason": "IOL_SYMBOL_NOT_ROUTABLE", "checked_at": at.isoformat(),
+                                  "catalog_status": state, "capability": cap, **release}
+                continue
             row = prior.get(label)
             if isinstance(row, dict):
                 try:
@@ -291,11 +298,6 @@ def collect_review(client, *, db_path, root, now=None):
                                 reviews[label]["native_economics"] = projected["iol_native_debt_economics"]
                 except READ_ERRORS:
                     pass
-        # Invalid transport keys need no provider slot. Keep them visible.
-        for label, (state, cap) in pool.items():
-            if not SYMBOL.fullmatch(label.split("|")[0]):
-                reviews[label] = {"reason": "IOL_SYMBOL_NOT_ROUTABLE", "checked_at": at.isoformat(),
-                                  "catalog_status": state, "capability": cap, **release}
         # A newer native contradiction invalidates this asset receipt.
         # Force re-observation on the next turn without touching the veto.
         for rejected in db.execute("""SELECT ticker,instrument_type,market,currency,settlement,rejected_at

@@ -66,10 +66,10 @@ def run(job_name: str) -> None:
         from i_auto_tuner import AutoTuner
         AutoTuner().run_monthly_autotune()
     elif job_name == "data_retention":
-        # La lógica ya auditada permanece como fuente única en j_main. La
-        # importación pesada ocurre una vez al mes y el proceso termina luego.
-        import j_main
-        j_main.run_monthly_data_retention_job()
+        # Obsolete monolithic purge remains HOLD (A244). Do not import the
+        # retired trading motor merely to reach its unconditional denial:
+        # import-time provider/config/log initialization is not authorized.
+        raise RuntimeError("RC6_RETENTION_PHYSICAL_PURGE_BLOCKED_PIN_PIT_UNVERIFIED")
     elif job_name == "news_scan":
         import r_news_engine_247
         r_news_engine_247.run_continuous_scan()

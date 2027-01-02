@@ -58,19 +58,6 @@ def restore_exact_hold_fixture(destination):
         assert inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail
         assert len(data) == size and hashlib.sha256(data).hexdigest() == expected_sha256
         (destination / name).write_bytes(data)
-    # The emergency diagnostic successor is independently sealed. The old
-    # HOLD fixture must restore exact predecessor workflow bytes rather
-    # than accidentally exercise a new active job on historical policy.
-    from scripts import rc6_root_storage_bootstrap_authority as bootstrap
-    workflow = destination / bootstrap.WORKFLOW
-    # A partial attested-key fixture restores only _HOLD_FILES and has no
-    # host workflow. The full catalogue restores the pinned prior bytes.
-    if workflow.exists():
-        workflow.write_bytes(bootstrap.project_previous(workflow.read_bytes()))
-    # Bootstrap source paths are only in the current diagnostic catalogue.
-    # Neither full nor partial historical test fixtures carry this successor.
-    for path in guard.ROOT_STORAGE_BOOTSTRAP_PATHS:
-        (destination / path).unlink(missing_ok=True)
 
 
 @pytest.fixture
@@ -91,6 +78,11 @@ def repo(tmp_path):
     # still runs against exact predecessor HOLD bytes, not YAML regenerated
     # by flipping booleans or removing the current authority controls.
     restore_exact_hold_fixture(tmp_path)
+    # The historical HOLD copy cannot inherit the exact current managed
+    # inspection successor. Restore the independently pinned old workflow.
+    held_rootless = (ROOT / "tests/fixtures/rc6_exact_rootless_hold_workflow_20270101.yml").read_bytes()
+    assert hashlib.sha256(held_rootless).hexdigest() == "eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d"
+    (work / ROOTLESS).write_bytes(held_rootless)
     # Archived exact old Predeploy and manifest restored above. Only modern
     # managed fixture copies the successor source inventories: the prior HOLD
     # verifier does not bind these successor-only paths.

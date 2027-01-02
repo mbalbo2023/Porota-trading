@@ -62,8 +62,31 @@ def _same(left, right, tolerance):
         return False
     a, b = left.get("value"), right.get("value")
     if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
-        return math.isclose(a, b, rel_tol=tolerance, abs_tol=1e-12)
+        if a == b:
+            return True
+        try:
+            return math.isclose(a, b, rel_tol=tolerance, abs_tol=1e-12)
+        except OverflowError:
+            # An extreme comparison cannot establish agreement. Preserve
+            # primary evidence and request review rather than aborting.
+            return False
     return a == b
+
+
+def _evidence_serializable(value):
+    # Fast path for normal scalar provider fields; strict canonical digest
+    # handles nested mappings and other allowed historical value shapes.
+    if value is None or type(value) in (str, bool):
+        return True
+    if type(value) is int and value.bit_length() <= 1024:
+        return True
+    if type(value) is float:
+        return math.isfinite(value)
+    try:
+        digest(value)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return False
+    return True
 
 
 def resolve_field(candidates, *, as_of, ttl_seconds=120, static=False, tolerance_fraction=0):
@@ -75,9 +98,14 @@ def resolve_field(candidates, *, as_of, ttl_seconds=120, static=False, tolerance
     Static inputs may prove availability without a native publication clock;
     that clock stays None and cannot become a quote/event freshness claim.
     """
+    try:
+        if not math.isfinite(tolerance_fraction) or tolerance_fraction < 0:
+            raise ValueError("INVALID_TOLERANCE_FRACTION")
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("INVALID_TOLERANCE_FRACTION") from exc
     at = stamp(as_of)
     latest, unavailable, overflowing_paths = {}, [], set()
-    input_count = 0
+    input_count = unavailable_count = 0
     for raw in candidates:
         if not isinstance(raw, Mapping):
             continue
@@ -95,9 +123,17 @@ def resolve_field(candidates, *, as_of, ttl_seconds=120, static=False, tolerance
                "unit": row.get("unit"), "valid": row.get("valid", True) is True,
                "field_origin_status": "COMPOSITE_COMPLEMENT_ORIGIN" if "+" in source and source_rank(source) != 0 else "EXPLICIT_SOURCE_ORIGIN",
                "native_reason": row.get("native_reason")}
+        # The evidence digest/JSON publication is strict. Quarantine values
+        # that cannot be represented instead of aborting the whole resolver;
+        # the invalid latest row still supersedes older observations.
+        if not (_evidence_serializable(row["value"]) and _evidence_serializable(row["unit"])
+                and _evidence_serializable(row["native_reason"])):
+            row.update(value=None, unit=None, valid=False, native_reason="SOURCE_VALUE_INVALID")
         if not received or received > at:
             row["rejection_reason"] = "NOT_AVAILABLE_AT_CUTOFF" if received else "RECEIPT_CLOCK_MISSING"
-            unavailable.append(row)
+            unavailable_count += 1
+            if len(unavailable) < MAX_FIELD_EVIDENCE:
+                unavailable.append(row)
             continue
         static_available = bool(static and not native and not declared_native and source and row["valid"] and row["value"] is not None)
         if static_available and ttl_seconds is not None and (at-received).total_seconds() > ttl_seconds:
@@ -125,32 +161,39 @@ def resolve_field(candidates, *, as_of, ttl_seconds=120, static=False, tolerance
             else:
                 overflowing_paths.add(scope)
     active, conflicts, rejected = [], [], []
+    rejected_count = 0
     for scope, rows in sorted(latest.items()):
         distinct = {digest({k: row[k] for k in ("value", "unit", "valid", "source_at", "rejection_reason")}) for row in rows}
         if len(distinct) > 1 or scope in overflowing_paths:
-            conflicts.append({"reason": "DUPLICATE_SOURCE_EVIDENCE_CONFLICT", "source": scope[0], "source_path": scope[1],
-                              "evidence": rows[:MAX_FIELD_EVIDENCE]})
-            # No value wins a same-clock conflict from this path.
-            rejected.extend(rows)
+            if len(conflicts) < MAX_FIELD_EVIDENCE:
+                conflicts.append({"reason": "DUPLICATE_SOURCE_EVIDENCE_CONFLICT", "source": scope[0], "source_path": scope[1],
+                                  "evidence": rows[:MAX_FIELD_EVIDENCE]})
+            # No value wins a same-clock conflict from this path. Keep exact
+            # total counts, but retain only the bounded report prefix.
+            rejected_count += len(rows)
+            rejected.extend(rows[:MAX_FIELD_EVIDENCE - len(rejected)])
         elif rows[0]["rejection_reason"]:
-            rejected.append(rows[0])
+            rejected_count += 1
+            if len(rejected) < MAX_FIELD_EVIDENCE:
+                rejected.append(rows[0])
         else:
             active.append(rows[0])
     active.sort(key=lambda r: (source_rank(r["source"]), r["source_path"]))
     chosen = active[0] if active else None
     if chosen:
         for candidate in active[1:]:
-            if not _same(chosen, candidate, tolerance_fraction):
+            if len(conflicts) < MAX_FIELD_EVIDENCE and not _same(chosen, candidate, tolerance_fraction):
                 conflicts.append({"reason": "SOURCE_FIELD_DISCREPANCY_REVIEW_REQUIRED",
                     "primary": chosen, "complement": candidate})
+    candidate_count = len(active) + rejected_count + unavailable_count
     result = {"value": chosen["value"] if chosen else None,
         "status": ("VERIFIED_STATIC_INPUT" if static else "OBSERVED_FRESH") if chosen else "NO_VERIFICADO",
         "authority_policy": VERSION, "review_required": bool(conflicts),
         "conflicts": conflicts[:MAX_FIELD_EVIDENCE],
-        "candidates": (active + rejected + unavailable)[:MAX_FIELD_EVIDENCE],
-        "candidate_count": len(active) + len(rejected) + len(unavailable),
+        "candidates": (active[:MAX_FIELD_EVIDENCE] + rejected + unavailable)[:MAX_FIELD_EVIDENCE],
+        "candidate_count": candidate_count,
         "input_count": input_count,
-        "evidence_truncated": bool(overflowing_paths) or len(active) + len(rejected) + len(unavailable) > MAX_FIELD_EVIDENCE,
+        "evidence_truncated": bool(overflowing_paths) or candidate_count > MAX_FIELD_EVIDENCE,
         "provider_state": "NO_VERIFICADO", "entry_authority": False}
     if chosen:
         result.update({k: chosen[k] for k in ("source", "source_path", "authority", "source_at", "received_at", "unit", "field_origin_status")})

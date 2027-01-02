@@ -93,9 +93,26 @@ def assert_split_contract(legacy, rootless, policy, dockerfile):
         require(service['labels']['io.porota.project'] == 'rc6', 'ROOTLESS_PROJECT_LABEL_INVALID')
         require(service['env_file'] == [{'path': '${POROTA_ENV_DIR:?private_env_required}/' + role + '.env', 'format': 'raw'}], 'ROOTLESS_ROLE_ENV_INVALID')
         require(service['read_only'] is True, 'ROOTLESS_READONLY_REQUIRED')
+        # Fail earlier on the isolation already required by the host's
+        # pre-start container inspection. Never wait until image transfer.
+        network_mode = service.get('network_mode', '')
+        require(service.get('privileged', False) is False and
+                service.get('cap_drop') == ['ALL'] and
+                service.get('cap_add', []) == [] and
+                service.get('security_opt') == ['no-new-privileges:true'] and
+                isinstance(network_mode, str) and
+                network_mode not in {'host', 'none'} and
+                not network_mode.startswith('container:') and
+                service.get('pid', '') != 'host' and
+                type(service.get('pids_limit')) is int and
+                0 < service['pids_limit'] <= 512 and
+                service.get('user') == '0:0' and
+                service.get('working_dir') == '/app' and
+                service.get('init') is True, 'ROOTLESS_ISOLATION_REQUIRED')
         # Mode/capability values are pinned by host-generated role env.
         env = service.get("environment", {})
         require(isinstance(env, dict) and (not set(env) & {'DASHBOARD_OPERATION_MODE', 'EXECUTION_MODE', 'REAL_ORDER_CAPABILITY', 'ALLOW_REAL_ORDERS'}), 'ROOTLESS_MODE_OVERRIDE_DENIED')
+    require(services['observer'].get('ports', []) == [], 'OBSERVER_PORT_BOUNDARY_REQUIRED')
     require(services['dashboard']['ports'] == ['127.0.0.1:8000:8000'], 'DASHBOARD_LOOPBACK_REQUIRED')
 
 

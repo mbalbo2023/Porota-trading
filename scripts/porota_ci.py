@@ -207,6 +207,8 @@ def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, pro
                      "GOVERNED_SHARD_QUORUM_REJECTED",
                      "GOVERNED_SHARD_IN_PROGRESS",
                      "MANAGED_CI_RECEIPT_UNVERIFIED",
+                     "A14_IMAGE_PRIOR_ARCHIVE_UNVERIFIED", "A14_IMAGE_PRIVATE_LANES_REQUIRED",
+                     "A14_IMAGE_PRODUCT_QUORUM_UNVERIFIED", "A14_IMAGE_CONTEXT_REQUIRED",
                      "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED"}:
         raise ValueError("CI_RECEIPT_PHASE_INVALID")
     safe = {}
@@ -307,7 +309,7 @@ def _image_worker_count(root, oom_count):
     return 1
 
 
-def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_ci=None):
+def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_ci=None, a14_archive=None):
     """Elevate an EXACT image JUnit quorum, never a pilot label by itself.
 
     Existing runner auto-collects all nodeids, verifies each retirement against
@@ -316,12 +318,43 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
     """
     from scripts import rc6_ci_parallel_runner as shard_runner
 
+    from scripts import porota_release as release
+    from scripts import rc6_a14_canonical_route as route
+    from scripts import rc6_a14_prior_archive as prior
+    from scripts import rc6_a14_provisioner_supplement as provisioner
+
+    # The protected caller acquired a sanitized, exact historical certificate.
+    # Revalidate it against current source inside the immutable tested image.
+    try:
+        a14_archive = route.reviewed_archive(root, "product", acquired=a14_archive)
+        plan_sha = certificate_sha = None
+        expected_history = None
+        expected_supplement = None
+        if a14_archive is not None:
+            if managed_ci is None:
+                raise ValueError("A14_IMAGE_MANAGED_CI_REQUIRED")
+            plan_raw = (root / route.PLAN).read_bytes()
+            mapping = route.parse_plan(plan_raw)["product"]
+            raw = route._read_private(a14_archive, 2*1024*1024)
+            expected_history = prior.verify_projection("product", raw, mapping, route.CENSUSES["product"])
+            expected_supplement = provisioner.verify_acquired_member(
+                Path(a14_archive).with_name(provisioner.ACQUIRED_MEMBER_NAME))
+            plan_sha, certificate_sha = route.sha(plan_raw), route.sha(raw)
+    except (ValueError, OSError, TypeError):
+        return _failclosed_start_receipt(output, identity, "A14_IMAGE_PRIOR_ARCHIVE_UNVERIFIED")
+
     previous_temp = os.environ.get("RUNNER_TEMP")
     # /var/tmp is disk-backed only if the existing scratch guard verifies it;
     # fail closed otherwise. Docker image checkout /app must remain untouched.
     os.environ["RUNNER_TEMP"] = "/var/tmp"
     before = _cgroup_oom_kills()
     workers = _image_worker_count(Path(root), before) if managed_ci is not None else 1
+    if a14_archive is not None and workers != 2:
+        if previous_temp is None:
+            os.environ.pop("RUNNER_TEMP", None)
+        else:
+            os.environ["RUNNER_TEMP"] = previous_temp
+        return _failclosed_start_receipt(output, identity, "A14_IMAGE_PRIVATE_LANES_REQUIRED")
     receipt_lock = threading.RLock()
     latest_progress = None
     latest_diagnostic = None
@@ -353,6 +386,7 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
                     output_junit=Path(temp) / "governed-tests.xml",
                     progress=on_progress, sdk_profiles=True,
                     diagnostic_progress=on_diagnostic,
+                    **({"a14_archive": a14_archive} if a14_archive is not None else {}),
                     **({"governed_concurrent": True, "schedule_diagnostic": schedule_observations.append}
                        if workers == 2 else {}))
             except (shard_runner.ParallelRunnerRed, OSError, ValueError,
@@ -464,6 +498,18 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
         and proof.get("worker_isolation") == "PRIVATE_CHECKOUT_PER_WORKER"
         and type(phases) is dict and set(phases) == {"collect", "parallel_test", "quorum"}
         and all(type(value) is int and 0 <= value <= 3600000 for value in phases.values())))
+    try:
+        a14_proof = release.a14_product_receipt(
+            proof.get("a14_route"), plan_sha=plan_sha, certificate_sha=certificate_sha,
+            executed=proof.get("discovered"), retired=proof.get("retired_testcases"),
+            globally_discovered=proof.get("globally_discovered"))
+        if (("a14_route" in proof) != (a14_archive is not None)
+                or (expected_history is not None and any(a14_proof.get(k) != v
+                        for k, v in expected_history.items()))
+                or (expected_supplement is not None and a14_proof.get("supplemental_provisioner") != expected_supplement)):
+            raise ValueError("A14_IMAGE_ROUTE_MISMATCH")
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return _failclosed_start_receipt(output, identity, "A14_IMAGE_PRODUCT_QUORUM_UNVERIFIED")
     valid = (
         sdk_valid and parallel_valid
         and proof.get("status") == "GREEN_QUORUM_OFFLINE_ONLY"
@@ -479,8 +525,6 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
         and proof.get("executed") == proof["discovered"]
         and type(proof.get("retired_testcases")) is int
         and proof["retired_testcases"] >= len(retirement)
-        and proof.get("globally_discovered") ==
-            proof["discovered"] + proof["retired_testcases"]
         and proof.get("retired") == sorted(retirement)
         and (managed_ci is None or
              type(proof.get("collection_sha256")) is str
@@ -508,6 +552,8 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
         "automatic_deploy": False,
         "sdk_partition": sdk_proof,
     }
+    if a14_proof is not None:
+        receipt["a14_route"] = a14_proof
     if workers == 2:
         receipt.update(worker_isolation=proof["worker_isolation"], phase_elapsed_ms=phases,
                        cgroup_oom_kill_delta=0, cgroup_oom_status="NO_OOM_KILL_EVENT_OBSERVED")
@@ -531,7 +577,7 @@ def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_
     return receipt
 
 
-def run_code_tests(root, output, identity, *, managed_ci_receipt=None):
+def run_code_tests(root, output, identity, *, managed_ci_receipt=None, a14_prior_evidence=None):
     root, output = Path(root).resolve(), Path(output).resolve()
     _failclosed_start_receipt(output, identity, "PYTEST_PRECHECK_PENDING")
     from scripts import rc6_dual_suite_plan as dual
@@ -565,6 +611,10 @@ def run_code_tests(root, output, identity, *, managed_ci_receipt=None):
             raise ValueError("MANAGED_CI_RECEIPT_UNVERIFIED")
     except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
         return _failclosed_start_receipt(output, identity, "MANAGED_CI_RECEIPT_UNVERIFIED")
+    if not image_branch and (a14_prior_evidence is not None or
+                             (root / release.A14_PLAN_PATH).exists() or
+                             (root / release.A14_PLAN_PATH).is_symlink()):
+        return _failclosed_start_receipt(output, identity, "A14_IMAGE_CONTEXT_REQUIRED")
     arguments, retirement = _policy(root)
     if managed_ci is None and dual.release_receipt_blocked(root):
         # Source engineering can run the exact pilot partition separately,
@@ -576,8 +626,10 @@ def run_code_tests(root, output, identity, *, managed_ci_receipt=None):
     # roots still use the historical single-process test harness unchanged.
     if image_branch:
         if managed_ci is not None:
-            return _governed_serial_shard_tests(root, output, identity, retirement, managed_ci=managed_ci)
-        return _governed_serial_shard_tests(root, output, identity, retirement)
+            return _governed_serial_shard_tests(root, output, identity, retirement, managed_ci=managed_ci,
+                                                **({"a14_archive": a14_prior_evidence} if a14_prior_evidence is not None else {}))
+        return _governed_serial_shard_tests(root, output, identity, retirement,
+                                            **({"a14_archive": a14_prior_evidence} if a14_prior_evidence is not None else {}))
     environment = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                        POROTA_CI_RECEIPT_PATH=str(output), POROTA_CI_IDENTITY=json.dumps(identity),
                        PYTHONDONTWRITEBYTECODE="1")
@@ -626,6 +678,8 @@ def main():
     parser.add_argument("--image-id", required=True)
     parser.add_argument("--managed-ci-receipt", type=Path,
                         help="Read-only outer GitHub managed-CI coordinate receipt; never authenticates GitHub locally")
+    parser.add_argument("--a14-prior-evidence", type=Path,
+                        help="Read-only outer authenticated exact historical product certificate")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
@@ -634,7 +688,8 @@ def main():
     _failclosed_start_receipt(args.output, identity, "SOURCE_PRECHECK_PENDING")
     from scripts.porota_image_source_identity import verify_source_identity
     verify_source_identity(args.source_sha, args.source_tree)
-    receipt = run_code_tests(root, args.output, identity, managed_ci_receipt=args.managed_ci_receipt)
+    receipt = run_code_tests(root, args.output, identity, managed_ci_receipt=args.managed_ci_receipt,
+                             a14_prior_evidence=args.a14_prior_evidence)
     print(json.dumps(receipt, sort_keys=True))
     return 0 if receipt["status"] == "PASS" else 1
 

@@ -1,4 +1,5 @@
 """View adapters to factual PAPER sources."""
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -859,19 +860,85 @@ def artifact(p, kind):
                 page_state, p.offset, captured, page_reason)
 
 
-def logs(p):
+_EXPORT_LOG_NAMES = ("observer_runtime.log", "bot_runtime.log", "dashboard_runtime.log")
+_LOG_TAIL_BYTES = 64 * 1024
+_EXPORT_MANIFEST_BYTES = 16 * 1024
+
+
+def _published_export_logs(root_fd):
+    """Exact fixed-name exporter receipt, never an unbounded directory scan."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with os.fdopen(os.open("runtime_log_export_status.json", flags, dir_fd=root_fd), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return {}
+        raw = stream.read(_EXPORT_MANIFEST_BYTES + 1)
+    if len(raw) > _EXPORT_MANIFEST_BYTES:
+        return {}
+    try:
+        receipt = json.loads(raw)
+        rows = receipt.get("files")
+        if (receipt.get("state") != "OK" or not isinstance(rows, list)
+                or not 1 <= len(rows) <= len(_EXPORT_LOG_NAMES)):
+            return {}
+        result = {}
+        for row in rows:
+            name, size, mtime = row.get("file"), row.get("bytes"), row.get("mtime_ns")
+            if (name not in _EXPORT_LOG_NAMES or name in result
+                    or type(size) is not int or size < 0 or type(mtime) is not int):
+                return {}
+            result[name] = (size, mtime)
+        return result
+    except (ValueError, TypeError, AttributeError):
+        return {}
+
+
+def logs(p, *, diagnostic_export=False):
     # Read only the tail of one fixed snapshot, never invoke journalctl/systemd.
     configured = os.getenv("POROTA_SHARED_LOG_DIR") or os.getenv("LOG_DIR")
     root = Path(configured) if configured else Path("data/logs") if Path("data/logs").is_dir() else p.store.path.parent / "logs"
-    target = next((root / name for name in ("observer_runtime.log", "bot_runtime.log", "dashboard_runtime.log", "trading_bot.log", "observer.log") if (root / name).is_file() and not (root / name).is_symlink()), root / "observer_runtime.log")
     try:
-        with os.fdopen(os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return Page("sanitized log snapshot", reason="LOG_NOT_REGULAR")
-            stream.seek(0, 2)
-            size = stream.tell()
-            stream.seek(max(0, size - 64 * 1024))
-            raw = stream.read(64 * 1024).decode("utf-8", "replace")
+        with ExitStack() as stack:
+            root_fd = None
+            expected = None
+            if diagnostic_export:
+                # ZIP downloads may never fall back to unsanitized application logs.
+                if root.resolve(strict=True) != root.absolute():
+                    return Page("sanitized log snapshot", reason="LOG_ROOT_ALIAS")
+                root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, root_fd)
+                published = _published_export_logs(root_fd)
+                name = next((name for name in _EXPORT_LOG_NAMES if name in published), None)
+                if name is None:
+                    return Page("sanitized log snapshot", reason="LOG_EXPORT_UNVERIFIED")
+                target = root / name
+                expected = published[name]
+                opened = name
+            else:
+                target = next((root / name for name in (*_EXPORT_LOG_NAMES, "trading_bot.log", "observer.log") if (root / name).is_file() and not (root / name).is_symlink()), root / "observer_runtime.log")
+                opened = target
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+            with os.fdopen(os.open(opened, flags, dir_fd=root_fd), "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    return Page("sanitized log snapshot", reason="LOG_NOT_REGULAR")
+                if expected is not None and (before.st_size, before.st_mtime_ns) != expected:
+                    return Page("sanitized log snapshot", reason="LOG_EXPORT_UNVERIFIED")
+                stream.seek(0, 2)
+                size = stream.tell()
+                stream.seek(max(0, size - _LOG_TAIL_BYTES))
+                raw = stream.read(_LOG_TAIL_BYTES).decode("utf-8", "replace")
+                if expected is not None:
+                    after = os.fstat(stream.fileno())
+                    if (after.st_size, after.st_mtime_ns) != expected:
+                        return Page("sanitized log snapshot", reason="LOG_EXPORT_UNVERIFIED")
+            if diagnostic_export and size > _LOG_TAIL_BYTES:
+                # A tail can begin inside a credential; do not export that fragment.
+                raw = raw.split("\n", 1)[1] if "\n" in raw else ""
+        if diagnostic_export:
+            from rc6_secret_redaction import redact_diagnostic_text
+            # Redact the entire bounded tail before splitting it: historical
+            # exact-value handling also covered credentials with newlines.
+            raw = redact_diagnostic_text(raw)
         lines = raw.splitlines()[-10:]
         rows = []
         for line in lines:
@@ -885,7 +952,7 @@ def logs(p):
                          "release": release[0] if release else "Sin SHA explícito en la línea.",
                          "wait_ms": wait[1] if wait else None})
         return Page("bounded sanitized log snapshot (10 lines / 64 KiB tail)", rows, len(rows), "AVAILABLE")
-    except OSError:
+    except (OSError, RuntimeError):
         return Page("sanitized log snapshot", reason="LOG_NOT_PUBLISHED")
 
 

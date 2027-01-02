@@ -222,7 +222,9 @@ def read_verified_freeze(connection: sqlite3.Connection, decision_key: str
 def _private_ed25519_key(path: Path):
     """Load only a private 0600 RAW key in the independent observer process."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    # Classify the opened inode without waiting for a FIFO peer. For a
+    # regular key file O_NONBLOCK leaves the existing bounded read unchanged.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1

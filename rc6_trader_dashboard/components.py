@@ -10,6 +10,8 @@ import re
 
 from .primitives import UNKNOWN, TZ, decimal_amount, series_label
 
+MAX_DISPLAY_ADJUSTED = 80
+
 
 def e(value):
     return escape(str(value), quote=True)
@@ -39,7 +41,9 @@ def number(value, decimals=2):
         return UNKNOWN
     try:
         result = Decimal(str(value))
-        if not result.is_finite():
+        # Decimal fixed-point rendering expands compact positive exponents.
+        # Apply the existing exact-number magnitude ceiling before allocation.
+        if not result.is_finite() or (result and result.adjusted() > MAX_DISPLAY_ADJUSTED):
             return UNKNOWN
         return f"{result:,.{decimals}f}".replace(",", "_").replace(".", ",").replace("_", ".")
     except (InvalidOperation, ValueError):
@@ -301,7 +305,7 @@ def value_html(row, field):
         return "<ul>" + "".join(f"<li>{definition_list(evaluation, columns)}</li>" for evaluation in value) + "</ul>"
     if field.kind in {"exact_cash", "exact_number"}:
         amount = decimal_amount(value)
-        if amount is None or abs(amount.adjusted()) > 80 or len(amount.as_tuple().digits) > 80:
+        if amount is None or abs(amount.adjusted()) > MAX_DISPLAY_ADJUSTED or len(amount.as_tuple().digits) > 80:
             return unverified(field_reason(row, field, value))
         raw = format(amount, "f")
         digits = -amount.as_tuple().exponent

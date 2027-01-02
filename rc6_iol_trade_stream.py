@@ -86,7 +86,13 @@ def _ack(socket, label, on_trade, *, clock=None, active=None):
     raise TimeoutError("IOL_TRADE_STREAM_ACK_TIMEOUT")
 
 
-def last_trade(message, received):
+def _event_clock_valid(event, received, arrived):
+    # Keep knowledge time conservative (post-decode), but never accept a native
+    # event after the earlier socket receipt or during a backwards clock step.
+    return event <= received if arrived is None else event <= arrived <= received
+
+
+def last_trade(message, received, *, arrived=None):
     """Parse a documentary T event without accepting a quote, Book or HTTP clock."""
     if (message.get("type"), message.get("code")) != ("T", 200):
         return None
@@ -102,7 +108,7 @@ def last_trade(message, received):
         shares = decimal_value(payload.get("X"), "IOL trade volume", positive=True)
     except (ValueError, TypeError, ArithmeticError):
         return None
-    if at > received:
+    if not _event_clock_valid(at, received, arrived):
         return None
     evidence = {"trade_at": at.isoformat(), "received_at": received.isoformat(),
                 "price": str(price), "shares": str(shares), "transport_key": list(key)}
@@ -116,7 +122,7 @@ def last_trade(message, received):
     return key, evidence
 
 
-def _best_quote(message, received):
+def _best_quote(message, received, *, arrived=None):
     """IOL BBO for ranking; no quote returned here can authorize a fill."""
     if (message.get("type"), message.get("code")) != ("Q", 200):
         return None
@@ -128,7 +134,7 @@ def _best_quote(message, received):
         return None
     try:
         quote_at = aware_datetime(payload.get("D")).astimezone(timezone.utc)
-        if quote_at > received or len(payload["V"]) != 2:
+        if not _event_clock_valid(quote_at, received, arrived) or len(payload["V"]) != 2:
             return None
         sides = {}
         for item in payload["V"]:
@@ -481,9 +487,12 @@ class IOLTradeStream:
             if message.get("type") == "B":
                 return  # No B subscription or alternate book consumer exists.
             if message.get("type") == "Q" and self._quotes_enabled:
-                sample, field = _best_quote(message, received), "quote_at"
+                parser, field = _best_quote, "quote_at"
             else:
-                sample, field = last_trade(message, received), "trade_at"
+                parser, field = last_trade, "trade_at"
+            # All session receives must carry the pre-decode receipt clock.
+            # A missing clock follows the same fail-closed frame path below.
+            sample = None if arrived is None else parser(message, received, arrived=arrived)
             if sample is None:
                 # A malformed T frame explicitly for the pinned transport
                 # key might hide a second matching print. It does not become
@@ -549,7 +558,7 @@ class IOLTradeStream:
             tick = time.monotonic()
             if tick >= ping_at:
                 _send(socket, "ping")
-                if not _ack(socket, "Pong", record, active=session_open):
+                if not _ack(socket, "Pong", record, clock=self._clock, active=session_open):
                     return
                 ping_at = time.monotonic() + HEARTBEAT_SECONDS
             if tick >= sync_at and (pool is None or pool._subscriptions_allowed()):

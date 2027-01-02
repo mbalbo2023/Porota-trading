@@ -44,6 +44,18 @@ def init_schema(store):
         CREATE TRIGGER IF NOT EXISTS paper_spot_exit_facts_no_delete
             BEFORE DELETE ON paper_spot_exit_facts BEGIN
                 SELECT RAISE(ABORT,'IMMUTABLE_SPOT_EXIT_FACT'); END;
+        -- REPLACE can skip DELETE triggers with recursive_triggers=OFF.
+        -- Reject every possible uniqueness collision before SQLite removes a receipt.
+        CREATE TRIGGER IF NOT EXISTS paper_spot_exit_facts_no_replace
+            BEFORE INSERT ON paper_spot_exit_facts
+            WHEN EXISTS(SELECT 1 FROM paper_spot_exit_facts WHERE id=NEW.id)
+                OR (NEW.kind IN ('START','END') AND EXISTS(
+                    SELECT 1 FROM paper_spot_exit_facts
+                    WHERE paper_id=NEW.paper_id AND kind=NEW.kind AND kind IN ('START','END')))
+                OR (NEW.kind='OBSERVATION' AND EXISTS(
+                    SELECT 1 FROM paper_spot_exit_facts
+                    WHERE paper_id=NEW.paper_id AND book_us=NEW.book_us AND kind='OBSERVATION'))
+            BEGIN SELECT RAISE(ABORT,'IMMUTABLE_SPOT_EXIT_FACT'); END;
         """)
 
 

@@ -57,6 +57,8 @@ LEGACY_LAUNCHER_SHA256 = "b7d04b707d5ee583e82e7f000fc375734953a39a61cb64ba9b8da7
 BOOTSTRAP_LAUNCHER_SHA256 = "98a0f7fcbe197743e1d5ab0542b95d14862a7b6a30fdb6b2296beb1bfd9fdca5"
 # Exact #322 writer-intent launcher (reader used O_RDWR in hardened units).
 WRITER_INTENT_V2_LAUNCHER_SHA256 = "05fe298d9b5a9c1a06760ab2328ba1fc69cf589158664c66ab97802db8f116c4"
+# Exact read-only V2 predecessor prior to optimization-safe custody checks.
+READONLY_WRITER_INTENT_V2_LAUNCHER_SHA256 = "296e5e9049fbc8e73736209061f38266eaae5bb0440f7cb6cd7123866569e782"
 # These existing non-privileged units run checkout files rather than the
 # versioned scheduler dispatcher. Install their narrowly scoped sources too.
 PRESERVED_SOURCE_UNITS = {
@@ -254,7 +256,7 @@ def no_alias(path):
 def read_regular(path, limit=131072):
     path = no_alias(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
         raise Hold("REQUIRED_FILE_UNREADABLE") from exc
     try:
@@ -703,7 +705,7 @@ def private_lock_fd(path, uid, *, create=False, existing_fd=None):
     try:
         if fd is None:
             flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
-            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         meta, named = os.fstat(fd), path.lstat()
         require(stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and
                 meta.st_nlink == 1 and not meta.st_mode & 0o077 and
@@ -720,7 +722,7 @@ def scheduler_launcher_plan(identity):
     from scripts.porota_rootless_jobs import LAUNCHER
     path = no_alias(identity.state / SCHEDULER_LAUNCHER)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             meta, named = os.fstat(fd), path.lstat()
             require(stat.S_ISREG(meta.st_mode) and meta.st_uid == identity.uid and
@@ -736,7 +738,8 @@ def scheduler_launcher_plan(identity):
     target = LAUNCHER.encode()
     observed = hashlib.sha256(raw).hexdigest()
     expected = hashlib.sha256(target).hexdigest()
-    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, WRITER_INTENT_V2_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
+    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, WRITER_INTENT_V2_LAUNCHER_SHA256,
+                         READONLY_WRITER_INTENT_V2_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
     return {"dev": meta.st_dev, "ino": meta.st_ino, "sha256": observed,
             "expected_sha256": expected}, target
 
@@ -1489,6 +1492,15 @@ def required_free_bytes(release):
             2 * members["porota-deploy-bundle-v2.tgz"]["bytes"] + 2147483648)
 
 
+def require_inode_reserve(path, minimum, reason):
+    from scripts.rc6_disk_space_guard import inode_reserve_satisfied
+    try:
+        probe = os.statvfs(path)
+    except OSError:
+        raise Hold(reason) from None
+    require(inode_reserve_satisfied(probe, minimum), reason)
+
+
 def image_present(docker, image_id):
     ids = docker.call("image", "ls", "--all", "--quiet", "--no-trunc").splitlines()
     require(all(IMAGE_ID.fullmatch(value) for value in ids), "IMAGE_INVENTORY_UNVERIFIED")
@@ -2084,18 +2096,52 @@ class Host:
         return running or predecessor.get("Restarting") is True
 
     def retirement_lock_held(self, fd):
-        # The very same file descriptor yielded by deploy_owner_lock is
-        # required, and a separately opened descriptor must see its EX lock.
+        # Contention on an independent fd alone does not identify the lock
+        # owner or mode: another owner or even our own SH lock can block EX.
+        # Require kernel fdinfo evidence for the supplied open description,
+        # exact named inode, this owner process and a whole-file WRITE flock.
+        # This is a point-in-time cooperative lock check, NOT a mandatory B4
+        # fence against writers that replace names or ignore advisory locks.
         lock = self.identity.state / "deploy.lock"
-        require(type(fd) is int, "RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED")
-        private_lock_fd(lock, self.identity.uid, existing_fd=fd)
+        reason = "RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED"
+        require(type(fd) is int and fd >= 0, reason)
+
+        def verify_description():
+            private_lock_fd(lock, self.identity.uid, existing_fd=fd)
+            try:
+                meta = os.fstat(fd)
+                with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+                    raw = info.read(4097)
+                require(len(raw) <= 4096, reason)
+                rows = [line for line in raw.splitlines() if line.startswith(b"lock:")]
+                require(len(rows) == 1, reason)
+                match = re.fullmatch(
+                    rb"lock:\s+[0-9]+:\s+FLOCK\s+ADVISORY\s+WRITE\s+"
+                    rb"([0-9]+)\s+([0-9a-fA-F]+):([0-9a-fA-F]+):([0-9]+)\s+0\s+EOF", rows[0])
+                require(match is not None, reason)
+                pid, major, minor, ino = match.groups()
+                require(int(pid) == os.getpid() and
+                        (int(major, 16), int(minor, 16), int(ino)) ==
+                        (os.major(meta.st_dev), os.minor(meta.st_dev), meta.st_ino), reason)
+                after = os.fstat(fd)
+                require((after.st_dev, after.st_ino) == (meta.st_dev, meta.st_ino), reason)
+            except (OSError, ValueError, OverflowError) as exc:
+                raise Hold(reason) from exc
+            private_lock_fd(lock, self.identity.uid, existing_fd=fd)
+            return meta.st_dev, meta.st_ino
+
+        expected_inode = verify_description()
         probe = private_lock_fd(lock, self.identity.uid)
         try:
+            probe_meta = os.fstat(probe)
+            require((probe_meta.st_dev, probe_meta.st_ino) == expected_inode, reason)
             try:
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                private_lock_fd(lock, self.identity.uid, existing_fd=probe)
+                require(verify_description() == expected_inode, reason)
                 return
-            raise Hold("RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED")
+            raise Hold(reason)
         finally:
             os.close(probe)
 
@@ -2545,6 +2591,7 @@ class Host:
     def deploy(self, release_dir, source_sha, source_tree, attempt, *, transition=None, guard=None,
                fi_admin=None):
         from scripts.porota_release import verify_release
+        from scripts.rc6_disk_space_guard import DISK_POLICY_PATH, verified_inode_minimum
         require(SHA.fullmatch(source_sha) and SHA.fullmatch(source_tree) and ATTEMPT.fullmatch(attempt),
                 "RELEASE_COORDINATES_INVALID")
         if fi_admin is not None:
@@ -2566,6 +2613,10 @@ class Host:
         manifest = read_regular(release_dir / "porota-deploy-bundle-v2-manifest.json", 2 * 1024**2)
         require(hashlib.sha256(manifest).hexdigest() ==
                 release["members"]["porota-deploy-bundle-v2-manifest.json"]["sha256"], "MANIFEST_CHANGED")
+        try:
+            min_inode = verified_inode_minimum(read_regular(REPO / DISK_POLICY_PATH, 65536), manifest)
+        except (OSError, KeyError, ValueError, TypeError, Hold):
+            raise Hold("ROOTLESS_DISK_POLICY_UNVERIFIED") from None
         require(IMAGE_ID.fullmatch(release["image_id"]), "IMAGE_ID_INVALID")
         self.receipt.update({key: release[key] for key in ("source_sha", "source_tree", "image_id")})
         self.receipt.update(download)
@@ -2730,6 +2781,8 @@ class Host:
                 "data_device": (self.root / "data").stat().st_dev}
             require(disk_before >= required, "ROOTLESS_DISK_CAPACITY")
             require(data_free >= 2147483648, "DATA_DISK_CAPACITY")
+            require_inode_reserve(self.identity.store, min_inode, "ROOTLESS_INODE_CAPACITY")
+            require_inode_reserve(self.root / "data", min_inode, "DATA_INODE_CAPACITY")
             self.receipt["release_manifest_sha256"] = persist_release(self.identity, release_dir, release, manifest)
             host_sources = preserved_source_plan(self.root, self.identity, release, manifest) if transition is None else []
             journal = directory / "receipt.json"
@@ -2766,6 +2819,8 @@ class Host:
                         "LOADED_IMAGE_SOURCE_MISMATCH")
                 require(shutil.disk_usage(self.identity.store).free >= 2147483648, "ROOTLESS_POSTLOAD_RESERVE")
                 require(shutil.disk_usage(self.root / "data").free >= 2147483648, "DATA_POSTLOAD_RESERVE")
+                require_inode_reserve(self.identity.store, min_inode, "ROOTLESS_POSTLOAD_INODE_RESERVE")
+                require_inode_reserve(self.root / "data", min_inode, "DATA_POSTLOAD_INODE_RESERVE")
                 self.receipt["phase"] = "MAPPING_PROBE"
                 self.receipt["uid_mapping"] = self.effective_mapping_probe(release["image_id"], attempt)
                 if self.receipt.get("market_provider") == "IOL_REST":

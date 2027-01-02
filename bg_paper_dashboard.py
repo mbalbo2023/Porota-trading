@@ -583,7 +583,7 @@ def _canonicalize(content, path=""):
 
 
 def snapshot(*, include_quotes=True):
-    state = (_rows("SELECT * FROM observer_state WHERE id=1") or [{"mode":_effective_mode(),"process_state":"STOPPED","session_state":"UNKNOWN","ppi_auth":"NOT_ATTEMPTED","real_orders_sent":0,"detail":"Observador todavía no iniciado."}])[0]
+    state = _observer_state_snapshot()
     # Quotes are a compatibility surface for explicit snapshot callers only.
     # Dashboard pages and the public operational-state API do not consume them,
     # so they must not scan/materialize the whole universe on every request.
@@ -621,8 +621,8 @@ def snapshot(*, include_quotes=True):
 def _observer_state_snapshot():
     return (_rows("SELECT * FROM observer_state WHERE id=1") or [{
         "mode": _effective_mode(), "process_state": "STOPPED", "session_state": "UNKNOWN",
-        "ppi_auth": "NOT_ATTEMPTED", "real_orders_sent": 0,
-        "detail": "Observador todavía no iniciado."
+        "ppi_auth": "NOT_ATTEMPTED", "real_orders_sent": None,
+        "detail": "Sin evidencia de observer_state en SQLite; estado NO_VERIFICADO."
     }])[0]
 
 
@@ -2360,14 +2360,25 @@ def sre_page(section="overview"):
         content=f"<h2>Base de datos</h2><div class='paper-grid'>{cards}</div><div class='paper-card'><p>{_e(count_note)}</p><table class='paper-table'><tr><th>Tabla</th><th>Filas</th><th>Esquema</th></tr>{rows}</table></div>"
     elif section=="performance":
         cycles=_rows("SELECT * FROM universe_cycle_metrics ORDER BY id DESC LIMIT 100") if _table("universe_cycle_metrics") else []
-        durations=[_num(r['duration_seconds']) for r in cycles]; failures=sum(int(r['failed_count']) for r in cycles); selected=sum(int(r['selected_count']) for r in cycles)
-        p95=sorted(durations)[max(0,int(len(durations)*.95)-1)] if durations else 0
-        failure_rate=failures/max(1,selected)
-        memory_bytes=_num(snap.get("memory_rss_bytes"))
+        durations=[r.get('duration_seconds') for r in cycles]
+        durations_valid=bool(durations) and all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in durations)
+        p95=sorted(durations)[math.ceil(len(durations)*.95)-1] if durations_valid else None
+        counts=[(r.get('failed_count'),r.get('selected_count')) for r in cycles]
+        counts_valid=bool(counts) and all(type(f) is int and type(n) is int and 0<=f<=n for f,n in counts)
+        failures=sum(f for f,_ in counts) if counts_valid else None
+        selected=sum(n for _,n in counts) if counts_valid else None
+        failure_rate=failures/selected if selected else None
+        memory_bytes=snap.get("memory_rss_bytes")
+        memory_valid=type(memory_bytes) is int and memory_bytes>0
+        # DASHBOARD_REFRESH_SECONDS is visual refresh, not a scanner budget.
+        # The legacy SRE RSS column is a high-water mark, not live RSS.
         cards="".join((
-            _card("Duración p95 del ciclo",f"{_locale_number(p95,2)} s","Presupuesto: 75% del intervalo","green" if p95<REFRESH_SECONDS*.75 else "red"),
-            _card("Errores de instrumentos",f"{failures}/{selected}",f"{_locale_number(failure_rate*100,1)}%","green" if failure_rate<.05 else "red"),
-            _card("Memoria observador",f"{_locale_number(memory_bytes/1048576,1)} MB","Máximo residente"+sample_label,metric_color(memory_bytes<512*1048576)),
+            _card("Duración p95 del ciclo",f"{_locale_number(p95,2)} s" if p95 is not None else "Sin medición",
+                  f"{len(cycles)} ciclos registrados; intervalo operativo no acreditado" if p95 is not None else "NO_VERIFICADO: muestras ausentes o inválidas","gray"),
+            _card("Errores de instrumentos",f"{failures}/{selected}" if failure_rate is not None else "Sin medición",
+                  f"{_locale_number(failure_rate*100,1)}% de la muestra registrada" if failure_rate is not None else "NO_VERIFICADO: sin denominador válido","gray"),
+            _card("Memoria observador",f"{_locale_number(memory_bytes/1048576,1)} MB" if memory_valid else "Sin medición",
+                  "Máximo residente; no acredita RSS actual"+sample_label if memory_valid else "NO_VERIFICADO: sin muestra válida","gray"),
         ))
         content=f"<h2>Performance</h2><div class='paper-grid'>{cards}</div>"
     elif section=="infrastructure":

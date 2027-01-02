@@ -438,8 +438,10 @@ def append_many(store,candles:Iterable[Candle],*,attempt_key=None,fill_missing_r
                             "already_present": already_present, "batch_semantics": "ATOMIC_BOUNDED"}
                 values = missing
                 key = sha256(_canonical_json([key, [_key(value) for value in values]]).encode()).hexdigest()
+            # The derived key is also a durable committed attempt identity.
+            # Replays must not remap an earlier receipt to a later ABA revision.
             prior=connection.execute('SELECT ordinal,version_id,payload_hash FROM history_batch_rows_v2 WHERE attempt_key=? ORDER BY ordinal',
-                                     (key,)).fetchall() if attempt_key is not None else []
+                                     (key,)).fetchall()
             if prior:
                 if len(prior)!=len(values):
                     raise ValueError('HISTORY_ATTEMPT_KEY_PAYLOAD_CONFLICT')
@@ -497,14 +499,30 @@ def read_as_of(connection,*,symbol,instrument_type,market,currency,settlement,as
             raise ValueError("HISTORY_SOURCE_REPORTED_KEY_INVALID")
     elif any(x in {"","UNKNOWN"} for x in identity):
         raise ValueError("HISTORY_IDENTITY_UNVERIFIED")
+    cut_at=instant(cut)
     rows=connection.execute("""SELECT v.* FROM history_versions_v2 v WHERE symbol=? AND instrument_type=?
         AND market=? AND currency=? AND settlement=? AND price_basis=? AND adjustment_basis=?
         AND version_known_at<=? AND date<=? ORDER BY date,source,version_known_at,id LIMIT 200001""",
-        (*identity,price_basis,adjustment_basis,cut,instant(cut).astimezone(ART).date().isoformat())).fetchall()
-    if len(rows)>200000: raise ValueError('HISTORY_READER_ROW_BUDGET_EXHAUSTED')
+        (*identity,price_basis,adjustment_basis,cut,cut_at.astimezone(ART).date().isoformat()))
     by_source={}
-    for row in rows:
-        if instant(row["version_known_at"])<=instant(cut): by_source[(row["date"],row["source"])]=row
+    first_error=None
+    try:
+        for count,row in enumerate(rows,1):
+            if count>200000: raise ValueError('HISTORY_READER_ROW_BUDGET_EXHAUSTED')
+            if first_error is not None:
+                continue
+            try:
+                if instant(row["version_known_at"])<=cut_at:
+                    by_source[(row["date"],row["source"])]=row
+            except (ValueError,TypeError,OverflowError,KeyError,IndexError) as exc:
+                # The original cardinality guard preceded the row clocks.
+                # Finish counting the bounded cursor before deferring that
+                # same first row error, so no over-budget query is accepted.
+                first_error=exc.with_traceback(None)
+    finally:
+        rows.close()
+    if first_error is not None:
+        raise first_error
     by_day={}
     for row in by_source.values():
         evidence_quality=quality(row["open"],row["high"],row["low"],

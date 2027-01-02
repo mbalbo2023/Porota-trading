@@ -9,7 +9,7 @@ import json
 import os
 
 import ak_byma_calendar as calendar
-from bs_instrument_contracts import aware_datetime, decimal_value
+from bs_instrument_contracts import aware_datetime, decimal_value, utc_microseconds
 from zoneinfo import ZoneInfo
 from rc6_performance.costs import smaller_leg_rebate
 
@@ -100,6 +100,22 @@ def _persist(db, p, receipt):
                (receipt["evaluated_at"], "PRODUCTION_PAPER", "PAPER_SPOT_CARRY", p["paper_id"], payload))
 
 
+def _origin_event_verified(db, paper_id, evaluated_at, payload):
+    # Only the PAPER writer's exact event can attest this frozen net mark.
+    # SQLite julianday rounds sub-millisecond clocks, so compare aware UTC
+    # microseconds instead. An unrelated malformed candidate is not proof.
+    instant = utc_microseconds(evaluated_at)
+    for (event_at,) in db.execute("""SELECT event_at FROM paper_events
+            WHERE source='PRODUCTION_PAPER' AND event_type='PAPER_SPOT_CARRY'
+              AND paper_id=? AND detail=?""", (paper_id, payload)):
+        try:
+            if utc_microseconds(event_at) == instant:
+                return True
+        except (ValueError, TypeError, ArithmeticError):
+            continue
+    return False
+
+
 def _validated(db, p, row):
     data = json.loads(row["receipt_json"])
     if (data.get("schema") != "rc6.paper-spot-carry.v1" or data.get("policy") != POLICY
@@ -119,9 +135,8 @@ def _validated(db, p, row):
                       (p["paper_id"],)).fetchone()
     if (not root or root["source"] != "PRODUCTION_PAPER" or root["quantity"] != data["quantity"]
             or json.loads(root["features_json"]).get("execution_style") == "SCALPING_PAPER"
-            or not db.execute("""SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_CARRY'
-                AND julianday(event_at)=julianday(?) AND paper_id=? AND detail=?""",
-                (row["evaluated_at"], p["paper_id"], row["receipt_json"])).fetchone()):
+            or not _origin_event_verified(db, p["paper_id"], row["evaluated_at"],
+                                          row["receipt_json"])):
         raise ValueError("CARRY_ORIGIN_INVALID")
     return data
 

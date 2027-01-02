@@ -118,3 +118,40 @@ def test_full_scan_rejects_missing_fixture_and_untracked_policy(legacy_root, mon
     assert result["reviewed_legacy_fixture_findings"] == 0
     assert {"path": scan.LEGACY_FIXTURE_POLICY, "line": 1,
             "kind": "LEGACY_FIXTURE_POLICY_INVALID"} in result["findings"]
+
+
+def test_r334_exact_param_id_migration_never_allows_new_credential_bytes(legacy_root):
+    import hashlib
+    from collections import Counter
+    root, paths = legacy_root
+    rel = scan._R334_FIXTURE_PATH
+    path = root / rel
+    current = path.read_bytes()
+    assert hashlib.sha256(current).hexdigest() == scan._R334_FIXTURE_POST
+    assert current.count(scan._R334_PARAM_POST) == 1
+    original = current.replace(scan._R334_PARAM_POST, scan._R334_PARAM_PRE, 1)
+    assert hashlib.sha256(original).hexdigest() == scan._R334_FIXTURE_PRE
+    # Findings (including exact lines and detector types) stay identical;
+    # the old raw fixture and exact one-line successor both remain admissible.
+    assert Counter(scan._finding_key(f) for f in scan.scan_text(rel, current.decode())) == Counter(
+        scan._finding_key(f) for f in scan.scan_text(rel, original.decode()))
+    for data in (original, current):
+        path.write_bytes(data)
+        result = scan.scan_repository(root, paths)
+        assert result["status"] == "GREEN"
+        assert result["reviewed_legacy_fixture_findings"] == 13
+    # Preserve path and old findings but mutate an actual pre-existing
+    # credential-shaped value without logging or adding it to source text.
+    text = current.decode()
+    matches = list(scan.SENSITIVE_ASSIGNMENT.finditer(text))
+    assert matches
+    target = matches[0]
+    synthetic = "unreviewed-fixture-value"
+    tampered = (text[:target.start(2)] + synthetic + text[target.end(2):]).encode()
+    for data in (tampered, current + b"\n", current.replace(scan._R334_PARAM_POST, scan._R334_PARAM_POST + b" ", 1)):
+        path.write_bytes(data)
+        result = scan.scan_repository(root, paths)
+        assert result["status"] == "FAILED"
+        assert {"path": rel, "line": 1, "kind": "LEGACY_FIXTURE_CONTENT_DRIFT"} in result["findings"]
+        assert result["reviewed_legacy_fixture_findings"] == 10
+        assert synthetic not in repr(result)

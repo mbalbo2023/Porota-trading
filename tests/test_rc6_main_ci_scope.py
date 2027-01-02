@@ -127,9 +127,20 @@ class MainCiScopeTests(unittest.TestCase):
             'Independent current and historical control regression',
             'Observe control dependency bytes only (HOLD)',
             'Observe stock Ubuntu 26.04 runner capabilities only (HOLD)',
+            'V3 exact immutable V2 and current selector witness (source only)',
+            'Observe V3 legacy product routes only (HOLD)',
+            'Observe V3 legacy control routes only (HOLD)',
+            'Authenticate prior exact V3 route diagnostics (HOLD)',
+            'Observe supplemental provisioner history only (HOLD)',
         })
-        # This measurement is not a required release quorum input.
-        self.assertNotIn('control-custody-observation', ci['jobs']['application']['needs'])
+        # Observations are not required release quorum inputs; the selector
+        # witness is mandatory while retaining every prior required check.
+        self.assertEqual(ci['jobs']['application']['needs'],
+                         ['infrastructure','product-source','control-source','ancestor-boundary-v3-selector'])
+        for observed in ('control-custody-observation','control-resolute-observation',
+                         'ancestor-boundary-v3-product-route-diagnostic','ancestor-boundary-v3-control-route-diagnostic',
+                         'ancestor-boundary-v3-prior-route-receipt','a14-provisioner-history'):
+            self.assertNotIn(observed,ci['jobs']['application']['needs'])
         ownership = yaml.load((workflows / 'checkpoint-attestation.yml').read_text(),
                               Loader=yaml.BaseLoader)
         self.assertEqual({job.get('name', key) for key, job in ownership['jobs'].items()},
@@ -1427,9 +1438,40 @@ class DiffAwareScopeTests(unittest.TestCase):
                   '.github/workflows/ci.yml').read_text(encoding='utf-8')
         workflow = yaml.load(source, Loader=yaml.BaseLoader)
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        from scripts import rc6_ancestor_boundary_diagnostic_ci_jobs_v3 as diagnostic
+        from scripts import rc6_ancestor_boundary_ci_workflow_contract_v3 as contract
+        from scripts import rc6_ancestor_boundary_prior_receipt_job_v3 as prior
+        from scripts import rc6_workflow_authority_guard as guard
+        from scripts import rc6_a14_ci_workflow_transition as a14
+        raw=source.encode('utf-8');previous=contract.project_previous_ci_bytes(raw)
+        contract.verify_ci_extension(guard._ancestor_boundary_v3_yaml_bytes(previous),
+                                     guard._ancestor_boundary_v3_yaml_bytes(raw))
         self.assertEqual(set(workflow['jobs']), {'infrastructure', 'product-source', 'control-source',
-                                                'control-custody-observation', 'control-resolute-observation', 'application'})
-        self.assertEqual(workflow['jobs']['application']['needs'], ['infrastructure', 'product-source', 'control-source'])
+                                                'control-custody-observation', 'control-resolute-observation', 'application',
+                                                'ancestor-boundary-v3-selector', diagnostic.PRODUCT, diagnostic.CONTROL,prior.JOB,a14.SUPPLEMENT_JOB})
+        self.assertEqual(workflow['jobs']['application']['needs'],
+                         ['infrastructure','product-source','control-source','ancestor-boundary-v3-selector'])
+        for key in diagnostic.JOB_KEYS:
+            job=workflow['jobs'][key]
+            self.assertEqual(job['permissions'], {'contents':'read'})
+            self.assertEqual(job['if'],diagnostic.PULL_ONLY_IF[:-3]+a14.LEGACY_APPLICABILITY_SUFFIX+' }}')
+            self.assertNotIn('environment',job)
+            self.assertNotIn('outputs',job)
+            self.assertNotIn(key,workflow['jobs']['application']['needs'])
+        prior_job=workflow['jobs'][prior.JOB]
+        self.assertEqual(prior_job['permissions'],{'contents':'read','actions':'read'})
+        self.assertEqual(prior_job['if'],diagnostic.PULL_ONLY_IF)
+        self.assertNotIn('environment',prior_job);self.assertNotIn('outputs',prior_job)
+        self.assertNotIn(prior.JOB,workflow['jobs']['application']['needs'])
+        self.assertEqual([step['env'] for step in prior_job['steps'] if 'env' in step],
+                         [{prior.TOKEN:'${{ github.token }}'}])
+        supplement=workflow['jobs'][a14.SUPPLEMENT_JOB]
+        self.assertEqual(supplement['permissions'],{'contents':'read'})
+        self.assertEqual(supplement['if'],diagnostic.PULL_ONLY_IF[:-3]+a14.SEALED_PRODUCER_SUFFIX+' }}')
+        self.assertEqual(supplement['needs'],'infrastructure')
+        self.assertNotIn('environment',supplement);self.assertNotIn('outputs',supplement)
+        self.assertNotIn(a14.SUPPLEMENT_JOB,workflow['jobs']['application']['needs'])
+        self.assertFalse(any('env' in step for step in supplement['steps']))
         self.assertEqual(workflow['jobs']['application']['if'], '${{ always() }}')
         self.assertEqual(workflow['jobs']['product-source']['needs'], 'infrastructure')
         self.assertEqual(workflow['jobs']['control-source']['needs'], 'infrastructure')
@@ -1441,6 +1483,11 @@ class DiffAwareScopeTests(unittest.TestCase):
         steps = (workflow['jobs']['infrastructure']['steps'] + workflow['jobs']['product-source']['steps']
                  + workflow['jobs']['control-source']['steps'] + observation['steps']
                  + workflow['jobs']['control-resolute-observation']['steps']
+                 + workflow['jobs']['ancestor-boundary-v3-selector']['steps']
+                 + workflow['jobs'][diagnostic.PRODUCT]['steps']
+                 + workflow['jobs'][diagnostic.CONTROL]['steps']
+                 + workflow['jobs'][prior.JOB]['steps']
+                 + supplement['steps']
                  + workflow['jobs']['application']['steps'])
         security = next(step for step in steps if step['name'] == 'Validate repository safety')
         self.assertNotIn('if', security)

@@ -14,9 +14,6 @@ import binascii
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
-import stat
-import types
 from pathlib import Path
 import re
 
@@ -504,6 +501,18 @@ ANCESTOR_PRE_REPAIR_V2_REVISION = ancestor_pre_repair_authority_v2.REVISION
 ANCESTOR_PRE_REPAIR_V2_REVISION_SHA256 = "33771b985bcb1a012042d3a5f1ab8ed94975f9bb81ae9655f0fdce9f1a89cd20"
 PRE_REPAIR_V2_CUSTODY_REVISION = pre_repair_v2_custody.REVISION
 PRE_REPAIR_V2_CUSTODY_REVISION_SHA256 = "b33196e5fd266cbc0334bc41e57c2f1c8846530a726b81427edfd83f15602ccd"
+# Unsealed local integration: all three independent pins MUST be finalized
+# together only after exact actor/fixture review. None never admits an actor.
+from scripts import rc6_ancestor_boundary_contract_v3 as ancestor_boundary_v3
+from scripts import rc6_ancestor_boundary_catalog_custody_v3 as ancestor_boundary_v3_custody
+from scripts import rc6_p1_b4_source_transition as p1_b4_source_transition
+# Proposed source-only review seal; managed A14 independently authenticates this exact intent.
+P1_B4_SOURCE_TRANSITION_SHA256 = "e197ce54863c4369b5d00c1d9789d6e69abea9f01684562f8a88eb3dd1dbb239"
+ANCESTOR_BOUNDARY_V3_REVISION = ancestor_boundary_v3.REVISION
+ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION = ancestor_boundary_v3_custody.REVISION
+ANCESTOR_BOUNDARY_V3_REVISION_SHA256 = "a6d13917932edef1e0709b5717e090a7b80e3b39a19459fd838a6dfa29419fee"
+ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 = "15a632b4c2f846cc2c75be810285fd486f5f2fc8a18b8c07ec8d6e2e3a839005"
+ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256 = "4ee5e7c4ae408b7ab211e8512424adb0eb6146417e7d55c217fc0a18820be5b2"
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(MANAGED_SCHEDULE_DIAGNOSTIC_PRIOR_SOURCE) | set(MANAGED_SCHEDULE_DIAGNOSTIC_NEW_SOURCE)
     | set(fci_namespace_authority.SOURCE_FILES)
@@ -1425,6 +1434,12 @@ def _managed_checkout(step):
 
 def _managed_role(role, doc):
     is_predeploy = role == "EXACT_PREDEPLOY"
+    if is_predeploy:
+        # Current exact source extension is projected independently; old
+        # historical role fixtures use the unchanged reviewed contract.
+        from scripts import rc6_a14_predeploy_workflow_transition as image_route
+        if image_route.semantic(doc)==image_route.CURRENT_SEM:
+            doc=image_route.project_semantic(doc)
     require(role in {"EXACT_PREDEPLOY", "PROMOTE"}, "MANAGED_ROLE_INVALID")
     require(set(doc) == {"name", "on", "permissions", "concurrency", "jobs"}, "MANAGED_WORKFLOW_SHAPE")
     _managed_permissions(doc["permissions"], issues=not is_predeploy)
@@ -1630,6 +1645,68 @@ def pre_repair_v2_previous_manifest(manifest):
         manifest, **_pre_repair_v2_custody_validation(managed=True))[3]
 
 
+def _ancestor_boundary_v3_validation(*, managed):
+    return dict(expected_revision_sha256=ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256,
+                expected_actor_revision_sha256=ANCESTOR_BOUNDARY_V3_REVISION_SHA256,
+                expected_workflow_semantic_sha256=ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256,
+                managed_stage=managed)
+
+
+def ancestor_boundary_v3_actor_manifest(manifest):
+    return ancestor_boundary_v3_custody.validate_row(
+        manifest, **_ancestor_boundary_v3_validation(managed=True))[2]
+
+
+def ancestor_boundary_v3_previous_manifest(manifest):
+    return ancestor_boundary_v3_custody.validate(
+        manifest, **_ancestor_boundary_v3_validation(managed=True))
+
+
+def _ancestor_boundary_v3_yaml_bytes(raw):
+    require(type(raw) is bytes and bool(raw), "WORKFLOW_AUTHORITY_V3_WORKFLOW_BYTES")
+    result = yaml.load(raw.decode("utf-8"), Loader=_UniqueLoader)
+    require(type(result) is dict, "WORKFLOW_AUTHORITY_V3_WORKFLOW_PARSE")
+    return result
+
+
+def _a14_route_transition(root, *, managed):
+    from scripts import rc6_a14_guard_transition as a14
+    try:
+        return a14.observe(root,managed=managed,expected_module_sha256=A14_ROUTE_TRANSITION_SHA256)
+    except (ValueError,OSError,TypeError,KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_A14_EXACT_SOURCE_TRANSITION_DENIED") from None
+
+MANAGED_INSPECT_AUTHORITY_SHA256="0b6f5274ea372d700d876f5f690e9d392a18201c2a93277877ef0ef85e65aa8d"
+MANAGED_INSPECTOR_SHA256="26591a9fd1b86c8120223849f70b4c7235ba7778259968477fc27ce3a91f8ead"
+A14_ROUTE_TRANSITION_SHA256="ba07824e9cc50506fbcaa2fa3c62c2e01acb8bec417c80128cdf6dd39e16d8c9"
+
+def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
+    # Authenticate the entire successor and exact pinned source before any
+    # historical projection. A caller cannot drop an arbitrary row or set a GO
+    # flag. V3 names never enter the operating catalogue or a V2 actor permit.
+    pins = (ANCESTOR_BOUNDARY_V3_REVISION_SHA256, ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256,
+            ANCESTOR_BOUNDARY_V3_WORKFLOW_SHA256)
+    sealed = all(ancestor_boundary_v3.hex_digest(v) for v in pins)
+    require(sealed or all(v is None for v in pins), "WORKFLOW_AUTHORITY_V3_PARTIAL_SEAL")
+    actor_present = ANCESTOR_BOUNDARY_V3_REVISION in manifest
+    custody_present = ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION in manifest
+    path = root / ancestor_boundary_v3.WORKFLOW
+    source_present = ancestor_boundary_v3.FILENAME in actual or path.exists() or path.is_symlink()
+    require(actor_present == custody_present == source_present == (managed and sealed),
+            "WORKFLOW_AUTHORITY_V3_CUSTODY_PAIR")
+    if not actor_present:
+        return manifest, actual, False
+    try:
+        historical = ancestor_boundary_v3_custody.verify_sources(
+            root, manifest, yaml_load_bytes=_ancestor_boundary_v3_yaml_bytes,
+            expected_a14_module_sha256=A14_ROUTE_TRANSITION_SHA256,
+            **_ancestor_boundary_v3_validation(managed=managed))
+    except (ValueError, OSError, TypeError, KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_V3_CUSTODY_DENIED") from None
+    require(ancestor_boundary_v3.FILENAME in actual, "WORKFLOW_AUTHORITY_V3_CATALOG")
+    return historical, actual - {ancestor_boundary_v3.FILENAME}, True
+
+
 def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
     row=_fci_namespace_v2_row(manifest,managed=managed)
     if row is None:return pins
@@ -1664,7 +1741,7 @@ def _fci_namespace_v2_fixture_pins(manifest,pins,*,managed):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_V2_DENIED") from None
 
 
-def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, managed, bootstrap_transition=None):
+def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, managed, v3_plan_transition=None,a14_transition=None):
     """Admit one exact, source-only diagnostic successor to the existing pin.
 
     No historical row, role/catalog, release gate, runtime, or artifact
@@ -1703,7 +1780,9 @@ def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, man
                     for value in row["current_source_sha256"].values()),
             "MANAGED_SCHEDULE_DIAGNOSTIC_REVISION_INVALID")
     try:
-        for path, expected in _root_storage_effective(_fci_namespace_v2_fixture_pins(manifest,row["current_source_sha256"],managed=managed),bootstrap_transition,root=root).items():
+        from scripts import rc6_a14_guard_transition as a14
+        for path, expected in a14.effective(ancestor_boundary_v3_custody.effective_dual_plan_pins(
+                _fci_namespace_v2_fixture_pins(manifest,row["current_source_sha256"],managed=managed),v3_plan_transition),a14_transition).items():
             parts = Path(path).parts
             require(all(not (root / Path(*parts[:i])).is_symlink() for i in range(1, len(parts)+1))
                     and (root / path).is_file()
@@ -1711,7 +1790,13 @@ def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, man
                     "MANAGED_SCHEDULE_DIAGNOSTIC_SOURCE_BYTES_DRIFT")
     except OSError:
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_MANAGED_SCHEDULE_DIAGNOSTIC_SOURCE_BYTES_DRIFT") from None
-    return dict(previous, **row["current_sha256"])
+    effective = dict(previous, **row["current_sha256"])
+    if a14_transition is not None:
+        from scripts import rc6_a14_predeploy_workflow_transition as image_route
+        require(effective[MANAGED_PREDEPLOY] == image_route.PREVIOUS_RAW,
+                "MANAGED_PREDEPLOY_A14_PREDECESSOR")
+        effective[MANAGED_PREDEPLOY] = image_route.CURRENT_RAW
+    return effective
 
 
 def _preclaim_expected_workflow():
@@ -1976,7 +2061,7 @@ def _access_archive_members(root, prior, archive_sha256):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_ACCESS_ARCHIVE_INVALID") from None
 
 
-def _preclaim_catalog_contract(root, manifest, *, managed, bootstrap_transition=None):
+def _preclaim_catalog_contract(root, manifest, *, managed, v3_plan_transition=None, host_transition=None,a14_transition=None):
     retirement = _access_retirement_row(manifest, managed=managed)
     if retirement is None:
         return set()
@@ -1991,13 +2076,43 @@ def _preclaim_catalog_contract(root, manifest, *, managed, bootstrap_transition=
     try:
         effective = fci_namespace_authority.effective_fixture_pins(manifest,effective,
             expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed)
-        effective = _root_storage_effective(_fci_namespace_v2_fixture_pins(manifest,effective,managed=managed),bootstrap_transition,root=root)
-    except fci_namespace_authority.Hold:
+        effective = _fci_namespace_v2_fixture_pins(manifest,effective,managed=managed)
+        effective = ancestor_boundary_v3_custody.effective_dual_plan_pins(effective,v3_plan_transition)
+        effective = p1_b4_source_transition.effective(effective, host_transition)
+        from scripts import rc6_a14_guard_transition as a14
+        effective=a14.effective(effective,a14_transition)
+    except (fci_namespace_authority.Hold, p1_b4_source_transition.Hold):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in effective.items()), "ACCESS_SOURCE_BYTES_DRIFT")
     return set()
+
+
+def _v3_pre_repair_v2_catalog_extensions(root, manifest, *, v3_plan_transition, managed, host_transition=None,a14_transition=None):
+    """Preserve V2 catalogue checks on untouched actor and row.
+
+    The caller independently verified the complete V3 current plan bytes and
+    their exact inverse V2 raw digest. Apply only that one effective pin after
+    historical source map validation; no historical module is changed.
+    """
+    owner=pre_repair_v2_custody
+    row,pins,_,old=owner.validate_row(manifest,**_pre_repair_v2_custody_validation(managed=managed))
+    effective=ancestor_boundary_v3_custody.effective_dual_plan_pins(owner.source_pins(row,pins),v3_plan_transition)
+    effective=p1_b4_source_transition.effective(effective,host_transition)
+    from scripts import rc6_a14_guard_transition as a14
+    effective=a14.effective(effective,a14_transition)
+    prior=owner.prior
+    prior.a386.first.verify_source(root,{"files_sha256":effective})
+    for legacy in (prior.a386.first,prior.a386.v2,prior.a386.broad):
+        owner.need(owner.digest(_yaml(Path(root)/legacy.WORKFLOW))==owner.digest(legacy.expected_workflow()),"WORKFLOW")
+        owner.need(legacy.FILENAME not in old["workflow_catalog"]
+                   and legacy.FILENAME not in old["operating_workflows"],"LEGACY_CATALOG")
+    legacy=prior.actor
+    owner.need(owner.digest(_yaml(Path(root)/legacy.WORKFLOW))==legacy.WORKFLOW_SHA256
+               and legacy.FILENAME not in old["workflow_catalog"]
+               and legacy.FILENAME not in old["operating_workflows"],"V1_WORKFLOW")
+    return {prior.a386.first.FILENAME,prior.a386.v2.FILENAME},{prior.a386.broad.FILENAME}
 
 
 def _checkpoint_scope_expansion_project(root, path, expected):
@@ -2039,116 +2154,10 @@ def _checkpoint_epoch_source_pins(root):
                 "CHECKPOINT_EPOCH_SOURCE_BYTES_DRIFT")
 
 
-# Exact reviewed account-stage source successor of e473538106aef33fe66644b896d681bb7117f4e7f59d871453953f2ceaf45aa4.
-ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256="76f74c8d075482649cd5d5fbaa80fbcb4042e1808ffdd411eab10a53c80d8307"
-ROOT_STORAGE_BOOTSTRAP_PATHS=("scripts/rc6_root_storage_bootstrap_authority.py",
-    "scripts/rc6_managed_root_disk_audit.py","tests/test_rc6_managed_root_disk_audit.py")
-# Current synthetic catalogue covers the exact diagnostic successor. The
-# historical HOLD fixture removes these paths and projects prior workflow bytes.
-ROOT_STORAGE_BOOTSTRAP_PATHS=ROOT_STORAGE_BOOTSTRAP_PATHS+('scripts/rc6_account_stage_remote_envelope.py',
- 'scripts/rc6_account_stage_runner.py',
- 'scripts/rc6_account_stage_transport.py',
- 'scripts/rc6_managed_account_stage_metadata.py',
- 'tests/test_rc6_account_stage_main_transition.py',
- 'tests/test_rc6_account_stage_transport.py',
- 'tests/test_rc6_managed_account_stage_metadata.py')
-SOURCE_HOLD_FIXTURE_FILES=tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES) | set(ROOT_STORAGE_BOOTSTRAP_PATHS)))
-
-def _root_storage_bootstrap_module(root):
-    # A candidate-side authority helper cannot authenticate its own import.
-    # Read and hash the source in this outer guard *before* executing anything;
-    # execute the verified bytes, not a module search path or a cached import.
-    root=Path(root).absolute()
-    require(not any(p.is_symlink() for p in (root,*root.parents)),"ROOT_STORAGE_BOOTSTRAP_DENIED")
-    try:
-        dirs=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
-        root_fd=os.open(root,dirs)
-        try:
-            scripts_fd=os.open("scripts",dirs,dir_fd=root_fd)
-            try:
-                flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK
-                fd=os.open("rc6_root_storage_bootstrap_authority.py",flags,dir_fd=scripts_fd)
-                with os.fdopen(fd,"rb") as stream:
-                    before=os.fstat(stream.fileno())
-                    require(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and
-                            0<before.st_size<=128*1024,"ROOT_STORAGE_BOOTSTRAP_DENIED")
-                    raw=stream.read(128*1024+1)
-                    after=os.fstat(stream.fileno())
-                stamp=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
-                require(len(raw)==before.st_size and stamp(before)==stamp(after) and
-                        hashlib.sha256(raw).hexdigest()==ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256,
-                        "ROOT_STORAGE_BOOTSTRAP_DENIED")
-            finally:os.close(scripts_fd)
-        finally:os.close(root_fd)
-    except OSError:
-        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_ROOT_STORAGE_BOOTSTRAP_DENIED") from None
-    helper=types.ModuleType("_rc6_verified_root_storage_bootstrap")
-    exec(compile(raw,"<verified-root-storage-bootstrap>","exec"),helper.__dict__)
-    return helper
-
-
-def _root_storage_bootstrap_transition(root,*,managed):
-    root=Path(root)
-    if not any((root/name).exists() or (root/name).is_symlink() for name in ROOT_STORAGE_BOOTSTRAP_PATHS):
-        return None
-    require(managed,"ROOT_STORAGE_BOOTSTRAP_STAGE")
-    try:
-        bootstrap=_root_storage_bootstrap_module(root)
-        bootstrap.verify_sources(root,expected_module_sha256=ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256)
-        return dict(bootstrap.PIN_PAIRS)
-    except (ValueError,OSError,TypeError,KeyError):
-        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_ROOT_STORAGE_BOOTSTRAP_DENIED") from None
-
-
-def _root_storage_effective(pins,transition,*,root):
-    if transition is None:return pins
-    bootstrap=_root_storage_bootstrap_module(root)
-    return bootstrap.effective(pins,transition)
-
-
-def _root_storage_pre_repair_catalog_extensions(root,manifest,*,managed,transition):
-    # Exact original V2 actor catalogue checks. Substitute only the reviewed
-    # current fixture/plan postimages after original row validation.
-    owner=pre_repair_v2_custody
-    row,pins,_,old=owner.validate_row(manifest,**_pre_repair_v2_custody_validation(managed=managed))
-    effective=_root_storage_effective(owner.source_pins(row,pins),transition,root=root)
-    prior=owner.prior
-    prior.a386.first.verify_source(root,{"files_sha256":effective})
-    for legacy in (prior.a386.first,prior.a386.v2,prior.a386.broad):
-        owner.need(owner.digest(_yaml(Path(root)/legacy.WORKFLOW))==owner.digest(legacy.expected_workflow()),"WORKFLOW")
-        owner.need(legacy.FILENAME not in old["workflow_catalog"]
-                   and legacy.FILENAME not in old["operating_workflows"],"LEGACY_CATALOG")
-    legacy=prior.actor
-    owner.need(owner.digest(_yaml(Path(root)/legacy.WORKFLOW))==legacy.WORKFLOW_SHA256
-               and legacy.FILENAME not in old["workflow_catalog"]
-               and legacy.FILENAME not in old["operating_workflows"],"V1_WORKFLOW")
-    return {prior.a386.first.FILENAME,prior.a386.v2.FILENAME},{prior.a386.broad.FILENAME}
-
-
-def _root_storage_bootstrap_projection(root,path,expected,*,managed):
-    # The exact historical held workflow remains accepted only with no new
-    # route files. Partial installation never confers authority.
-    root=Path(root)
-    if not any((root/name).exists() or (root/name).is_symlink() for name in ROOT_STORAGE_BOOTSTRAP_PATHS):
-        return None
-    require(managed,"ROOT_STORAGE_BOOTSTRAP_STAGE")
-    try:
-        bootstrap=_root_storage_bootstrap_module(root)
-        require(path==root/bootstrap.WORKFLOW and expected==bootstrap.WORKFLOW_PREVIOUS_SHA256,
-                "ROOT_STORAGE_BOOTSTRAP_STAGE")
-        old=bootstrap.verify_sources(root,expected_module_sha256=ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256)
-        historical=yaml.load(old,Loader=_UniqueLoader)
-        bootstrap.project_graph(_yaml(path),historical)
-        _compact_role("HOST_MAINTENANCE",historical)
-        return old
-    except (ValueError,OSError,TypeError,KeyError) as exc:
-        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_ROOT_STORAGE_BOOTSTRAP_DENIED") from None
-
-
-def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False):
+def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False,
+                    v3_ci_projection=None, v3_scope_test_transition=None, v3_plan_transition=None, host_transition=None,a14_transition=None):
     require((stage == "SOURCE_BRIDGE_HOLD" and ref is None and not managed)
             or (managed and stage == "CONFIGURED_MAIN" and ref == "main"), "COMPACT_ACTIVATION_NOT_ADMITTED")
-    bootstrap_transition=_root_storage_bootstrap_transition(root,managed=managed)
     require(managed or MANAGED_REVISION not in manifest, "MANAGED_REVISION_STAGE_DENIED")
     require(managed or MANAGED_SCHEDULE_DIAGNOSTIC_REVISION not in manifest,
             "MANAGED_SCHEDULE_DIAGNOSTIC_STAGE_DENIED")
@@ -2310,8 +2319,21 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 "ACCESS_RETIREMENT_PREVIOUS_BOUNDED_PIN")
         bounded_pins.update(retirement["current_bounded_files_sha256"])
         try:
-            bounded_pins = provisioner_custody.bounded_effective_pins(
-                root, manifest, bounded_pins, **_provisioner_custody_validation(managed=True))
+            if host_transition is None:
+                bounded_pins = provisioner_custody.bounded_effective_pins(
+                    root, manifest, bounded_pins, **_provisioner_custody_validation(managed=True))
+            else:
+                # Existing immutable validation remains the predecessor. Check
+                # all product fixtures and new files, only then project exact four.
+                row, _ = provisioner_custody.validate_row(
+                    manifest, **_provisioner_custody_validation(managed=True))
+                require(bounded_pins.get(provisioner_custody.HOST) == row["prior_host_sha256"],
+                        "WORKFLOW_AUTHORITY_PROVISIONER_PREDECESSOR")
+                fixture_pins = {**row["current_product_fixture_sha256"], **row["new_files_sha256"]}
+                fci_namespace_authority.verify_source(root, {"files_sha256":
+                    p1_b4_source_transition.effective(fixture_pins, host_transition)})
+                bounded_pins = p1_b4_source_transition.effective(
+                    {**bounded_pins, provisioner_custody.HOST: row["current_host_sha256"]}, host_transition)
         except (ValueError,OSError,TypeError,KeyError):
             raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PROVISIONER_CUSTODY_DENIED") from None
     else:
@@ -2425,7 +2447,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 for path, sha in provider_elf_pins.items()), "PROVIDER_ELF_SOURCE_BYTES_DRIFT")
     require(not set(ATTESTED_KEY_CATALOG) & (set(current) | set(catalog) | set(manifest["operating_workflows"])),
             "ATTESTED_KEY_SUCCESSOR_INVALID")
-    preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed,bootstrap_transition=bootstrap_transition)
+    preclaim_names = _preclaim_catalog_contract(root, manifest, managed=managed,v3_plan_transition=v3_plan_transition,host_transition=host_transition,a14_transition=a14_transition)
     require((ANCESTOR_METADATA_REVISION in manifest) == (ANCESTOR_CATALOG_CUSTODY_REVISION in manifest),
             "WORKFLOW_AUTHORITY_ANCESTOR_CATALOG_CUSTODY_PAIR")
     require((PRE_REPAIR_AUTHORITY_REVISION in manifest) == (PRE_REPAIR_CUSTODY_REVISION in manifest),
@@ -2437,12 +2459,12 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             "WORKFLOW_AUTHORITY_PRE_REPAIR_V2_STAGE")
     if PRE_REPAIR_V2_CUSTODY_REVISION in manifest:
         try:
-            if bootstrap_transition is None:
+            if v3_plan_transition is None:
                 fci_names, broad_names = pre_repair_v2_custody.catalog_extensions(
                     root, manifest, yaml_load=_yaml, **_pre_repair_v2_custody_validation(managed=managed))
             else:
-                fci_names,broad_names=_root_storage_pre_repair_catalog_extensions(
-                    root,manifest,managed=managed,transition=bootstrap_transition)
+                fci_names,broad_names=_v3_pre_repair_v2_catalog_extensions(
+                    root,manifest,v3_plan_transition=v3_plan_transition,managed=managed,host_transition=host_transition,a14_transition=a14_transition)
         except (ValueError,OSError,TypeError,KeyError):
             raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PRE_REPAIR_V2_CUSTODY_DENIED") from None
     elif PRE_REPAIR_CUSTODY_REVISION in manifest:
@@ -2517,10 +2539,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             pre_repair_names |= ancestor_pre_repair_authority_v2.catalog_extension(
                 root,pre_repair_v2_actor_manifest(manifest),
                 expected_revision_sha256=ANCESTOR_PRE_REPAIR_V2_REVISION_SHA256,
-                managed_stage=managed,yaml_load=_yaml,
-                source_verify=lambda source_root,row: fci_namespace_authority.verify_source(
-                    source_root,{"files_sha256":_root_storage_effective(
-                        row["files_sha256"],bootstrap_transition,root=source_root)}))
+                managed_stage=managed,yaml_load=_yaml,source_verify=fci_namespace_authority.verify_source)
         else:
             pre_repair_names=pre_repair_authority.catalog_extension(
                 root,manifest,expected_revision_sha256=PRE_REPAIR_AUTHORITY_REVISION_SHA256,
@@ -2602,7 +2621,11 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             try:
                 hosted_pins = fci_namespace_authority.effective_fixture_pins(manifest,hosted_pins,
                     expected_revision_sha256=FCI_NAMESPACE_REVISION_SHA256,managed_stage=managed)
-                hosted_pins = _root_storage_effective(_fci_namespace_v2_fixture_pins(manifest,hosted_pins,managed=managed),bootstrap_transition,root=root)
+                hosted_pins = _fci_namespace_v2_fixture_pins(manifest,hosted_pins,managed=managed)
+                hosted_pins = ancestor_boundary_v3_custody.effective_dual_plan_pins(hosted_pins,v3_plan_transition)
+                hosted_pins = p1_b4_source_transition.effective(hosted_pins,host_transition)
+                from scripts import rc6_a14_guard_transition as a14
+                hosted_pins=a14.effective(hosted_pins,a14_transition)
             except fci_namespace_authority.Hold:
                 raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_FCI_NAMESPACE_DENIED") from None
         require(all((root / path).is_file() and not (root / path).is_symlink()
@@ -2718,6 +2741,22 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                     "guest_access", "physical_custody", "artifact_admission", "payload_execution",
                     "additional_download", "transformation_cause_verified")), "SIGNED_ELF_DIFFERENTIAL_SUCCESSOR_INVALID")
     measurement_pins.update(differential["current_files_sha256"])
+    if v3_scope_test_transition is not None:
+        # V3 custody already authenticated the two-sided source transition;
+        # the entire historical measurement chain above is still required.
+        # Replace only the exact reviewed current test after confirming its
+        # previous measurement pin and reobserving the current pinned bytes.
+        path=ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST
+        prior_pin,current_pin=v3_scope_test_transition
+        if a14_transition is not None:
+            from scripts import rc6_a14_guard_transition as a14
+            current_pin=a14.effective({path:current_pin},a14_transition)[path]
+        require(v3_ci_projection is not None and managed
+                and measurement_pins[path]==prior_pin==ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST_PRIOR_SHA
+                and ancestor_boundary_v3.hex_digest(current_pin) and current_pin!=prior_pin
+                and hashlib.sha256(ancestor_boundary_v3_custody._source_bytes(root,path,frozenset({path}))).hexdigest()==current_pin,
+                "V3_CURRENT_SCOPE_TEST_PIN")
+        measurement_pins[path]=current_pin
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in measurement_pins.items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
@@ -2731,7 +2770,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             "PROMOTE_IDENTITY_REVISION_INVALID")
     managed_pins = (_managed_revision(manifest, {MANAGED_PREDEPLOY: replacements[MANAGED_PREDEPLOY],
                       MANAGED_PROMOTE: identity["current_sha256"]}) if managed else {})
-    managed_pins = _managed_schedule_diagnostic_effective_pins(root, manifest, managed_pins, managed=managed,bootstrap_transition=bootstrap_transition)
+    managed_pins = _managed_schedule_diagnostic_effective_pins(root, manifest, managed_pins, managed=managed,v3_plan_transition=v3_plan_transition,a14_transition=a14_transition)
     for name, role in catalog.items():
         expected = replacements.get(name, pins[name])
         if name in migrated:
@@ -2740,26 +2779,55 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             require(expected == identity["previous_sha256"], "PROMOTE_IDENTITY_REVISION_INVALID")
             expected = identity["current_sha256"]
         path = root / WORKFLOWS / (migrated[name]["path"] if name in migrated else name)
-        storage_projection=(_root_storage_bootstrap_projection(root,path,expected,managed=managed)
-                            if role=="HOST_MAINTENANCE" else None)
-        if storage_projection is not None:
-            # The managed diagnostic is validated and projected to the exact
-            # prior graph, whose role gate remains fully enforced above.
-            pass
-        elif managed and path.name in managed_pins:
-            _managed_role(role, _yaml(path))
-            expected = managed_pins[path.name]
+        if role == "CI_OFFHOST" and v3_ci_projection is not None:
+            # New CI source was verified by V3 custody including inverse raw
+            # and semantic projection. Keep every historic CI check exactly
+            # over old bytes, separately require the actual new raw pin.
+            old_ci, new_pin = v3_ci_projection
+            require(hashlib.sha256(old_ci).hexdigest() == expected, "V3_CI_OLD_PIN")
+            doc = _ancestor_boundary_v3_yaml_bytes(old_ci)
+            _compact_role(role, doc)
+            _toolchain_measurement_contract(doc)
+            _control_custody_observation_contract(doc)
+            require(hashlib.sha256(ancestor_boundary_v3_custody._source_bytes(root,
+                    ancestor_boundary_v3_custody.CI_WORKFLOW, frozenset({ancestor_boundary_v3_custody.CI_WORKFLOW}))).hexdigest()==new_pin,
+                    "V3_CI_NEW_BYTES_DRIFT")
         else:
-            _compact_role(role, _yaml(path))
-        if role == "CI_OFFHOST":
-            _toolchain_measurement_contract(_yaml(path))
-            _control_custody_observation_contract(_yaml(path))
-        if role == "CHECKPOINT_ATTESTATION":
-            _checkpoint_epoch_source_pins(root)
-        verified_bytes = (storage_projection if storage_projection is not None else
-                          _checkpoint_scope_expansion_project(root, path, expected)
-                          if role == "CHECKPOINT_ATTESTATION" else path.read_bytes())
-        require(hashlib.sha256(verified_bytes).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
+            from scripts import rc6_managed_inspect_authority as inspection
+            if role=="HOST_MAINTENANCE" and a14_transition is not None:
+                require(managed and str(path.relative_to(root))==inspection.WORKFLOW
+                        and expected==inspection.WORKFLOW_PREVIOUS_SHA256,"MANAGED_INSPECT_PREDECESSOR")
+                require(a14.NEW_PINS[inspection.MODULE]==MANAGED_INSPECT_AUTHORITY_SHA256
+                        and a14.NEW_PINS[inspection.INSPECTOR]==MANAGED_INSPECTOR_SHA256,
+                        "MANAGED_INSPECT_SOURCE_PINS")
+                try:inspection.verify_document(_yaml(path))
+                except (ValueError,OSError,TypeError,KeyError):
+                    raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_MANAGED_INSPECT_SOURCE_DENIED") from None
+                expected=inspection.WORKFLOW_CURRENT_SHA256
+            elif managed and path.name in managed_pins:
+                expected = managed_pins[path.name]
+                if role == "EXACT_PREDEPLOY" and a14_transition is not None:
+                    from scripts import rc6_a14_predeploy_workflow_transition as image_route
+                    raw = path.read_bytes()
+                    require(hashlib.sha256(raw).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
+                    try:
+                        prior_raw = image_route.project_raw(raw)
+                        projected = image_route.project_semantic(_ancestor_boundary_v3_yaml_bytes(raw))
+                        require(projected == _ancestor_boundary_v3_yaml_bytes(prior_raw),
+                                "MANAGED_PREDEPLOY_A14_PROJECTION")
+                    except (ValueError,OSError,TypeError,KeyError):
+                        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PREDEPLOY_A14_SOURCE_DENIED") from None
+                _managed_role(role, _yaml(path))
+            else:
+                _compact_role(role, _yaml(path))
+            if role == "CI_OFFHOST":
+                _toolchain_measurement_contract(_yaml(path))
+                _control_custody_observation_contract(_yaml(path))
+            if role == "CHECKPOINT_ATTESTATION":
+                _checkpoint_epoch_source_pins(root)
+            verified_bytes = (_checkpoint_scope_expansion_project(root, path, expected)
+                              if role == "CHECKPOINT_ATTESTATION" else path.read_bytes())
+            require(hashlib.sha256(verified_bytes).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
     probe_pins = {**new_probe["files_sha256"], **post_probe["current_probe_sha256"],
                   BOUNDED_POSTFLIGHT_HOST: bounded_pins[BOUNDED_POSTFLIGHT_HOST]}
     require(all((root / path).is_file() and not (root / path).is_symlink()
@@ -2814,7 +2882,48 @@ def verify(root=ROOT):
     retired_paths = set(retired) | {f"{WORKFLOWS}/{name}" for name in migrated}
     require(not ({f"{WORKFLOWS}/{name}" for name in actual} & retired_paths), "RETIRED_REINTRODUCED")
     if compact:
-        return _compact_verify(root, manifest, stage, ref, actual, catalog, managed=managed)
+        from scripts import rc6_a14_guard_transition as a14
+        a14_transition=_a14_route_transition(root,managed=managed)
+        historical, historical_actual, has_v3 = _ancestor_boundary_v3_projection(
+            root, manifest, actual, managed=managed)
+        ci_projection = None
+        scope_test_transition = None
+        plan_transition = None
+        if has_v3:
+            # Reobserve exact new workflow bytes, pinned by independently
+            # validated custody row. No manifest-driven path/selectable role.
+            from scripts import rc6_ancestor_boundary_ci_workflow_contract_v3 as selector
+            ci_path = ancestor_boundary_v3_custody.CI_WORKFLOW
+            ci_raw = ancestor_boundary_v3_custody._source_bytes(root, ci_path, frozenset({ci_path}))
+            ci_pin = a14.effective(manifest[ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION]["current_source_sha256"],a14_transition)[ci_path]
+            require(hashlib.sha256(ci_raw).hexdigest()==ci_pin, "V3_CI_NEW_BYTES_DRIFT")
+            old_ci = selector.project_previous_ci_bytes(ci_raw)
+            selector.verify_ci_extension(_ancestor_boundary_v3_yaml_bytes(old_ci), _ancestor_boundary_v3_yaml_bytes(ci_raw))
+            ci_projection = old_ci, ci_pin
+            source_transition=manifest[ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION]
+            path=ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST
+            scope_test_transition=(source_transition["prior_source_sha256"][path],
+                                   source_transition["current_source_sha256"][path])
+            path=ancestor_boundary_v3_custody.DUAL_PLAN
+            plan_transition=(source_transition["prior_source_sha256"][path],
+                             source_transition["current_source_sha256"][path])
+        try:
+            host_transition = p1_b4_source_transition.observe(root, managed=managed, has_v3=has_v3,
+                expected_digest=P1_B4_SOURCE_TRANSITION_SHA256)
+        except (ValueError,OSError,TypeError,KeyError):
+            raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_P1_B4_SOURCE_CUSTODY_DENIED") from None
+        result = _compact_verify(root, historical, stage, ref, historical_actual, catalog, managed=managed,
+                                 v3_ci_projection=ci_projection,v3_scope_test_transition=scope_test_transition,
+                                 v3_plan_transition=plan_transition,host_transition=host_transition,a14_transition=a14_transition)
+        if has_v3:
+            # Report the actual source inventory; do not hide an admitted source
+            # extension from CI or claim it is runtime/release authorization.
+            # Local source seal proves inventory, not the exact historical/current
+            # same-run selector receipt. An actor MUST deny this unexecuted gate.
+            result = dict(result, catalog_size=len(actual), ancestor_boundary_v3_source_custody=True,
+                          ancestor_boundary_v3_selector_admitted=False,
+                          ancestor_boundary_v3_selector_state=ancestor_boundary_v3_custody.SELECTOR_STATE)
+        return result
     require(actual == set(catalog), "CATALOG_EXACT_MISMATCH")
     for name, role in catalog.items():
         _check_role(role, _yaml(directory / name), stage, ref)

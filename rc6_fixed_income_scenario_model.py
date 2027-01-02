@@ -127,14 +127,21 @@ def evaluate_indicative(quote: Quote, proof: ContractProof, flows: Iterable[Proj
     if slip >= 1 or stress >= 1:
         raise ValueError("FI_MODEL_STRESS_OR_SLIPPAGE_INVALID")
     try:
-        policy = paper_cost_contract(key[1], key[3], at)
+        if book_source_kind == "IOL_REST":
+            # Match the native reviewed EXIT/placement fee model, including
+            # its exact variant and historical cutover/schedule identity.
+            from rc6_iol_public_secondary_cost_model import native_debt_review_cost
+            policy = native_debt_review_cost(key, at)
+        else:
+            policy = paper_cost_contract(key[1], key[3], at)
         fee_error = policy.binding_error(at)
+        diagnostic = policy.diagnostic()
+        policy_sha = diagnostic.get("schedule_sha256", diagnostic["policy_sha256"])
     except (ValueError, TypeError):
         return _blocked(key, at, exit_at, exit_mode, qty, "FI_MODEL_PAPER_COST_UNAVAILABLE")
     if fee_error:
         return _blocked(key, at, exit_at, exit_mode, qty,
-                        "FI_MODEL_" + fee_error, policy_sha=policy.diagnostic()["policy_sha256"])
-    policy_sha = policy.diagnostic()["policy_sha256"]
+                        "FI_MODEL_" + fee_error, policy_sha=policy_sha)
     flow_rows = tuple(flows)
     if not flow_rows:
         return _blocked(key, at, exit_at, exit_mode, qty,

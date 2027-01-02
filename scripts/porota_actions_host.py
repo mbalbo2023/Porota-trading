@@ -7,6 +7,7 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -43,6 +44,9 @@ DASHBOARD_RECEIPT_ERRORS = frozenset({
 })
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+
+from scripts.rc6_disk_space_guard import (DISK_POLICY_PATH, inode_minimum, inode_reserve_satisfied,
+                                          load_policy, verified_inode_minimum)
 
 
 class HostFailure(ValueError):
@@ -900,7 +904,10 @@ def ssh_run(ssh, command, *, data=None, timeout=180):
         raise ValueError('SSH_TRANSPORT_FAILED') from None
 
 
-STAGE_CREATE = '''import os,pwd,pathlib,shutil,stat,tempfile,sys
+# The remote staging probe precedes upload of the verified source bundle.
+# Embed only the pure, reviewed size-independent inode predicate from checkout.
+STAGE_CREATE = ('import os,pwd,pathlib,shutil,stat,tempfile,sys\n'
+                + inspect.getsource(inode_reserve_satisfied) + '''
 uid=os.getuid()
 assert uid==os.geteuid() and uid>0
 home=pathlib.Path(pwd.getpwuid(uid).pw_dir)
@@ -916,8 +923,10 @@ mode=sys.argv[2] if len(sys.argv)>2 else 'release'
 assert mode in ('release','staging-only')
 for path in ((base,) if mode=='staging-only' else (base,probe)):
  assert shutil.disk_usage(path).free>=int(sys.argv[1])
+ if not inode_reserve_satisfied(os.statvfs(path), float(sys.argv[3])):
+  raise SystemExit('HOST_STAGING_INODE_RESERVE')
 print(tempfile.mkdtemp(prefix='stage.',dir=base))
-'''
+''')
 
 STAGE_REMOVE = '''import os,pathlib,shutil,stat,sys
 p=pathlib.Path(sys.argv[1])
@@ -1205,7 +1214,8 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None)
                                      fi_admin['plan_sha256']) == fi_admin, 'FI_ADMIN_REQUEST_INVALID')
         except Hold as error:
             raise ValueError('FI_ADMIN_REQUEST_INVALID') from error
-    repository = Path(repository)
+    repository = Path(repository).resolve()
+    require(repository == REPO, 'HOST_CONTROL_CHECKOUT_MISMATCH')
     with connection(env) as (ssh, scp, target):
         if operation == 'inspect':
             proc = ssh_run(ssh, ['python3', '-B', '-', 'inspect', '--root', '/opt/porota-trading'],
@@ -1245,6 +1255,15 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None)
                     raise ValueError(str(exc)) from None
                 except subprocess.CalledProcessError:
                     raise ValueError('DEPLOYMENT_CHECKOUT_UNVERIFIED') from None
+                try:
+                    raw_manifest = read_regular(release_dir/'porota-deploy-bundle-v2-manifest.json', 2*1024**2)
+                    require(hashlib.sha256(raw_manifest).hexdigest() ==
+                            release['members']['porota-deploy-bundle-v2-manifest.json']['sha256'],
+                            'HOST_DISK_POLICY_MANIFEST_MISMATCH')
+                    min_inode = verified_inode_minimum(read_regular(source/DISK_POLICY_PATH, 65536),
+                                                       raw_manifest)
+                except (OSError, KeyError, ValueError, TypeError, Hold):
+                    raise ValueError('HOST_DISK_POLICY_UNVERIFIED') from None
                 verified_download = Path(temporary)/'download.json'
                 verified_download.write_bytes(raw_download)
                 installer_path = source/'scripts/rc6_iol_rest_units.py'
@@ -1269,9 +1288,14 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None)
                 for name in ('porota_rootless_setup.py', 'porota_rootless_host.py'):
                     shutil.copyfile(repository/'scripts'/name, source/'scripts'/name)
                 required = 2147483648
-            # Actual free bytes on staging and Docker filesystems BEFORE upload.
+                try:
+                    min_inode = inode_minimum(load_policy(repository/DISK_POLICY_PATH))
+                except (OSError, KeyError, ValueError, TypeError):
+                    raise ValueError('HOST_DISK_POLICY_UNVERIFIED') from None
+            # Actual free bytes and available inodes on staging and Docker filesystems BEFORE upload.
             required += sum(p.stat().st_size for p in source.rglob('*') if p.is_file())
-            created = ssh_run(ssh, ['python3', '-I', '-B', '-c', STAGE_CREATE, str(required)])
+            created = ssh_run(ssh, ['python3', '-I', '-B', '-c', STAGE_CREATE,
+                                    str(required), 'release', str(min_inode)])
             require(created.returncode == 0, 'HOST_STAGING_OR_DISK_PREFLIGHT_FAILED')
             stage = created.stdout.decode().strip()
             validate_stage(stage)

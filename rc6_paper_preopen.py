@@ -26,9 +26,11 @@ import ak_byma_calendar as calendar
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE, BYMA_PAPER_SPOT_OPEN, byma_source_session_for
 from cu_history_store_v2_hf6 import SOURCE_REPORTED, source_rank
 from rc6_dynamic_universe.common import identity, stamp
+from rc6_operational_market_profile import LIVE_SOURCE_ONLY_FROM, current_source_scope
 from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
+RETIRED_PPI_END = datetime.combine(LIVE_SOURCE_ONLY_FROM, datetime.min.time(), TZ).isoformat()
 IDENTITY_FIELDS = ("ticker", "instrument_type", "market", "currency", "settlement")
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_PAYLOAD_BYTES = 16 * 1024 * 1024
@@ -118,6 +120,12 @@ def _clock_pair(event, available, cutoff, rejected):
         rejected["SOURCE_CLOCK_ORDER_INVALID"] += 1
         return None
     return observed.isoformat(), published.isoformat()
+
+
+def _retired_daily_source(source, *clocks):
+    """PPI remains historical only: both event and availability precede cutover."""
+    return (str(source or "").strip().upper().startswith("PPI")
+            and any(current_source_scope(stamp(clock)) for clock in clocks))
 
 
 def _availability(stored_at, *records):
@@ -293,6 +301,9 @@ def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cu
         if stamp(clocks[0]) > stamp(available_at):
             rejected["SOURCE_CLOCK_ORDER_INVALID"] += 1
             continue
+        if _retired_daily_source(source, *clocks):
+            rejected["RETIRED_DAILY_SOURCE_AFTER_CUTOVER"] += 1
+            continue
         try:
             if date.fromisoformat(session) != date.fromisoformat(clocks[0][:10]):
                 raise ValueError("SESSION_SOURCE_CLOCK_MISMATCH")
@@ -323,7 +334,8 @@ def _read_daily(connection, tables, indexes, sessions, cutoff, quality, rejected
         rows = _fetch(connection, f"""SELECT CASE WHEN length(CAST(body_json AS BLOB))<={MAX_PAYLOAD_BYTES}
           THEN body_json END AS body_json,recorded_at FROM historical_raw_archive
           WHERE origin='PPI_HISTORY' AND julianday(recorded_at) BETWEEN julianday(?) AND julianday(?)
-          ORDER BY julianday(recorded_at) DESC,id DESC LIMIT ?""", (earliest, cut), min(limit, 1000), quality, "historical_raw_archive",
+            AND julianday(recorded_at)<julianday(?)
+          ORDER BY julianday(recorded_at) DESC,id DESC LIMIT ?""", (earliest, cut, RETIRED_PPI_END), min(limit, 1000), quality, "historical_raw_archive",
           payload_field="body_json", byte_budget=MAX_TOTAL_PAYLOAD_BYTES, deadline=deadline)
         for row in rows:
             _check_budget(deadline)
@@ -365,9 +377,10 @@ def _read_daily(connection, tables, indexes, sessions, cutoff, quality, rejected
           CASE WHEN length(CAST(payload_json AS BLOB))<={MAX_PAYLOAD_BYTES}
           THEN payload_json END AS payload_json
           FROM production_history WHERE julianday(downloaded_at) BETWEEN julianday(?) AND julianday(?) AND row_count>0
+            AND julianday(downloaded_at)<julianday(?)
           {overlap}
           ORDER BY julianday(downloaded_at) DESC,symbol,instrument_type,settlement LIMIT ?""",
-          (earliest, cut, *bounds), min(limit, 10000), quality, "production_history", payload_field="payload_json",
+          (earliest, cut, RETIRED_PPI_END, *bounds), min(limit, 10000), quality, "production_history", payload_field="payload_json",
           byte_budget=MAX_TOTAL_PAYLOAD_BYTES-payload_bytes, deadline=deadline)
         for row in rows:
             _check_budget(deadline)
@@ -451,10 +464,18 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
             AND h.settlement=json_extract(r.value,'$[4]') AND h.date BETWEEN ? AND ?
         ) AND"""
         params = (json.dumps(requests), min(sessions), max(sessions))
+    # Filter retired source versions before LIMIT; a late PPI revision may
+    # otherwise starve the valid IOL row even if a Python guard rejects it.
+    retired_scope = ["date<?", "julianday(observed_at)<julianday(?)"]
+    retired_params = [LIVE_SOURCE_ONLY_FROM.isoformat(), RETIRED_PPI_END]
+    if "version_known_at" in _columns(connection, "history_versions_v2"):
+        retired_scope.append("julianday(version_known_at)<julianday(?)")
+        retired_params.append(RETIRED_PPI_END)
     rows = _fetch(connection, f"""SELECT * FROM history_versions_v2
       WHERE {scope} date IN ({slots}) AND julianday(observed_at)<=julianday(?)
+        AND (upper(trim(coalesce(source,''))) NOT GLOB 'PPI*' OR ({' AND '.join(retired_scope)}))
       ORDER BY date DESC,julianday(observed_at) DESC,id DESC LIMIT ?""",
-      (*params, *sessions, cutoff.isoformat()), limit, quality, "history_versions_v2")
+      (*params, *sessions, cutoff.isoformat(), *retired_params), limit, quality, "history_versions_v2")
     if scope and not rows:
         stats["empty_exact_queries"] += 1
         _sample_iol_scope(connection, sessions, cutoff, stats, limit)
@@ -495,6 +516,11 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
             continue
         if stamp(clocks[0]).astimezone(TZ).date().isoformat() != row["date"]:
             rejected["SESSION_SOURCE_CLOCK_MISMATCH"] += 1
+            continue
+        # Include later explicit publication metadata in the retire boundary;
+        # SQL above handles the indexed/stored clocks, not nested receipt JSON.
+        if _retired_daily_source(row["source"], *clocks):
+            rejected["RETIRED_DAILY_SOURCE_AFTER_CUTOVER"] += 1
             continue
         if not _closed_by(row["date"], row, row["observed_at"]):
             rejected["DAILY_SESSION_NOT_CLOSED_AT_AVAILABILITY"] += 1
@@ -815,10 +841,12 @@ def _read_intraday(connection, tables, indexes, sessions, cutoff, quality, rejec
 
 
 def _chosen_daily(records):
-    # Reconstruct History Store authority at the cut; eventual canonical rows
-    # or a later, lower-authority fallback cannot overwrite a prior PPI version.
+    # Reconstruct historical authority at the cut. Retired provider records
+    # are historical only and cannot replace post-cutover native evidence.
     chosen = {}
     for row in records:
+        if _retired_daily_source(row["source"], row["observed_at"], row["published_at"]):
+            continue
         key = (identity(row), row["session"])
         ordering = (bool(row.get("adjusted")), -source_rank(row["source"]), stamp(row["published_at"]), stamp(row["observed_at"]))
         if key not in chosen or ordering > chosen[key][0]:

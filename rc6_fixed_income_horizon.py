@@ -90,11 +90,19 @@ def _path(broker, p, q, now, receipt):
     stop, target = Decimal(p["stop_price"]), Decimal(p["target_price"])
     # Bound the lookup to this instrument. Validate prices before sampling
     # or deduplication so an intervening trigger cannot be erased by depth.
+    # Apply the exact PIT upper cutoff before the cap: later snapshot receipts
+    # (including late revisions of the same book instant) are not causal rows.
+    # Keep malformed/NULL clocks fail-closed through the existing validation.
     with broker.store.connect() as db:
         rows = db.execute("""SELECT * FROM market_snapshots INDEXED BY idx_snapshot_identity
               WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
               AND source='PRODUCTION_PAPER' AND julianday(book_at)>=julianday(?)
-              ORDER BY id DESC LIMIT 513""", (*identity, earliest.isoformat())).fetchall()
+              AND CASE
+                  WHEN rc6_instant_us(book_at) > rc6_instant_us(?) THEN 0
+                  WHEN rc6_instant_us(observed_at) > rc6_instant_us(?) THEN 0
+                  ELSE 1 END
+              ORDER BY id DESC LIMIT 513""", (*identity, earliest.isoformat(),
+                                               now.isoformat(), now.isoformat())).fetchall()
     if len(rows) > 512:
         raise ValueError("FI_REVIEW_PATH_TRUNCATED")
     points = {}

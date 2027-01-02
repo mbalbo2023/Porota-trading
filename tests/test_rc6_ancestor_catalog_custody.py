@@ -36,8 +36,8 @@ def test_current_catalog_custody_exact_and_non_authorizing():
     assert all(row[k] is False for k in c.FALSE_FIELDS)
     with pytest.raises(c.Hold):
         c.catalog_extensions(ROOT, m, yaml_load=guard._yaml, **validation())
-    assert guard._root_storage_pre_repair_catalog_extensions(ROOT, full_manifest(), managed=True,
-        transition=guard._root_storage_bootstrap_transition(ROOT,managed=True)) == (
+    assert guard.pre_repair_v2_custody.catalog_extensions(ROOT, full_manifest(), yaml_load=guard._yaml,
+        **guard._pre_repair_v2_custody_validation(managed=True)) == (
         {c.a386.first.FILENAME, c.a386.v2.FILENAME}, {c.a386.broad.FILENAME})
     assert guard.verify(ROOT)["catalog_size"] == 22
 
@@ -100,13 +100,10 @@ def test_all_current_and_predecessor_bytes_are_checked(tmp_path):
     new_row, new_old, _, _ = guard.pre_repair_v2_custody.validate_row(
         live, **guard._pre_repair_v2_custody_validation(managed=True))
     paths = guard.pre_repair_v2_custody.source_pins(new_row, new_old)
-    helper = guard._root_storage_bootstrap_module(ROOT)
-    helper.verify_sources(ROOT,expected_module_sha256=guard.ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256)
     for name in paths:
         destination = tmp_path/name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        raw=(ROOT/name).read_bytes()
-        destination.write_bytes(helper.project_source(name,raw) if name in helper.PIN_PAIRS else raw)
+        shutil.copyfile(ROOT/name, destination)
     check = lambda: guard.pre_repair_v2_custody.catalog_extensions(
         tmp_path, live, yaml_load=guard._yaml, **guard._pre_repair_v2_custody_validation(managed=True))
     check()

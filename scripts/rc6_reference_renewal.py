@@ -26,7 +26,9 @@ from zoneinfo import ZoneInfo
 
 from ak_byma_calendar import ANIOS_AUDITADOS, FUENTE_OFICIAL, es_dia_habil_operativo
 from rc6_cafci_fci_reference import MAX_COMPRESSED_BYTES, SOURCE_URL, parse_cafci_daily_reference
-from scripts.rc6_byma_morning_watch import _stable_page_signature
+from scripts.rc6_byma_morning_watch import (
+    DECISION_BOUNDARY_IGNORED_TAGS, _decision_body, _stable_page_signature, _visible_text,
+)
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 A3_INDEX = "https://a3mercados.com.ar/info-de-mercado"
@@ -277,7 +279,13 @@ def _evidence(source, target, url, body, headers, captured):
     status = "STAGED_REVIEW_REQUIRED"
     if source == "BYMA_CALENDAR":
         accepted["semantic_sha256"] = _stable_page_signature(body)["sha256"]
-        if str(target).encode() not in body:
+        # The raw page can mention an unrelated year in navigation, comments,
+        # analytics, attributes or hidden templates. Only a full year token
+        # inside the actual visible decision area is a reference-stage signal.
+        # This still requires human review; it never grants calendar authority.
+        visible = _visible_text(_decision_body(body),
+                                ignored_tags=DECISION_BOUNDARY_IGNORED_TAGS)
+        if not re.search(r"(?<!\w)" + re.escape(str(target)) + r"(?!\w)", visible):
             status = "SOURCE_INCOMPLETE_STAGED"
     elif source == "A3_INDEX":
         accepted["linked_pdf"] = _a3_link(body, target)

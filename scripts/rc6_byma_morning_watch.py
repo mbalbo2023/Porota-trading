@@ -37,18 +37,36 @@ KEYWORDS = (
 )
 
 
+# These elements cannot contain a real authority boundary in the rendered page.
+# Reference-year classification also excludes their contents, but the historical
+# page-signature extraction deliberately retains its existing default semantics.
+DECISION_BOUNDARY_IGNORED_TAGS = frozenset({
+    "script", "style", "svg", "noscript", "template",
+    "textarea", "title", "iframe", "xmp", "noembed", "noframes",
+})
+
+
 class VisibleText(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, ignored_tags=None):
         super().__init__()
         self.parts = []
         self._skip = 0
+        self._ignored_tags = ({"script", "style", "svg", "noscript"}
+                              if ignored_tags is None else ignored_tags)
+        self._strict_skip = [] if ignored_tags is not None else None
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() in {"script", "style", "svg", "noscript"}:
+        if tag.lower() in self._ignored_tags:
             self._skip += 1
+            if self._strict_skip is not None:
+                self._strict_skip.append(tag.lower())
 
     def handle_endtag(self, tag):
-        if tag.lower() in {"script", "style", "svg", "noscript"} and self._skip:
+        if tag.lower() in self._ignored_tags and self._skip:
+            if self._strict_skip is not None:
+                if self._strict_skip[-1] != tag.lower():
+                    return
+                self._strict_skip.pop()
             self._skip -= 1
 
     def handle_data(self, data):
@@ -66,24 +84,55 @@ def _sha(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _visible_text(body: bytes) -> str:
-    parser = VisibleText()
+def _visible_text(body: bytes, *, ignored_tags=None) -> str:
+    parser = VisibleText(ignored_tags=ignored_tags)
     parser.feed(body.decode("utf-8", errors="replace"))
     return " ".join(parser.parts)
+
+
+class DecisionBoundaries(HTMLParser):
+    """Find actual HTML tags, not similar text in comments or attributes."""
+
+    _IGNORED_BOUNDARY_CONTAINERS = DECISION_BOUNDARY_IGNORED_TAGS
+
+    def __init__(self, raw: str):
+        super().__init__(convert_charrefs=False)
+        self._line_starts = [0] + [match.end() for match in re.finditer("\n", raw)]
+        self._skip: list[str] = []
+        self.heading: int | None = None
+        self.footer: int | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._IGNORED_BOUNDARY_CONTAINERS:
+            self._skip.append(tag)
+        if self._skip:
+            return
+        line, offset = self.getpos()
+        index = self._line_starts[line - 1] + offset
+        if tag == "h1" and self.heading is None:
+            self.heading = index
+        elif tag == "footer" and self.heading is not None and self.footer is None:
+            self.footer = index
+
+    def handle_endtag(self, tag):
+        if self._skip and self._skip[-1] == tag:
+            self._skip.pop()
 
 
 def _decision_body(body: bytes) -> bytes:
     """Exclude BYMA's shared navigation and footer from authority decisions.
 
-Both boundaries are mandatory. A missing heading/footer means a page redesign
-and must fail closed instead of silently accepting a partial page.
+    Both actual HTML boundaries are mandatory. Boundary-like text in comments,
+    attributes or non-visible content cannot truncate the authenticated content.
+    A missing heading/footer fails closed rather than accepting a partial page.
     """
     raw = body.decode("utf-8", errors="replace")
-    heading = re.search(r"<h1(?:\s|>)", raw, re.I)
-    footer = re.search(r"<footer(?:\s|>)", raw[heading.start():], re.I) if heading else None
-    if not heading or not footer:
+    boundaries = DecisionBoundaries(raw)
+    boundaries.feed(raw)
+    boundaries.close()
+    if boundaries.heading is None or boundaries.footer is None:
         raise ValueError("BYMA_DECISION_BOUNDARY_MISSING")
-    return raw[heading.start():heading.start() + footer.start()].encode("utf-8")
+    return raw[boundaries.heading:boundaries.footer].encode("utf-8")
 
 
 def _stable_page_signature(body: bytes) -> dict:

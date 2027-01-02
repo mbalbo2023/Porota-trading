@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from math import isfinite
 import os
 import subprocess
 import sys
@@ -18,6 +19,8 @@ from rc6_postclose_source_contract import (PENDING as EOD_PENDING,
                                           observe_close_source, postclose_eod_receipt,
                                           verified_current_source)
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_OPEN
+from rc6_report_numeric_contract import finite_report_number as _number
+from bs_instrument_contracts import CASH_CURRENCIES
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 BASE_URL = os.getenv("RC6_SNAPSHOT_DASHBOARD_URL", "http://127.0.0.1:8000")
@@ -49,14 +52,10 @@ def _local_day(value: object) -> str | None:
     except (TypeError, ValueError):
         return None
 
-def _number(value: object) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
 def _operation(row: dict) -> dict:
-    currency = str(row.get("currency") or "").strip().upper() or "NO_VERIFICADO"
+    currency = str(row.get("currency") or "").strip().upper()
+    if currency not in CASH_CURRENCIES:
+        currency = "NO_VERIFICADO"
     net_pnl = _number(row.get("net_pnl"))
     return {
         "symbol": row.get("symbol"),
@@ -86,38 +85,55 @@ def build_snapshot(phase: str, now: datetime, payload: dict,
     real_orders_sent = raw_real_orders if type(raw_real_orders) is int else None
     closed_pnl = [item["net_pnl"] for item in operations if item.get("net_pnl") is not None]
     pnl_by_currency = {}
+    invalid_currencies = set()
+    overflow_currencies = set()
     for item in operations:
         value = item.get("net_pnl")
-        if value is None:
-            continue
         currency = str(item.get("currency") or "NO_VERIFICADO")
-        pnl_by_currency[currency] = pnl_by_currency.get(currency, 0.0) + value
+        if value is None:
+            invalid_currencies.add(currency)
+            continue
+        if currency in overflow_currencies:
+            continue
+        total = pnl_by_currency.get(currency, 0.0) + value
+        if not isfinite(total):
+            overflow_currencies.add(currency)
+        else:
+            pnl_by_currency[currency] = total
+    currency_unverified = any(item["currency"] == "NO_VERIFICADO" for item in operations)
+    unverified_currencies = invalid_currencies | overflow_currencies
+    if currency_unverified:
+        # An unattributed amount may belong to any cash currency. A known
+        # subtotal is not a verified total, even when its own values are valid.
+        unverified_currencies |= set(pnl_by_currency) | {"NO_VERIFICADO"}
     pnl_by_currency = {
-        currency: round(value, 2)
-        for currency, value in sorted(pnl_by_currency.items())
+        currency: None if currency in unverified_currencies else round(pnl_by_currency[currency], 2)
+        for currency in sorted(set(pnl_by_currency) | unverified_currencies)
     }
+    complete_pnl = not invalid_currencies
     winners = sum(value > 0 for value in closed_pnl)
     losers = sum(value < 0 for value in closed_pnl)
     flat = sum(value == 0 for value in closed_pnl)
     metrics = {
         "closed_operations": len(operations),
         "net_pnl_by_currency": pnl_by_currency,
-        "net_pnl_ars": pnl_by_currency.get("ARS", 0.0),
-        "winners": winners,
-        "losers": losers,
-        "breakeven": flat,
-        "win_rate_pct": round(winners * 100 / len(closed_pnl), 2) if closed_pnl else None,
+        "net_pnl_ars": None if currency_unverified else pnl_by_currency.get("ARS", 0.0),
+        "winners": winners if complete_pnl else None,
+        "losers": losers if complete_pnl else None,
+        "breakeven": flat if complete_pnl else None,
+        "win_rate_pct": round(winners * 100 / len(closed_pnl), 2) if complete_pnl and closed_pnl else None,
         "decisions_observed": min(len(decisions), MAX_DECISIONS),
     }
     alerts = []
+    if invalid_currencies:
+        alerts.append("CLOSED_OPERATION_PNL_UNVERIFIED")
+    if overflow_currencies:
+        alerts.append("CLOSED_PNL_AGGREGATE_UNVERIFIED")
     if mode != "PRODUCTION_PAPER":
         alerts.append("MODE_NOT_PRODUCTION_PAPER")
     if real_orders_sent != 0:
         alerts.append("REAL_ORDERS_NOT_ZERO_OR_UNVERIFIED")
-    if any(
-        item.get("currency") == "NO_VERIFICADO" and item.get("net_pnl") is not None
-        for item in operations
-    ):
+    if currency_unverified:
         alerts.append("CLOSED_OPERATION_CURRENCY_MISSING")
     # EOD source evidence and PAPER ledger safety are independent assertions.
     # Postclose publication is provisional until exact-session PPI RAW proof;
@@ -152,7 +168,7 @@ def write_snapshot(snapshot: dict, output: Path = OUTPUT) -> None:
     fd, temporary = tempfile.mkstemp(prefix=".latest.", suffix=".json", dir=output.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(snapshot, handle, ensure_ascii=False, sort_keys=True, indent=2)
+            json.dump(snapshot, handle, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
             handle.write("\n")
         os.replace(temporary, output)
     finally:

@@ -27,6 +27,7 @@ from rc6_fixed_income_event_reducer import EconomicEvent
 from rc6_fixed_income_portfolio_bridge import position_at
 from rc6_fixed_income_runtime import _digest, _json
 from rc6_lelink_paper_maturity import is_lelink_lot, validate_lelink_schedule
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 PAPER_ONLY = True
 ENTRY_AUTHORITY = False
@@ -236,10 +237,7 @@ def apply_verified_redemption_review(store, *, receipt_bytes, approved_sha256,
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'paper_fi_%'")}
         if "paper_fi_native_redemption_reviews" not in tables:
             raise ValueError("FI_REDEMPTION_REVIEW_SCHEMA_MISSING")
-        safety = db.execute(
-            "SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if (safety is None or safety[0] != "PRODUCTION_PAPER" or
-                type(safety[1]) is not int or safety[1] != 0):
+        if not exact_paper_ledger_zero(db):
             raise ValueError("FI_REDEMPTION_PAPER_SAFETY_REQUIRED")
         seed = _seed(db, paper_id)  # immutable PAPER BUY, OPEN, one verified fill
         if seed.family not in FI_FAMILIES or identity != (

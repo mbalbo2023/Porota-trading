@@ -4816,5 +4816,160 @@
     ],
     "source_stage": "CONFIGURED_MAIN",
     "workflow": ".github/workflows/rc6-ancestor-pre-repair-proof-v2.yml"
+  },
+  "github_managed_ancestor_boundary_metadata_v3_source_custody_20261231": {
+    "actor_revision_sha256": "a6d13917932edef1e0709b5717e090a7b80e3b39a19459fd838a6dfa29419fee",
+    "automatic_go": false,
+    "base_manifest_sha256": "0db244a36aedca40214822453308b714832bf774b01e913723b26d9a055ce28b",
+    "current_source_sha256": {
+      ".github/workflows/ci.yml": "832537daead07ffbbf8c8fd084ad86181474bd8738a24d6608625ba203d6eb18",
+      "ops/policy/rc6-dual-suite-plan-v1.json": "8a8d02d938ef5f7a386a59ea9cdf2748c4f2ef945e0f3fc515f1ea28a3deaa51",
+      "tests/test_rc6_main_ci_scope.py": "14e1e26724117e6fc7281c77573d103cfc71f4429f7ce63b6f0157c3163d0453"
+    },
+    "dispatch_authority": false,
+    "mutation_authority": false,
+    "new_files_sha256": {
+      "scripts/rc6_ancestor_boundary_catalog_custody_v3.py": "48743282c2ee515970f57853840d7cfde7cfbe3aebf574b9712c24a68d4509e0",
+      "scripts/rc6_ancestor_boundary_ci_constants_v3.py": "647f01c8638fe938b6fad7397a5348fdd1a3257e09b20667aa183c21d320a1ea",
+      "scripts/rc6_ancestor_boundary_ci_selector_v3.py": "f183385a007c78ec454194ee4fd17fe9be9e00b7f878ed155d9f622499b98835",
+      "scripts/rc6_ancestor_boundary_ci_witness_receipt_v3.py": "c25a69830df199d8318d3cc35f2d590a43ba1501286dd9f01eb6beec810a4f83",
+      "scripts/rc6_ancestor_boundary_ci_workflow_contract_v3.py": "0fc8875e8840ac7543348f22867366171c97896de34f3781d794811b310a83c7",
+      "scripts/rc6_ancestor_boundary_declaration_quorum_v3.py": "00e1c8696881a3de95214dcf6f201960a0ef92d938474a47fc1d79530633ceb5",
+      "scripts/rc6_ancestor_boundary_diagnostic_ci_jobs_v3.py": "1dd7f08e4a2dde7450f33845d368b81bad78567a9c91ffa565b62d86d8bd93c7",
+      "scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py": "1b853a2eca01adfd6e8dd2afa617bef116140a4f2e135cd55a0ecd4f8ecee015",
+      "scripts/rc6_ancestor_boundary_node_routes_v3.py": "d709f48e25bcb1d085c32dac97a9d162031c661f7ff47474477aff0c2e3e562f",
+      "scripts/rc6_ancestor_boundary_prior_receipt_job_v3.py": "0aee876c3d2cd8babebfa081e19515d8311402562c1a2c62a0d8001b818be175",
+      "scripts/rc6_ancestor_boundary_route_diagnostic_v3.py": "aab949d7f052261ca9e1cf91c4ffe7881a622fdcf12463c954199d01779f813d",
+      "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py": "0859e01780ea4fd70c8ca75659e72440e0ce720f0149e365b4cddad8d70b079a",
+      "tests/test_rc6_ancestor_boundary_ci_selector_v3.py": "69f20a3408464745811ff33e6a75bdadf9c47565b8c29bbf75592d4dcaf0b55d"
+    },
+    "observation_authority": false,
+    "previous_custody_revision_sha256": "b33196e5fd266cbc0334bc41e57c2f1c8846530a726b81427edfd83f15602ccd",
+    "prior_source_sha256": {
+      ".github/workflows/ci.yml": "8176feff02f4c85076c384b8b42b093d06a69155644cfbcf952c674f30e807f2",
+      "ops/policy/rc6-dual-suite-plan-v1.json": "5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf",
+      "tests/test_rc6_main_ci_scope.py": "62b3a9ab64280b800859631169fe79acb6994343a68199594e7458bb670b7517"
+    },
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "rearm_authority": false,
+    "release_authority": false,
+    "repair_authority": false,
+    "role": "CURRENT_SOURCE_CUSTODY_ONLY",
+    "root_authority": false,
+    "runtime_authority": false,
+    "schema": "rc6.ancestor-boundary-v3-catalog-source-custody.v1",
+    "selector_scope": {
+      "current_product_coverage_preserved": true,
+      "current_v3_tests": [
+        "tests/test_rc6_ancestor_boundary_admission_v3.py",
+        "tests/test_rc6_ancestor_boundary_authority_v3.py",
+        "tests/test_rc6_ancestor_boundary_catalog_custody_v3.py",
+        "tests/test_rc6_ancestor_boundary_ci_selector_v3.py",
+        "tests/test_rc6_ancestor_boundary_host_wire_v3.py",
+        "tests/test_rc6_ancestor_boundary_metadata_v3.py",
+        "tests/test_rc6_ancestor_boundary_transport_v3.py",
+        "tests/test_rc6_pre_repair_v3_predecessor.py"
+      ],
+      "declaration_quorum_schema": "rc6.v3-declaration-quorum.v2",
+      "delegation_authority": false,
+      "exact_same_run_receipt_required": true,
+      "historical_source_sha": "22937d5d15ad3b5c02784cc2e286f34785234cf1",
+      "historical_source_tree": "6b988a4ec59850754cb53e2b0df0d9aa0f50de2c",
+      "historical_v2_tests": [
+        "tests/test_rc6_a386_source_custody_successor.py",
+        "tests/test_rc6_ancestor_catalog_custody.py",
+        "tests/test_rc6_ancestor_pre_repair_authority.py",
+        "tests/test_rc6_ancestor_pre_repair_authority_v2.py",
+        "tests/test_rc6_ci_schedule_diagnostic_authority.py",
+        "tests/test_rc6_control_provenance_canary.py",
+        "tests/test_rc6_current_metadata_broad_authority.py",
+        "tests/test_rc6_fci_namespace_authority_v2.py",
+        "tests/test_rc6_main_transition_guard.py",
+        "tests/test_rc6_pre_repair_catalog_custody.py",
+        "tests/test_rc6_pre_repair_v2_guard_extension.py",
+        "tests/test_rc6_retired_history_preclaim_readonly.py",
+        "tests/test_rc6_workflow_authority_guard.py"
+      ],
+      "prior_route_receipt_authority": false,
+      "prior_route_receipt_job": "ancestor-boundary-v3-prior-route-receipt",
+      "prior_route_receipt_role": "OBSERVATION_ONLY",
+      "route_diagnostic_authority": false,
+      "route_diagnostics": [
+        "ancestor-boundary-v3-control-route-diagnostic",
+        "ancestor-boundary-v3-product-route-diagnostic"
+      ],
+      "selector_activation": false,
+      "selector_identity_source_sha256": {
+        "scripts/rc6_control_selector_identity.py": "a4c730fa7de13fc4c38a4a8d06729e20440c598c1f88de2b1a3d5365ef5e8af8",
+        "scripts/rc6_r163_trusted_postrun_byte_audit.py": "dbb155348c00288c5d634ced26782d23fa60fc03fb55e35feac2ae0fe24c3ebe"
+      },
+      "skip_authority": false,
+      "state": "HISTORICAL_FIXTURE_EXECUTION_AND_CURRENT_CONTROL_RECEIPT_REQUIRED"
+    },
+    "source_stage": "CONFIGURED_MAIN"
+  },
+  "github_managed_exact_ancestor_boundary_metadata_v3_20261231": {
+    "automatic_go": false,
+    "base_source_sha": "22937d5d15ad3b5c02784cc2e286f34785234cf1",
+    "base_source_tree": "6b988a4ec59850754cb53e2b0df0d9aa0f50de2c",
+    "dispatch_authority": false,
+    "first_attempt_only": true,
+    "first_run_only": true,
+    "full_predecessor_listing_required": true,
+    "historical_source_sha256": {
+      "scripts/rc6_droplet_identity_guard.py": "b5be41ce88e21f9b11c2d130385a148159c90609ca8a58dd71b320926bfa0ccc"
+    },
+    "mutation_authority": false,
+    "new_files_sha256": {
+      ".github/workflows/rc6-ancestor-boundary-metadata-v3.yml": "28fba2c9af5bc116ee9e36815879439a00fcdd2247283159a5b15ecb207b49c2",
+      "scripts/rc6_ancestor_boundary_admission_v3.py": "cc6221aa5213f09c8e713a59d87372660ee2b4f0121dfaba564316a94282fe98",
+      "scripts/rc6_ancestor_boundary_authority_v3.py": "fea78df519045177ef9abe632a043d67273b34b75e587742cc1d041c9a98de62",
+      "scripts/rc6_ancestor_boundary_contract_v3.py": "6c17731525f0035d7664225ba8a11790c8087cee43890d024a7ad72619d4f38a",
+      "scripts/rc6_ancestor_boundary_host_v3.py": "fd7df110714549d36737b69f437fe1e4a154bec29fb15f297cd6ea04f4b1e435",
+      "scripts/rc6_ancestor_boundary_metadata_v3.py": "19b69ffbbf215c0ab5de7ac1ec742d83336eb81f3a5ebdc42a77c73d38179441",
+      "scripts/rc6_ancestor_boundary_transport_v3.py": "1ad3b2c6ccb904688435b1ac9621109d12015f0a943926c446b7add28c70d844",
+      "scripts/rc6_ancestor_boundary_workflow_v3.py": "0bd0135f6701dda1a7a8cec05b714b4bc8d0b4b70bf07b4104598f292282d0f9",
+      "scripts/rc6_pre_repair_v3_predecessor.py": "ee700e36ca6b11cbb5791ea8795bccec63ec065009b79796ad1dffd699e70836",
+      "tests/test_rc6_ancestor_boundary_admission_v3.py": "59b1051489329d7ba29c2426337a3f6f908c7c895f7ac1938e72ef740df875d8",
+      "tests/test_rc6_ancestor_boundary_authority_v3.py": "254a359d63589c999c6b24a74022bbba05e3a5fc4bbd7f037a471271e02e0082",
+      "tests/test_rc6_ancestor_boundary_host_wire_v3.py": "9e3ff417d611c84b90c74c6da82486234f28fc6357b00169f24fe3a2431e0016",
+      "tests/test_rc6_ancestor_boundary_metadata_v3.py": "ca3c02a78112de58bee8e01f6c9a1ade06718ddbad77d197c1c958ba29d591fc",
+      "tests/test_rc6_ancestor_boundary_transport_v3.py": "1fa7039837af674f93ad6498885787c3d911c6e7681b871b23561984132be3f7",
+      "tests/test_rc6_pre_repair_v3_predecessor.py": "793877486b920111d683a64b1f288bb5aa4740e5afb8490b0f8a51bc42f310d5"
+    },
+    "observation_authority": false,
+    "one_shot": true,
+    "previous_custody_revision_sha256": "b33196e5fd266cbc0334bc41e57c2f1c8846530a726b81427edfd83f15602ccd",
+    "previous_revision_sha256": "33771b985bcb1a012042d3a5f1ab8ed94975f9bb81ae9655f0fdce9f1a89cd20",
+    "prior_diagnostic": {
+      "artifact_id": 18298078588,
+      "artifact_sha256": "3cceb6d94785a5defb6bb08297d1edf679715641ee3d9990fba3cbb1a407e2d5",
+      "conclusion": "failure",
+      "original_binding_sha256": "38edee2f798bb266fd76478ad053483e595b1ec75226bbe94ca792b458c9a9ee",
+      "receipt_sha256": "0cb081e59e3a0df5a407b21410bee83adfc984bf0f00543e9f55e665574fabed",
+      "run_attempt": 1,
+      "run_id": 52889646511,
+      "run_number": 1,
+      "stage": "BOUNDARY",
+      "workflow_id": 475147142
+    },
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "rearm_authority": false,
+    "release_authority": false,
+    "repair_authority": false,
+    "rerun_v2_allowed": false,
+    "role": "EXACT_ANCESTOR_BOUNDARY_METADATA_ONLY_V3",
+    "root_authority": false,
+    "runtime_authority": false,
+    "schema": "rc6.github-managed-ancestor-boundary-metadata.v3",
+    "scope": [
+      "FIXED_DROPLET_AND_LOGIN_IDENTITY",
+      "EXACT_CONSUMED_V2_COMPLETE_LISTING_AND_ARCHIVE_CUSTODY",
+      "FIXED_15_FD_METADATA_ROLES_3_ABSENCE_CHECKS_3_CONTROL_STAGE_LABELS_NOT_PAUSE_OR_ZERO",
+      "NO_PAYLOAD_NO_STATE_NO_MUTATION"
+    ],
+    "source_stage": "CONFIGURED_MAIN",
+    "workflow": ".github/workflows/rc6-ancestor-boundary-metadata-v3.yml",
+    "workflow_semantic_sha256": "4ee5e7c4ae408b7ab211e8512424adb0eb6146417e7d55c217fc0a18820be5b2"
   }
 }

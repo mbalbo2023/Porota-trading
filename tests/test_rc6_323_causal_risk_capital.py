@@ -19,6 +19,7 @@ class CausalCapital(unittest.TestCase):
         CREATE TABLE paper_valuation_quality(currency TEXT PRIMARY KEY,measured_at TEXT,state TEXT,stale_positions INTEGER);
         CREATE TABLE paper_positions(paper_id TEXT PRIMARY KEY,currency TEXT);
         CREATE TABLE paper_fills(paper_id TEXT);
+        CREATE TABLE paper_position_marks(paper_id TEXT PRIMARY KEY);
         CREATE TABLE paper_family_lifecycle(lifecycle_id TEXT PRIMARY KEY,family TEXT,currency TEXT);
         CREATE TABLE paper_family_lifecycle_events(lifecycle_id TEXT,family TEXT);
         CREATE TABLE paper_future_positions(lifecycle_id TEXT PRIMARY KEY,currency TEXT);
@@ -90,6 +91,33 @@ class CausalCapital(unittest.TestCase):
         self.assertEqual(self.cap(),(D('1000000'),'INITIAL_NO_EQUITY_SNAPSHOT'))
         self.db.execute("INSERT INTO paper_family_lifecycle VALUES('F1','FCI','ARS')")
         self.assertEqual(self.cap(),(D(0),'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
+
+    def test_orphan_spot_mark_cannot_authorize_cold_preview(self):
+        self.db.execute("INSERT INTO paper_position_marks VALUES('missing')")
+        for currency in ('ARS', 'USD'):
+            with self.subTest(currency=currency):
+                self.assertEqual(self.cap(currency=currency),
+                                 (D(0), 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
+
+    def test_spot_mark_with_known_other_currency_parent_allows_empty_preview(self):
+        self.db.execute("INSERT INTO paper_positions VALUES('usd','USD')")
+        self.db.execute("INSERT INTO paper_position_marks VALUES('usd')")
+        self.assertEqual(self.cap(), (D('1000000'), 'INITIAL_NO_EQUITY_SNAPSHOT'))
+        self.assertEqual(self.cap(currency='USD'),
+                         (D(0), 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
+
+    def test_orphan_valuation_quality_is_not_empty_ledger(self):
+        self.db.execute("INSERT INTO paper_valuation_quality VALUES('USD',?,'CURRENT',0)", (AT,))
+        self.assertEqual(self.cap(), (D('1000000'), 'INITIAL_NO_EQUITY_SNAPSHOT'))
+        self.assertEqual(self.cap(currency='USD'),
+                         (D(0), 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
+
+    def test_orphan_reconciliation_is_not_empty_ledger(self):
+        self.db.execute("INSERT INTO paper_equity_reconciliation VALUES('ARS',99,'0')")
+        self.assertEqual(self.cap(),
+                         (D(0), 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
+        self.assertEqual(self.cap(currency='USD'),
+                         (D('1000000'), 'INITIAL_NO_EQUITY_SNAPSHOT'))
 
     def test_out_of_order_and_contradictory_equal_clock_rejected(self):
         self.valuation(1,'2026-12-30T11:59:59-03:00','500000')
@@ -197,3 +225,19 @@ class BrokerColdLedger(unittest.TestCase):
         self.db.execute("""INSERT INTO paper_future_marks
             VALUES('mark','missing','1500',?,?,0,'0','{}')""", (AT,AT))
         self.check_held()
+
+
+    def test_native_orphan_spot_mark_denies_unknown_currency(self):
+        self.db.execute("INSERT INTO paper_position_marks VALUES('missing','100',?,?)", (AT, AT))
+        self.check_held()
+        self.assertEqual(self.cap('USD'),(D(0),'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'))
+
+    def test_native_orphan_quality_cannot_authorize_initial_capital(self):
+        self.db.execute("INSERT INTO paper_valuation_quality VALUES('ARS',?,'CURRENT',0)", (AT,))
+        self.check_held()
+        self.assertEqual(self.cap('USD'),(D('1000000'),'INITIAL_NO_EQUITY_SNAPSHOT'))
+
+    def test_native_orphan_reconciliation_cannot_authorize_initial_capital(self):
+        self.db.execute("INSERT INTO paper_equity_reconciliation VALUES('ARS',999,'0')")
+        self.check_held()
+        self.assertEqual(self.cap('USD'),(D('1000000'),'INITIAL_NO_EQUITY_SNAPSHOT'))

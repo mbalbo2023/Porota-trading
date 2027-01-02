@@ -6,6 +6,7 @@ from pathlib import Path
 from time import monotonic
 from rc6_signal_contracts import CONFIRMED_INTRADAY_PRICE_STATES, CONFIRMED_INTERVAL_VOLUME
 from rc6_workspace_identity_contract import exact_paper_ledger_zero
+from rc6_operational_market_profile import current_source_scope
 from .common import identity, stamp
 
 
@@ -23,6 +24,8 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
     cannot be reconstructed from mutable rows. Partial coverage is explicit.
     """
     at = stamp(as_of)
+    current_scope = current_source_scope(at)
+    legacy_replay = market_provider != "IOL_REST" and not current_scope
     if not 1 <= row_limit <= 50000 or not 0 < query_budget_seconds <= 2:
         raise ValueError("INVALID_READ_BUDGET")
     if type(live_selection) is not bool or (live_selection and market_provider != "IOL_REST"):
@@ -143,7 +146,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                             and 0 < quote.bid <= quote.ask and min(quote.bid_size, quote.ask_size) > 0):
                         iol_windows[key] = {"samples": [p["event_at"] for p in points],
                             "book_at": quote.book_at, "received_at": quote.observed_at}
-        if market_provider != "IOL_REST" and "ppi_intraday_points" in tables:
+        if legacy_replay and "ppi_intraday_points" in tables:
             if "ppi_intraday_contract_state" in tables:
                 contract_fields="symbol,asset_class,market,currency,settlement,state,last_source_at,checked_at"
                 contracts_payload = packed_rows("INTRADAY_CONTRACTS",contract_fields,
@@ -162,6 +165,11 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
             snapshot_start = max(day_start, at - timedelta(seconds=120)) if live_selection else day_start
             columns = {column["name"] for column in connection.execute("PRAGMA table_info(market_snapshots)")}
             metadata_source = "metadata_source" if "metadata_source" in columns else "NULL"
+            # Exclude retired Current/Book observations before LIMIT: a stale
+            # provider burst must not starve native IOL rows in the radar.
+            # Unknown source rows keep their existing fail-closed semantics.
+            source_filter = ("AND substr(metadata_source,1,12) IS NOT 'PPI_CATALOG:'"
+                             if current_scope and "metadata_source" in columns else "")
             snapshot_rows = read_rows("MARKET_SNAPSHOTS", f"""SELECT symbol,asset_class,market,currency,settlement,
                 last,trade_at,book_at,observed_at,bid,ask,bid_size,ask_size,last_kind,
                 {metadata_source} AS metadata_source, id AS receipt_id FROM market_snapshots NOT INDEXED
@@ -170,6 +178,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                       AND julianday(observed_at)>=julianday(?))
                   AND julianday(observed_at)<=julianday(?)
                   AND julianday(observed_at)>=julianday(?)
+                  {source_filter}
                 ORDER BY id DESC LIMIT ?""", (at.isoformat(),
                     snapshot_start.isoformat(), at.isoformat(), snapshot_start.isoformat(),
                     observation_limit+1))
@@ -207,7 +216,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         catalog_columns = catalog_fields.split(',')
         catalog_rows = [dict(zip(catalog_columns,r)) for r in json.loads(catalog_payload)]
         del catalog_payload
-        if market_provider != "IOL_REST" and "ppi_intraday_points" in tables:
+        if legacy_replay and "ppi_intraday_points" in tables:
             intraday_columns = intraday_fields.split(',')
             intraday_rows=[dict(zip(intraday_columns,r)) for r in json.loads(intraday_payload)]
             del intraday_payload
@@ -231,7 +240,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         transform_guard(catalog_stage)
         opened = [tuple(r) for r in opened_rows]
         observations = []
-        if "ppi_intraday_points" in tables:
+        if legacy_replay and "ppi_intraday_points" in tables:
             contracts = {}
             for r in contracts_rows:
                 k = tuple(r[x] for x in ("symbol", "asset_class", "market", "currency", "settlement"))
@@ -263,7 +272,12 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 if not r["trade_at"] or not r["book_at"]:
                     continue
                 try:
-                    current_fresh = 0 <= (at-stamp(r["trade_at"])).total_seconds() <= 120
+                    trade_at = stamp(r["trade_at"])
+                    current_fresh = 0 <= (at-trade_at).total_seconds() <= 120
+                    if current_scope:
+                        # Persisted invalid quotes can be tombstones. A last
+                        # trade cannot be known before its source event.
+                        current_fresh = current_fresh and trade_at <= stamp(r["observed_at"]) <= at
                     book_fresh = (0 <= (at-stamp(r["book_at"])).total_seconds() <= 120 and
                         stamp(r["book_at"]) <= stamp(r["observed_at"]) and
                         0 < float(r["bid"]) <= float(r["ask"]) and
@@ -273,7 +287,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 metadata_source = r["metadata_source"] or ""
                 if metadata_source == "IOL_REST":
                     source = "IOL_REST"
-                elif metadata_source.startswith("PPI_CATALOG:"):
+                elif not current_scope and metadata_source.startswith("PPI_CATALOG:"):
                     source = "PPI_MARKETDATA_CURRENT"
                 else:
                     source = "NO_VERIFICADO"

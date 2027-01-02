@@ -55,8 +55,8 @@ else
   PUBLISH_STATUS=PUBLISHED
 fi
 
-# Sólo después de confirmar GitHub (o confirmar que no había diferencias remotas)
-# se permite retirar horarios locales respaldados por un diario válido.
+# Publicar una vista sanitaria no acredita custodia de los originales.
+# El CLI legacy informa HOLD; sólo la autoridad separada de retención puede borrar.
 docker exec porota_production_observer python /app/ops_publish_introspection_hf6.py \
   --input-dir /app/data/introspection --output-dir /app/data/introspection_publish \
   --prune-only --retention-days "$RETENTION_DAYS"

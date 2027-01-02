@@ -16,6 +16,7 @@ from datetime import timezone
 from bs_instrument_contracts import aware_datetime, decimal_value
 from cd_spot_ledger import ADMIN_CANCEL_REASON
 from rc6_fixed_income_event_ledger import _canonical, _seed
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 SCHEMA = "rc6.fixed-income-admin-cancellation.v1"
 PENDING = "EXIT_PENDING_MARKET_CLOSED"
@@ -134,9 +135,7 @@ def _immutable_plan(connection, paper_id, at, *, cancelled=False):
 
 def plan_open_fi_admin_cancel(connection, paper_id, at):
     """Read-only exact target; no receipt/schema writes or operational authority."""
-    safety = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-    _require(safety and safety[0] == "PRODUCTION_PAPER" and type(safety[1]) is int and safety[1] == 0,
-             "PAPER_SAFETY_REQUIRED")
+    _require(exact_paper_ledger_zero(connection), "PAPER_SAFETY_REQUIRED")
     plan = _immutable_plan(connection, paper_id, at)
     _require(_one(connection, "paper_admin_cancellations", paper_id) is None
              and _one(connection, TABLE, paper_id, optional=True) is None

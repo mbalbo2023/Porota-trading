@@ -225,6 +225,18 @@ def _bloqueado(origen: str) -> Optional[float]:
     return None
 
 
+def _comparar_texto(izquierda: str, derecha: str) -> bool:
+    """Compara UTF-8 sin normalizar; texto no codificable falla cerrado."""
+    # compare_digest sobre str sólo acepta ASCII; los valores que llegan
+    # desde HTTP pueden contener cualquier carácter Unicode. Comparar bytes
+    # preserva la igualdad exacta y evita una excepción ante una credencial
+    # inválida sin abandonar la comparación en tiempo constante.
+    try:
+        return hmac.compare_digest(izquierda.encode("utf-8"), derecha.encode("utf-8"))
+    except UnicodeError:
+        return False
+
+
 def login(usuario: str, password: str, origen: str = "desconocido") -> Optional[str]:
     """Devuelve un identificador de sesión, o None si las credenciales fallan.
 
@@ -239,12 +251,12 @@ def login(usuario: str, password: str, origen: str = "desconocido") -> Optional[
             logger.warning("Login bloqueado para %s: quedan %.1f minutos.", origen, faltan)
             return None
 
-        usuario_ok = hmac.compare_digest((usuario or "").strip(), USUARIO)
+        usuario_ok = _comparar_texto((usuario or "").strip(), USUARIO)
 
         if PASSWORD_HASH:
             password_ok = verificar_hash(password or "", PASSWORD_HASH)
         elif PASSWORD_PLANA:
-            password_ok = hmac.compare_digest((password or ""), PASSWORD_PLANA)
+            password_ok = _comparar_texto((password or ""), PASSWORD_PLANA)
         else:
             logger.error("Intento de login sin contraseña configurada: se rechaza.")
             return None
@@ -314,7 +326,7 @@ def token_valido(token: Optional[str]) -> bool:
     """Acceso programático. Mismo criterio de comparación en tiempo constante."""
     if not (token and TOKEN_BEARER):
         return False
-    return hmac.compare_digest(token.strip(), TOKEN_BEARER)
+    return _comparar_texto(token.strip(), TOKEN_BEARER)
 
 
 def autorizado(*, cookie: Optional[str] = None, encabezado: Optional[str] = None,

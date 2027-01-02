@@ -122,6 +122,79 @@ class SourceRetentionDryRunTest(unittest.TestCase):
         self.assertEqual(report["reasons"]["RETENTION_RAW_OBJECT_PINNED_BY_EXPORT"], 1)
         self.assertEqual(report["reasons"]["RETENTION_PINNED_BY_CONSUMER"], 2)
 
+    def test_retention_shared_raw_lookup_never_copies_the_peer_set(self):
+        from collections import defaultdict
+        from unittest.mock import patch
+        import rc6_source_retention_dryrun as planner
+
+        class PeerSet(set):
+            copied_members = 0
+
+            def __sub__(self, other):
+                PeerSet.copied_members += len(self)
+                return super().__sub__(other)
+
+        def counted_defaultdict(factory):
+            return defaultdict(PeerSet if factory is set else factory)
+
+        # A single raw capture may legitimately contain many version rows.
+        # Half expired and half retained; all share the exact same raw object.
+        expired = [version(i) for i in range(1, 129)]
+        recent = [version(i, economic_date="2026-10-30",
+                          event_at="2026-10-30T20:00:00Z",
+                          provider_at="2026-10-30T20:01:00Z",
+                          observed_at="2026-10-30T20:02:00Z",
+                          known_at="2026-10-30T20:02:00Z")
+                  for i in range(129, 257)]
+        with patch.object(planner, "defaultdict", counted_defaultdict):
+            report = planner.retention_dryrun(manifest(expired + recent), as_of=NOW)
+        self.assertEqual(report["states"], {"HOLD_UNVERIFIED_OR_PINNED": 128,
+                                            "RETAIN_IN_WINDOW": 128})
+        self.assertEqual(report["reasons"]["RETENTION_RAW_OBJECT_SHARED_WITH_RETAINED"], 128)
+        self.assertEqual(PeerSet.copied_members, 0)
+
+    def test_retention_raw_peer_distinguishes_self_from_other_version(self):
+        report = retention_dryrun(manifest(
+            [version(1, raw_sha=T), version(2, raw_sha=U), version(3, raw_sha=U),
+             version(4, raw_sha=V), version(5, raw_sha=V)],
+            refs=[{"scope": "history_canonical", "version_id": 1, "reference": "self"},
+                  {"scope": "history_canonical", "version_id": 2, "reference": "first"},
+                  {"scope": "history_canonical", "version_id": 3, "reference": "second"}]),
+            as_of=NOW)
+        self.assertEqual(report["states"], {"HOLD_UNVERIFIED_OR_PINNED": 3,
+                                            "UNPINNED_REVIEW_CANDIDATE_ONLY": 2})
+        self.assertEqual(report["reasons"]["RETENTION_RAW_OBJECT_SHARED_WITH_RETAINED"], 2)
+        self.assertNotIn("RETENTION_RAW_OBJECT_SHARED_WITH_RETAINED",
+                         report["sampled_version_refs"][0]["reasons"])
+
+    def test_malformed_raw_json_lineage_is_classified_hold_not_a_crash(self):
+        for bad in ([], {}, ["unexpected"], {"hash": U}, None, 3, "bad"):
+            with self.subTest(raw_type=type(bad).__name__):
+                report = retention_dryrun(manifest([version(1, raw_sha=bad)]), as_of=NOW)
+                self.assertEqual(report["states"], {"HOLD_UNVERIFIED_OR_PINNED": 1})
+                self.assertEqual(report["reasons"]["HISTORY_RAW_LINEAGE_UNVERIFIED"], 1)
+                self.assertFalse(report["host_purge_allowed"])
+                self.assertEqual(report["provider_calls"], 0)
+
+    def test_verified_offline_manifest_with_bad_raw_lineage_produces_hold_receipt(self):
+        case = manifest([version(1, raw_sha={"unexpected": U})])
+        raw = json.dumps(case).encode("utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            path.write_bytes(raw)
+            output = StringIO()
+            with redirect_stdout(output):
+                rc = command.main(["--retention-manifest", str(path),
+                                   "--expected-input-sha256", hashlib.sha256(raw).hexdigest(),
+                                   "--as-of", NOW.isoformat()])
+            self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(rc, 0)  # Review performed, never a purge permission.
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt["states"], {"HOLD_UNVERIFIED_OR_PINNED": 1})
+        self.assertFalse(receipt["host_purge_allowed"])
+        self.assertFalse(receipt["host_migration_allowed"])
+        self.assertEqual(receipt["provider_calls"], 0)
+
     def test_legacy_missing_currency_pit_or_price_basis_never_fabricated(self):
         missing_currency = version(1, currency="")
         missing_provider = version(2, provider_at=None)

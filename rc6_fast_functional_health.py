@@ -31,8 +31,10 @@ def probe(db_path=DB, *, now=None):
         c.row_factory=sqlite3.Row; c.execute('PRAGMA query_only=ON')
         # Cheap structural/readability checks only.
         schema_version=c.execute('PRAGMA schema_version').fetchone()[0]
-        row=c.execute('SELECT mode,process_state,session_state,ppi_auth,real_orders_sent,heartbeat_at,last_market_data_at FROM observer_state WHERE id=1').fetchone()
-        c.close(); state=dict(row) if row else {}
+        rows=c.execute('SELECT id,mode,process_state,session_state,ppi_auth,real_orders_sent,heartbeat_at,last_market_data_at FROM observer_state LIMIT 2').fetchall()
+        row=rows[0] if len(rows)==1 and type(rows[0]['id']) is int and rows[0]['id']==1 else None
+        c.close(); state=dict(row) if row is not None else {}
+        state.pop('id',None)
         hb=parse_time(state.get('heartbeat_at'))
         age=None if hb is None else (now-hb.astimezone(timezone.utc)).total_seconds()
         checks={

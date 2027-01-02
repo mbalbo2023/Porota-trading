@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as calendar
 from co_market_sessions_hf6 import byma_paper_spot_phase
-from rc6_iol_market_gateway import iol_primary_enabled
+from rc6_operational_market_profile import market_profile, UNKNOWN
 from ch_empirical_learning import empirical_expectancy
 from ci_operational_context import breadth_observation, sector_observation
 from rc6_trader_dashboard.projection import decimal_amount
@@ -79,6 +79,10 @@ def should_warn_no_usd_operations(session_state: str | None, currencies: list[di
 
 
 def open_market_findings(observer, *, now, decisions, rate_limited=False, iol_health=None):
+    # Unknown source is critical even outside the wheel. A retired provider
+    # cannot supply current health or conceal missing source configuration.
+    if observer.get("market_provider") == UNKNOWN:
+        return ["market_provider_unverified"], []
     # Use the audited calendar even during BOOT_CALENDAR or gateway recovery.
     if byma_paper_spot_phase(now) != "OPEN":
         return [], []
@@ -128,19 +132,34 @@ def rows(c, sql, params=()):
     return [dict(r) for r in c.execute(sql, params)]
 
 
-def _caucion_offer_evidence(connection, now):
-    from di_caucion_cash_sweep_runtime_hf6 import offers_from_store
-
-    # The allocator only needs a connection for this read. Do not create a
-    # PaperStore or run any cash-sweep admission or execution path here.
-    snapshot = SimpleNamespace(connect=lambda: nullcontext(connection))
+def _caucion_offer_evidence(connection, now, provider):
+    # Use only the active, exact source. The historical PPI reader remains
+    # available for pre-cutover replay but is not current IOL evidence.
     evidence = {"offer_checked_at": now.isoformat(), "complete_offers": None}
-    try:
-        offers, errors = offers_from_store(snapshot, now=now)
-    except sqlite3.Error:
-        return dict(evidence, state="NO_VERIFICADO")
-    if errors == ["CAUCION_LIVE_BOOK_MISSING"]:
-        return dict(evidence, state="CAUCION_LIVE_BOOK_MISSING")
+    if provider == UNKNOWN:
+        return dict(evidence, state=UNKNOWN)
+    if provider == "IOL_REST":
+        from rc6_caucion_repo_book import iol_offers_from_store
+
+        snapshot = SimpleNamespace(path=Path(DB), connect=lambda: nullcontext(connection))
+        try:
+            offers, errors = iol_offers_from_store(snapshot, at=now, connection=connection)
+        except (sqlite3.Error, ValueError, OSError):
+            return dict(evidence, state=UNKNOWN)
+        if not offers and errors:
+            return dict(evidence, offer_rejections=errors,
+                        state=errors[0] if len(errors) == 1 else UNKNOWN)
+    else:
+        from di_caucion_cash_sweep_runtime_hf6 import offers_from_store
+
+        # Historical read only; do not construct a PaperStore.
+        snapshot = SimpleNamespace(connect=lambda: nullcontext(connection))
+        try:
+            offers, errors = offers_from_store(snapshot, now=now)
+        except sqlite3.Error:
+            return dict(evidence, state=UNKNOWN)
+        if errors == ["CAUCION_LIVE_BOOK_MISSING"]:
+            return dict(evidence, state="CAUCION_LIVE_BOOK_MISSING")
     return dict(evidence, complete_offers=len(offers), offer_rejections=errors, state=(
         "CURRENT_OFFERS_OBSERVED" if offers else "NO_CURRENT_VALID_OFFER"))
 
@@ -356,7 +375,9 @@ def _sector_positions(c):
 def collect():
     now = datetime.now(TZ)
     market_open = byma_paper_spot_phase(now) == "OPEN"
-    iol = iol_primary_enabled()
+    provider = market_profile(now)
+    iol = provider == "IOL_REST"
+    ppi = provider == "PPI"
     hour = (now-timedelta(hours=1)).isoformat()
     day = datetime.combine(now.date(), datetime.min.time(), TZ).isoformat()
     result = {"version": VERSION, "hotfix": HOTFIX_TAG,
@@ -369,7 +390,7 @@ def collect():
         result["observer"] = {k: observer.get(k) for k in (
             "mode", "process_state", "session_state", "ppi_auth", "heartbeat_at",
             "last_market_data_at", "real_orders_sent", "http_allowed", "http_blocked")}
-        result["observer"]["market_provider"] = "IOL_REST" if iol else "PPI"
+        result["observer"]["market_provider"] = provider
         iol_health = {} if iol else None
         rate_limited = False
         if iol and market_open:
@@ -383,7 +404,7 @@ def collect():
                 WHERE event_type='DATA_ERROR' AND detail GLOB '*: IOL_HTTP_429'
                   AND julianday(event_at) BETWEEN julianday(?) AND julianday(?) LIMIT 1
                 """, (recent, now.isoformat())))
-        elif market_open and table(c, "api_health"):
+        elif ppi and market_open and table(c, "api_health"):
             probe = c.execute("""SELECT checked_at,detail FROM api_health
                 WHERE component='PPI_DIRECT_REST_RECOVERY'""").fetchone()
             if probe:
@@ -494,7 +515,7 @@ def collect():
         regime_rows = _market_regime_rows(c, day)
         result["market_regime_observation"] = breadth_observation(regime_rows, minimum_symbols=4)
         result["sector_concentration"] = sector_observation(_sector_positions(c))
-        result["ppi_errors_1h"] = [] if iol else rows(c, """SELECT event_type,detail,COUNT(*) count FROM paper_events
+        result["ppi_errors_1h"] = [] if not ppi else rows(c, """SELECT event_type,detail,COUNT(*) count FROM paper_events
           WHERE julianday(event_at)>=julianday(?) AND event_type IN ('DATA_ERROR','EXIT_BOOK_ERROR',
           'EXIT_READER_LOGIN_ERROR','EXIT_READER_SESSION_INVALID','PPI_SESSION_INVALID')
           GROUP BY event_type,detail ORDER BY count DESC LIMIT 20""", (hour,))
@@ -514,7 +535,7 @@ def collect():
             "queries": coverage.get("queries", 0),
             "observed_contracts": observed_cauciones,
             "placed_today": placed_today,
-            **_caucion_offer_evidence(c, now),
+            **_caucion_offer_evidence(c, now, provider),
         }
         coverage_rows = rows(c, """SELECT instrument_type,declared,queries,observed_count,
           ready_paper_count,discovery_status,checked_at FROM catalog_family_coverage
@@ -616,6 +637,7 @@ def enqueue_critical(result, stamp):
     if result["verdict"] != "CRITICAL":
         return False
     labels = {
+        "market_provider_unverified": "No está verificada la fuente de mercado operativa.",
         "ppi_auth_unavailable_during_open_market": "PPI perdió la sesión durante la rueda.",
         "ppi_current_book_rate_limited": "PPI devolvió HTTP 429 y falta un par Current/Book fresco.",
         "ppi_current_book_stale": "Falta un par Current/Book fresco de PPI durante la rueda.",
@@ -629,10 +651,15 @@ def enqueue_critical(result, stamp):
     with connect(readonly=False) as c:
         if not table(c, "paper_notification_outbox"):
             return False
+        event_key = f"introspection-{FILE_TAG}:{stamp}"
+        # Retain distinct report stamps and exact body handling. An exact
+        # replay must not allocate another AUTOINCREMENT id or dirty the WAL.
         return bool(c.execute("""INSERT OR IGNORE INTO paper_notification_outbox
           (event_key,kind,body,priority,created_at,next_attempt_at)
-          VALUES(?,?,?,?,?,?)""", (f"introspection-{FILE_TAG}:{stamp}", "INTROSPECTION",
-          body[:3000], 0, result["timestamp"], result["timestamp"])).rowcount)
+          SELECT ?,?,?,?,?,? WHERE NOT EXISTS (
+            SELECT 1 FROM paper_notification_outbox WHERE event_key=?)""",
+          (event_key, "INTROSPECTION", body[:3000], 0,
+           result["timestamp"], result["timestamp"], event_key)).rowcount)
 
 
 def render(result):

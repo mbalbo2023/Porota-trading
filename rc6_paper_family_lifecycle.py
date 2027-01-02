@@ -1610,8 +1610,10 @@ def _validate_runtime_future_cash_event(connection, row, amount, *, collateral=N
         raise ValueError("FUTURES_RUNTIME_FINANCIAL_DETAIL_UNVERIFIED") from exc
     if state == "ADMIN_CANCEL":
         metadata = json.loads(row["metadata_json"] or "{}")
+        # Exactly three events are admissible; a fourth row proves overflow
+        # without hydrating the rest of an already-invalid immutable history.
         history = connection.execute("""SELECT from_state,to_state,amount,event_id,occurred_at
-            FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid""",
+            FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 4""",
             (row["lifecycle_id"],)).fetchall()
         ledger = connection.execute("""SELECT state,ledger_total FROM paper_family_lifecycle
             WHERE lifecycle_id=?""", (row["lifecycle_id"],)).fetchone()
@@ -1736,12 +1738,13 @@ def future_cash_effect(store, currency, at, *, connection=None, exclusive=False)
     if safety_error:
         raise ValueError(safety_error)
     rows = connection.execute("""SELECT e.event_id,e.lifecycle_id,e.to_state,e.amount,
+        e.family AS event_family,
         e.occurred_at,e.detail_json,l.instrument AS lifecycle_instrument,
         l.currency AS lifecycle_currency,p.lifecycle_id AS position_id,p.*
       FROM paper_family_lifecycle_events e
       JOIN paper_family_lifecycle l ON l.lifecycle_id=e.lifecycle_id
       LEFT JOIN paper_future_positions p ON p.lifecycle_id=e.lifecycle_id
-      WHERE e.family='FUTUROS' AND l.family='FUTUROS' AND l.currency=?
+      WHERE l.family='FUTUROS' AND l.currency=?
         AND rc6_instant_us(e.occurred_at)""" + operator + """?
       ORDER BY e.lifecycle_id,rc6_instant_us(e.occurred_at),e.rowid""",
       (cash_currency(currency), utc_microseconds(point)))
@@ -1752,6 +1755,10 @@ def future_cash_effect(store, currency, at, *, connection=None, exclusive=False)
         collateral = variation = contract = None
         opened = False
         for record in history:
+            # Select by the root family, then verify every visible event.
+            # Filtering the event family in SQL hides corrupt cash movements.
+            if record["event_family"] != "FUTUROS":
+                raise ValueError("FUTURES_RUNTIME_EVENT_FAMILY_MISMATCH")
             cash = decimal_value(record["amount"], "flujo futuro")
             state = record["to_state"]
             if runtime_book:
@@ -1790,8 +1797,9 @@ def plan_open_future_admin(connection, lifecycle_id, at):
     if row is None or row['status'] != 'ACTIVE':
         raise ValueError('FUTURES_ADMIN_ACTIVE_POSITION_REQUIRED')
     contract = future_position_contract(row)
+    # Exactly two events are admissible; keep the third as an overflow witness.
     events = connection.execute('''SELECT * FROM paper_family_lifecycle_events
-        WHERE lifecycle_id=? ORDER BY rowid''', (str(lifecycle_id),)).fetchall()
+        WHERE lifecycle_id=? ORDER BY rowid LIMIT 3''', (str(lifecycle_id),)).fetchall()
     parent = connection.execute('''SELECT * FROM paper_family_lifecycle
         WHERE lifecycle_id=?''', (str(lifecycle_id),)).fetchone()
     if not parent or parent['family'] != 'FUTUROS' or (

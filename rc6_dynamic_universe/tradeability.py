@@ -121,6 +121,8 @@ def _daily_clock(row, session, cutoff, knowledge_cutoff):
 
 
 def _partition(records, cutoff, allowed=None, *, knowledge_cutoff=None):
+    # Causal instants are UTC; session labels use the market calendar (ART).
+    cut_session = cutoff.astimezone(_MARKET_TZ).date().isoformat()
     by_identity = defaultdict(list)
     rejected = defaultdict(int)
     for row in records:
@@ -137,7 +139,7 @@ def _partition(records, cutoff, allowed=None, *, knowledge_cutoff=None):
         if _family(row, key)[1]:
             rejected["FAMILY_IDENTITY_MISMATCH"] += 1
             continue
-        if session > cutoff.date().isoformat():
+        if session > cut_session:
             rejected["FUTURE_INFORMATION_REJECTED"] += 1
             continue
         if allowed is not None and session not in allowed:
@@ -241,7 +243,8 @@ def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper
     cfg = _configuration(config)
     size = number(paper_size, minimum=0.000000001)
     audited = sorted(set(_session(value) for value in sessions))
-    if any(day > cut.date().isoformat() for day in audited):
+    cut_session = cut.astimezone(_MARKET_TZ).date().isoformat()
+    if any(day > cut_session for day in audited):
         raise ValueError("AUDITED_SESSION_AFTER_CUTOFF")
     catalog, history, observations = list(catalog), list(history), list(observations)
     daily, rejected_history = _partition(history, cut, set(audited), knowledge_cutoff=known_at)
@@ -438,8 +441,10 @@ def _preopen_payload(report, *, frozen_at, session_open, capacity_fingerprint):
     cut, frozen, opening = stamp(report["cutoff"]), stamp(frozen_at), stamp(session_open)
     if not cut < frozen < opening:
         raise ValueError("PREOPEN_CUT_FREEZE_OPEN_ORDER_REQUIRED")
-    if (cut.date() >= opening.date() or not report.get("sessions")
-            or max(report["sessions"]) >= opening.date().isoformat()):
+    cut_session = cut.astimezone(_MARKET_TZ).date().isoformat()
+    opening_session = opening.astimezone(_MARKET_TZ).date().isoformat()
+    if (cut_session >= opening_session or not report.get("sessions")
+            or max(report["sessions"]) >= opening_session):
         raise ValueError("PREVIOUS_SESSION_ONLY")
     if not capacity_fingerprint:
         raise ValueError("CAPACITY_FINGERPRINT_REQUIRED")
@@ -459,7 +464,7 @@ def _preopen_payload(report, *, frozen_at, session_open, capacity_fingerprint):
         for index, item in enumerate(proof["evidence"]):
             session = _session(item["session"])
             daily = index < proof["history_rows"] and item["kind"] == "DAILY"
-            if (session > cut.date().isoformat() or (daily and session not in report["sessions"])
+            if (session > cut_session or (daily and session not in report["sessions"])
                     or not _available(item, known_at if daily else cut)[0]
                     or (daily and stamp(item["published_at"]) > cut
                         and _daily_clock(item, session, cut, known_at) == cut)):
@@ -517,6 +522,7 @@ def anomaly_events(history, observations, *, as_of, config=None):
     deeper observation; warmup/signal/economics/risk belong to later stages.
     """
     cut, cfg = stamp(as_of), _configuration(config)
+    cut_session = cut.astimezone(_MARKET_TZ).date().isoformat()
     history, observations = list(history), list(observations)
     historical, h_rejected = _partition(history, cut)
     current, o_rejected = _partition(observations, cut)
@@ -602,7 +608,7 @@ def anomaly_events(history, observations, *, as_of, config=None):
         fresh = features["quote_age_seconds"] <= cfg["max_quote_age_seconds"]
         useful = latest.get("usable") is True and features["usable_observation_fraction"] >= cfg["min_useful_fraction"]
         rejected = []
-        if session != cut.date().isoformat():
+        if session != cut_session:
             rejected.append("SOURCE_SESSION_NOT_CURRENT")
         if not fresh:
             rejected.append("STALE_QUOTES")

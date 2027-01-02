@@ -22,6 +22,7 @@ import time
 
 from bs_instrument_contracts import aware_datetime
 from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 from co_market_sessions_hf6 import TZ
 from rc6_learning_storage import DB_NAME, writer, source_reader
 
@@ -235,8 +236,7 @@ def _candidate_prefix_count(read, upper, roster, deadline=None):
 
 def _guard(read):
     dataset = identity_from_connection(read)["dataset_id"]
-    value = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-    if value is None or tuple(value) != ("PRODUCTION_PAPER", 0) or type(value[1]) is not int:
+    if not exact_paper_ledger_zero(read):
         raise ValueError("SCALPING_RETROSPECTIVE_PAPER_STATE_UNVERIFIED")
     return dataset
 

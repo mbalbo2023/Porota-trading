@@ -9,14 +9,15 @@ GitHub es sólo una copia de observabilidad y nunca una dependencia del runtime.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from rc6_introspection_retention_guard import legacy_hourly_cleanup_hold
 
 
 MAX_DAILY_SNAPSHOTS = 24
@@ -63,7 +64,7 @@ def sanitize(report):
         "last_market_data_at", "real_orders_sent", "http_allowed", "http_blocked",
         "market_provider",
     ))
-    if observer["market_provider"] not in {"IOL_REST", "PPI"}:
+    if observer["market_provider"] not in {"IOL_REST", "PPI", "NO_VERIFICADO"}:
         observer.pop("market_provider")
     workers = {}
     for name, value in (report.get("workers") or {}).items():
@@ -225,14 +226,6 @@ def _timestamp(value):
     return result
 
 
-def _sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _valid_daily_consolidation(path, day):
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -256,105 +249,8 @@ def _valid_daily_consolidation(path, day):
 
 
 def prune_hourly(input_dir, output_dir, retention_days=DEFAULT_HOURLY_RETENTION_DAYS, now=None):
-    """Elimina sólo horarios antiguos ya protegidos por un consolidado diario válido.
-
-    El manifiesto se escribe primero como PLANNED y se reemplaza atómicamente al
-    finalizar. Así, una interrupción nunca deja una eliminación sin rastro previo.
-    """
-    if retention_days < 1:
-        raise ValueError("RETENTION_DAYS_MUST_BE_POSITIVE")
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        raise ValueError("RETENTION_NOW_MUST_HAVE_TIMEZONE")
-    cutoff = (now.astimezone(RETENTION_TZ).date() - timedelta(days=retention_days)).isoformat()
-    daily_validity = {}
-    candidates = []
-    skipped = []
-    for source in sorted(input_dir.glob("porota_introspection_rc6_*.json")):
-        if source.is_symlink() or not source.is_file():
-            skipped.append({"file": source.name, "reason": "UNSAFE_FILE_TYPE"})
-            continue
-        try:
-            payload = json.loads(source.read_text(encoding="utf-8"))
-            day = _timestamp(payload.get("timestamp")).date().isoformat()
-        except (OSError, ValueError, TypeError):
-            skipped.append({"file": source.name, "reason": "INVALID_SNAPSHOT"})
-            continue
-        if day >= cutoff:
-            continue
-        daily = output_dir / "daily" / f"{day}.json"
-        if day not in daily_validity:
-            daily_validity[day] = _valid_daily_consolidation(daily, day)
-        valid = daily_validity[day]
-        if not valid:
-            skipped.append({"file": source.name, "reason": "NO_VALID_DAILY_CONSOLIDATION"})
-            continue
-        files = [source]
-        companion = source.with_suffix(".md")
-        if companion.is_symlink():
-            skipped.append({"file": companion.name, "reason": "UNSAFE_FILE_TYPE"})
-        elif companion.is_file():
-            files.append(companion)
-        candidates.extend({
-            "_path": str(path),
-            "file": path.name,
-            "day": day,
-            "bytes": path.stat().st_size,
-            "sha256": _sha256(path),
-        } for path in files)
-
-    if not candidates:
-        return {
-            "status": "NOTHING_TO_PRUNE", "retention_days": retention_days,
-            "cutoff_exclusive": cutoff, "deleted_files": 0, "deleted_bytes": 0,
-            "skipped": skipped,
-        }
-
-    audit_dir = output_dir / "retention"
-    audit_stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    audit = audit_dir / f"retention_{audit_stamp}.json"
-    sequence = 1
-    while audit.exists():
-        audit = audit_dir / f"retention_{audit_stamp}_{sequence}.json"
-        sequence += 1
-    manifest = {
-        "schema": "porota-introspection-retention-v1",
-        "state": "PLANNED",
-        "created_at": now.astimezone(timezone.utc).isoformat(),
-        "retention_days": retention_days,
-        "cutoff_exclusive": cutoff,
-        "scope": "HOURLY_INTROSPECTION_ONLY",
-        "protected": ["database", "ledger", "history", "candles", "learning", "daily_snapshots"],
-        "planned_files": [
-            {key: item[key] for key in ("file", "day", "bytes", "sha256")}
-            for item in candidates
-        ],
-        "deleted_files": [],
-        "failures": [],
-        "skipped": skipped,
-    }
-    atomic_json(audit, manifest)
-    for item in candidates:
-        path = Path(item["_path"])
-        try:
-            path.unlink()
-            manifest["deleted_files"].append({key: item[key] for key in (
-                "file", "day", "bytes", "sha256")})
-        except OSError as exc:
-            manifest["failures"].append({"file": item["file"], "error": type(exc).__name__})
-            break
-    manifest["state"] = "COMPLETED" if not manifest["failures"] else "PARTIAL"
-    manifest["deleted_bytes"] = sum(item["bytes"] for item in manifest["deleted_files"])
-    manifest["completed_at"] = datetime.now(timezone.utc).isoformat()
-    atomic_json(audit, manifest)
-    if manifest["failures"]:
-        raise RuntimeError(f"RETENTION_PARTIAL:{audit.name}")
-    return {
-        "status": "PRUNED", "retention_days": retention_days,
-        "cutoff_exclusive": cutoff, "deleted_files": len(manifest["deleted_files"]),
-        "deleted_bytes": manifest["deleted_bytes"], "audit": audit.name,
-        "skipped": skipped,
-    }
+    """Compatibilidad de CLI; la publicación sanitaria no autoriza eliminar crudos."""
+    return legacy_hourly_cleanup_hold(retention_days, now, RETENTION_TZ)
 
 
 def publish(input_dir, output_dir):

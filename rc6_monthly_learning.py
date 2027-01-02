@@ -13,6 +13,7 @@ import time
 
 from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
 from cg_paper_workspace import checked_path, database_path, identity_from_connection
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 from rc6_postclose_source_contract import ART
 from co_market_sessions_hf6 import BYMA_EOD_FLOOR_EFFECTIVE_DATE as COM19031_EFFECTIVE, postclose_window
 from rc6_learning_storage import DB_NAME, reports, writer, source_reader
@@ -639,9 +640,9 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
     with closing(writer(target, schema=None)) as out, source_reader(source) as read:
         read.execute("BEGIN")
         identity = identity_from_connection(read)
-        guard = read.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
-        if (guard is None or guard[0] != "PRODUCTION_PAPER" or type(guard[1]) is not int or guard[1] != 0
-                or guard[2] not in {"MARKET_CLOSED", "CLOSED"}):
+        paper_safe = exact_paper_ledger_zero(read)
+        guard = read.execute("SELECT session_state FROM observer_state WHERE id=1").fetchone()
+        if (not paper_safe or guard is None or guard[0] not in {"MARKET_CLOSED", "CLOSED"}):
             raise ValueError("MONTHLY_PAPER_STATE_UNVERIFIED")
         out.executescript(SNAPSHOT_SCHEMA)
         out.execute("BEGIN IMMEDIATE")

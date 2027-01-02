@@ -177,8 +177,14 @@ def audit_open_positions(projection):
         else:
             compare_amount(mark["mark_price"], target.get("mark"))
         budget = mark_budget(source["features_json"])
-        grades = {grade(mark.get(key), now, budget) for key in ("book_at", "marked_at")}
-        expected = "NO_VERIFICADO" if "NO_VERIFICADO" in grades else "STALE" if "STALE" in grades else "FRESH"
+        # Independent receipt chronology, not the dashboard helper.
+        book, receipt = (clock(mark.get(key)) for key in ("book_at", "marked_at"))
+        opened = clock(source["opened_at"])
+        if book is None or receipt is None or not (book <= receipt <= now and opened <= receipt):
+            expected = "NO_VERIFICADO"
+        else:
+            grades = {grade(mark.get(key), now, budget) for key in ("book_at", "marked_at")}
+            expected = "NO_VERIFICADO" if "NO_VERIFICADO" in grades else "STALE" if "STALE" in grades else "FRESH"
         actual = target.get("freshness")
         match((actual if actual is not None else "NO_VERIFICADO") == expected,
               "PROJECTED_POSITION_FRESHNESS_MISMATCH")

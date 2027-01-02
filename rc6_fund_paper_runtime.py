@@ -25,7 +25,7 @@ from rc6_fund_nav_history import (SAME_DAY_NAV_CONFLICT, business_date, digest, 
                                  required_valuation_date, same_day_nav_conflict, same_fund_description,
                                  valid_nav_clock, valid_nav_confirmation, valuation_complete)
 from rc6_fund_paper_allocator import FundAllocationBudget, FundAllocationEvidence, FundNavMark
-from rc6_fund_paper_reconciler import FundClassEvidence, FundReceipt, fund_evidence_digest
+from rc6_fund_paper_reconciler import FundClassEvidence, FundReceipt, fund_evidence_digest, iter_fund_event_rows
 from rc6_fund_paper_strategy import (
     FundCashStrategyRisk, FundSourceBinding, assess_paper_fund_strategy, evidence_binding_sha256,
     NATIVE_PAPER_POLICY, fund_liquidity_limit_reasons,
@@ -629,15 +629,14 @@ def _redemption_window(at, request_day, due, policy):
 
 def native_advancement(store, db, lifecycle_id, at, ref, *, assessment=None):
     """Produce deterministic model transitions under the existing ledger lock."""
-    rows = [dict(row) for row in db.execute("SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid",
-                                           (lifecycle_id,))]
+    rows = list(iter_fund_event_rows(db, lifecycle_id))
     opening = rows[0]
     entry = json.loads(opening["detail_json"])["fci_entry_v1"]
     policy = entry["paper_policy"]
     state = rows[-1]["to_state"]
     if entry.get("schema") != NATIVE_SCHEMA:
         raise ValueError("FCI_NATIVE_OPENING_REQUIRED")
-    validated = validate_native_lifecycle(db, lifecycle_id, at)
+    validated = _validate_native_lifecycle_rows(db, lifecycle_id, at, rows)
     if aware_datetime(rows[-1]["occurred_at"]) > at:
         raise ValueError("FCI_NATIVE_CLOCK_REWIND")
     proposed = []
@@ -719,10 +718,15 @@ def validate_native_lifecycle(db, lifecycle_id, at):
     This verifies local accounting integrity, not external account authority.
     It never consumes the current source file when checking a past cash event.
     """
+    return _validate_native_lifecycle_rows(db, lifecycle_id, at, iter_fund_event_rows(db, lifecycle_id))
+
+
+def _validate_native_lifecycle_rows(db, lifecycle_id, at, event_rows):
+    # Private reuse of the same locked rows by native_advancement. Public
+    # replay always reads the durable ledger itself; no caller-supplied proof.
     from rc6_fund_nav_history import nav_text, observed_iol_redemption_terms
     from rc6_paper_family_lifecycle import TRANSITIONS, PaperFundTerms, fund_subscription_detail
-    rows = [dict(row) for row in db.execute("SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid",
-                                           (lifecycle_id,)) if aware_datetime(row["occurred_at"]) <= aware_datetime(at)]
+    rows = [row for row in event_rows if aware_datetime(row["occurred_at"]) <= aware_datetime(at)]
     if not rows:
         raise ValueError("FCI_NATIVE_OPENING_REQUIRED")
     opening = rows[0]

@@ -37,14 +37,25 @@ def distribution(values):
             "p95": percentile("0.95"), "min": values[0], "max": values[-1]}
 
 
+class RealizedDrawdown:
+    """Incremental peak-to-trough loss; ordered net amounts in one currency."""
+    __slots__ = ("cumulative", "peak", "value")
+
+    def __init__(self):
+        self.cumulative = self.peak = self.value = ZERO
+
+    def add(self, amount):
+        self.cumulative += number(amount)
+        self.peak = max(self.peak, self.cumulative)
+        self.value = min(self.value, self.cumulative - self.peak)
+
+
 def realized_drawdown(ordered_net):
     """Largest realized peak-to-trough loss, in ledger currency, starting at zero."""
-    cumulative = peak = drawdown = ZERO
+    drawdown = RealizedDrawdown()
     for amount in ordered_net:
-        cumulative += number(amount)
-        peak = max(peak, cumulative)
-        drawdown = min(drawdown, cumulative - peak)
-    return drawdown
+        drawdown.add(amount)
+    return drawdown.value
 
 
 def trade_metrics(trades):

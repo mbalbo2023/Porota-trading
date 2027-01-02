@@ -64,10 +64,10 @@ def _xml(path: Path) -> tuple[ET.Element, bytes]:
     return root, raw
 
 
-def verify_junit(collected_manifest: object, executed_manifest: object,
-                 junit_file: Path, pytest_exit_code: int,
-                 *, required_nodeids: list[str] | None = None) -> dict:
-    """Verify exact nodeid multiset using JUnit testcase user_properties."""
+def _verify_junit_snapshot(collected_manifest: object, executed_manifest: object,
+                           junit_file: Path, pytest_exit_code: int,
+                           *, required_nodeids: list[str] | None = None) -> tuple[dict, ET.Element]:
+    """Validate and return the same parsed snapshot bound to the receipt."""
     expected_all, actual = _manifest(collected_manifest), _manifest(executed_manifest)
     if (expected_all["source_sha"] != actual["source_sha"] or
             expected_all["source_tree_sha"] != actual["source_tree_sha"] or
@@ -113,7 +113,17 @@ def verify_junit(collected_manifest: object, executed_manifest: object,
             "junit_xml_sha256": hashlib.sha256(source_bytes).hexdigest(),
             "discovered": len(required), "executed": len(observed),
             "failures": 0, "errors": 0, "skipped": 0, "xfail": 0,
-            "automatic_go": False, "runtime_authority": False}
+            "automatic_go": False, "runtime_authority": False}, root
+
+
+def verify_junit(collected_manifest: object, executed_manifest: object,
+                 junit_file: Path, pytest_exit_code: int,
+                 *, required_nodeids: list[str] | None = None) -> dict:
+    """Verify exact nodeid multiset using JUnit testcase user_properties."""
+    receipt, _ = _verify_junit_snapshot(
+        collected_manifest, executed_manifest, junit_file, pytest_exit_code,
+        required_nodeids=required_nodeids)
+    return receipt
 
 
 def verify_parallel(global_manifest: dict, shard_proofs: list[dict],
@@ -137,10 +147,12 @@ def verify_parallel(global_manifest: dict, shard_proofs: list[dict],
         if type(i) is not int or not 0 <= i < shard_count or i in seen:
             _red()
         seen.add(i)
-        proof = verify_junit(m, receipt["manifest"], _path(receipt["junit_file"]),
-                             receipt["pytest_exit_code"], required_nodeids=expected[i])
+        proof, root = _verify_junit_snapshot(
+            m, receipt["manifest"], _path(receipt["junit_file"]),
+            receipt["pytest_exit_code"], required_nodeids=expected[i])
+        # Never read an unverified second snapshot of a shard. The tree
+        # below is exactly the parsed bytes hashed into the receipt.
         junit_digests.append(proof["junit_xml_sha256"])
-        root, _ = _xml(_path(receipt["junit_file"]))
         case_nodes.extend(deepcopy(node) for node in root.iter("testcase"))
     if len(case_nodes) != m["discovered"] or len(seen) != shard_count:
         _red()

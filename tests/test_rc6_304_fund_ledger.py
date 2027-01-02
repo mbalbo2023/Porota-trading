@@ -65,7 +65,11 @@ def test_operational_failures_are_not_empty_catalogues(tmp_path, monkeypatch, fa
     monkeypatch.setattr(reference, "DEFAULT_DB", str(db))
     assert reference.fund_daily_read_due(root=tmp_path, now=AT) == {
         "due": False, "status": "BLOCKED", "reason": HOLD}
-    assert jobs.refresh_pending_fund_nav(None, None, tmp_path, None, now=AT) == {
+    # This direct health-worker call supplies a live parent budget; a
+    # broken ledger must still defer without creating a source dispatch.
+    monkeypatch.setattr(jobs, "monotonic", lambda: 100.0)
+    assert jobs.refresh_pending_fund_nav(None, None, tmp_path, None, now=AT,
+                                         automatic_deadline=155.0) == {
         "state": "DEFERRED", "reason": HOLD}
 
 

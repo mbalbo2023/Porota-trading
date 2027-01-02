@@ -183,7 +183,8 @@ def review_long_option_expiry_reference(
     # contract; the old strike/multiplier must never be silently reused.
     if reference.get("adjustment_status") != "UNCHANGED_REVIEWED":
         return _blocked("OPTION_CORPORATE_ACTION_REVIEW_REQUIRED")
-    if reference.get("delivery_rule") not in {"PHYSICAL", "CASH"}:
+    delivery_rule = reference.get("delivery_rule")
+    if not isinstance(delivery_rule, str) or delivery_rule not in {"PHYSICAL", "CASH"}:
         return _blocked("OPTION_EXERCISE_DELIVERY_RULE_UNVERIFIED")
 
     # A bare UNCHANGED string is not evidence that the issuer/clearing
@@ -231,9 +232,16 @@ def review_long_option_expiry_reference(
     if official_price is None or official_price <= 0:
         return _blocked("OPTION_EXPIRY_UNDERLYING_REFERENCE_INVALID")
 
-    intrinsic = (max(Decimal("0"), official_price - contract.strike)
-                 if contract.option_right == "CALL"
-                 else max(Decimal("0"), contract.strike - official_price))
+    try:
+        difference = (official_price - contract.strike if contract.option_right == "CALL"
+                      else contract.strike - official_price)
+        if not difference.is_finite():
+            return _blocked("OPTION_EXPIRY_UNDERLYING_REFERENCE_INVALID")
+        intrinsic = max(Decimal("0"), difference)
+    except ArithmeticError:
+        # A finite Decimal literal can exceed the arithmetic context.
+        # Do not leak an exception or publish infinite intrinsic value.
+        return _blocked("OPTION_EXPIRY_UNDERLYING_REFERENCE_INVALID")
     # Indicative intrinsic is *not* a cash settlement claim or exercise
     # instruction. Even a fully matched official reference stays non-posting.
     return OptionExpiryReview(

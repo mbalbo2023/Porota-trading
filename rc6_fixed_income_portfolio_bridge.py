@@ -87,14 +87,22 @@ def _validated_events(connection, paper_id, seed, as_of):
     future appended orphan or altered cash row cannot silently pass as a
     seemingly valid current portfolio. No data is modified.
     """
+    # The extra row is an overflow sentinel, not a truncated portfolio.
+    # Enforce the existing cardinality ceiling before materializing rows.
     rows = connection.execute(
-        "SELECT * FROM paper_fi_economic_events WHERE paper_id=? ORDER BY id",
-        (paper_id,)).fetchall()
+        "SELECT * FROM paper_fi_economic_events WHERE paper_id=? ORDER BY id LIMIT ?",
+        (paper_id, MAX_LOT_EVENTS + 1)).fetchall()
     if len(rows) > MAX_LOT_EVENTS:
         raise ValueError("FI_PORTFOLIO_EVENT_BOUND_EXCEEDED")
-    cash_rows = {row["event_row_id"]: row for row in connection.execute(
-        "SELECT * FROM paper_fi_cash_entries WHERE paper_id=?", (paper_id,))}
-    if len(cash_rows) > len(rows):
+    # There can be at most one cash row per economic event. Read one extra
+    # row to detect an invalid excess without allocating an unbounded dict.
+    cash_entries = connection.execute(
+        "SELECT * FROM paper_fi_cash_entries WHERE paper_id=? LIMIT ?",
+        (paper_id, len(rows) + 1)).fetchall()
+    if len(cash_entries) > len(rows):
+        raise ValueError("FI_PORTFOLIO_ORPHAN_CASH_ENTRY")
+    cash_rows = {row["event_row_id"]: row for row in cash_entries}
+    if len(cash_rows) != len(cash_entries):
         raise ValueError("FI_PORTFOLIO_ORPHAN_CASH_ENTRY")
     events, visible, last_booked, used_cash = [], [], _instant(seed.opened_at), set()
     record_dates = {}

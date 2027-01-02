@@ -35,7 +35,7 @@ from scripts.porota_rootless_host import (
     read_regular, read_release_state, require, runtime_roles, user_lock, write_json,
     DEPLOY_ADMISSION_LOCK, private_lock_fd,
 )
-from scripts.rc6_candle_inmarket_evidence import JOURNAL_SCHEMA, PPI_SAMPLE_SOURCE, SAMPLE_SOURCE_BY_PROVIDER, journal_evidence
+from scripts.rc6_candle_inmarket_evidence import JOURNAL_SCHEMA, IOL_SAMPLE_SOURCE, journal_evidence
 
 POSTCLOSE = "porota-snapshot-postclose-rc6.service"
 # Keep one cumulative deadline bounded by the existing seven-minute
@@ -279,6 +279,10 @@ PREOPEN_BYMA_RED_REASONS = frozenset((
 PREOPEN_CAPTURE_LIMIT = 1024 * 1024
 PREOPEN_T10_FILE = "preopen-last-t10.json"
 PREOPEN_T10_SCHEMA = "porota.rc6.scheduled-t10.v1"
+# Reviewed porota-preopen-rc6.service TimeoutStartSec=5min. Charge the
+# whole rootless turn, and reserve time for child termination and receipt.
+PREOPEN_SERVICE_BUDGET_SECONDS = 5 * 60
+PREOPEN_SERVICE_RESERVE_SECONDS = 10
 PREOPEN_T10_COORDINATES = ("source_sha", "source_tree", "image_id", "attempt")
 
 
@@ -599,7 +603,16 @@ def read_release_revalidation(output, code):
     return summary
 
 
-def _observer_iol_job(manager, current, arguments, *, timeout):
+class _PendingFundHealthBudgetExhausted(Exception):
+    """No child work can fit before the parent health deadline."""
+
+
+def _observer_iol_job(manager, current, arguments, *, timeout, automatic_deadline=None):
+    if automatic_deadline is not None:
+        # Only the bounded pending-only NAV turn shares the health budget.
+        require("--pending-funds-only" in arguments, "FCI_HEALTH_DEADLINE_SCOPE")
+        if automatic_deadline - monotonic() < 1:
+            raise _PendingFundHealthBudgetExhausted
     require(manager.check_role(current, "observer")["State"].get("Running") is True,
             "SCHEDULER_RUNTIME_STOPPED")
     # Docker CLI expiry says nothing about the lifetime of a daemon-side exec.
@@ -607,6 +620,13 @@ def _observer_iol_job(manager, current, arguments, *, timeout):
     dispatch = ()
     if "--oauth-health" not in arguments:
         started = monotonic_ns()
+        if automatic_deadline is not None:
+            # Charge the elapsed role inspection and dispatch preparation.
+            # Round down so the requested timeout and child cutoff fit
+            # the parent's remaining time, even after delayed delivery.
+            timeout = min(timeout, (int(automatic_deadline * 1_000_000_000) - started) // 1_000_000_000)
+            if timeout < 1:
+                raise _PendingFundHealthBudgetExhausted
         dispatch = ("--env", f"POROTA_IOL_COLLECTOR_DISPATCH={started},{timeout}")
     child = manager.docker.command_result("container", "exec",
         "--env", "POROTA_IOL_OBSERVATION_MODE=OBSERVE_ONLY",
@@ -1031,7 +1051,7 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
                               "details": details}], "exit_code": 0}
 
 
-def refresh_pending_fund_nav(manager, current, root, identity, *, now):
+def refresh_pending_fund_nav(manager, current, root, identity, *, now, automatic_deadline):
     from rc6_iol_family_reference import fund_daily_read_due
     from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, phase_status, source_cycle_lock
 
@@ -1046,10 +1066,20 @@ def refresh_pending_fund_nav(manager, current, root, identity, *, now):
     try:
         with source_cycle_lock(identity.state / "iol-source-cycle.lock"):
             child = _observer_iol_job(manager, current,
-                ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"), timeout=45)
+                ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"),
+                timeout=45, automatic_deadline=automatic_deadline)
     except SourceCycleBlocked:
         return {"state": "DEFERRED", "reason": "FCI_SOURCE_CYCLE_LOCK_UNAVAILABLE"}
+    except _PendingFundHealthBudgetExhausted:
+        return {"state": "DEFERRED", "reason": "FCI_HEALTH_BUDGET_EXHAUSTED"}
     except subprocess.TimeoutExpired:
+        return {"state": "DEFERRED", "reason": "FCI_OBLIGATION_REFRESH_TIMEOUT"}
+    except Hold as exc:
+        failure = getattr(exc, "public_details", {}).get("docker_failure", {})
+        if failure.get("operation") != "CONTAINER_EXEC" or failure.get("result") != "TIMEOUT":
+            raise
+        return {"state": "DEFERRED", "reason": "FCI_OBLIGATION_REFRESH_TIMEOUT"}
+    if child.returncode == 124:
         return {"state": "DEFERRED", "reason": "FCI_OBLIGATION_REFRESH_TIMEOUT"}
     if child.returncode != 0:
         return {"state": "UNAVAILABLE", "reason": "FCI_OBLIGATION_REFRESH_FAILED"}
@@ -1250,8 +1280,10 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                                and result.get("http_status") is None and result["exit_code"] == 2)
             if (unit == IOL_HEALTH and not verify_rest and (result["exit_code"] == 0 or health_deadline)
                     and current.get("market_provider") == "IOL_REST"):
+                deadline = started_at + IOL_JOB_TIMEOUT_SECONDS[unit] - IOL_JOB_MARGIN_SECONDS
                 pending_funds = refresh_pending_fund_nav(manager, current, root, identity,
-                                                         now=datetime.now(timezone.utc))
+                                                         now=datetime.now(timezone.utc),
+                                                         automatic_deadline=deadline)
                 if pending_funds is not None:
                     job_receipt["fci_pending_nav"] = pending_funds
             # At 10:30 the first health tick can precede the observer's first
@@ -1270,20 +1302,14 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                     paper_recovery = {"source": "PAPER_RELEASE_REVALIDATION", "result": "NO_GO_PAPER_SCALPING",
                                       "reason": "PAPER_INTRADAY_REVALIDATION_TIMEOUT", "exit_code": 2}
         elif unit == INMARKET:
-            sample_source = SAMPLE_SOURCE_BY_PROVIDER.get(current.get("market_provider", "PPI"))
-            require(sample_source is not None, "INMARKET_MARKET_PROVIDER_UNVERIFIED")
-            baseline_args = ()
-            if sample_source == PPI_SAMPLE_SOURCE:
-                baseline_path = identity.state / "inmarket-baseline-20260917"
-                if not baseline_path.exists():
-                    baseline_path = Path("/var/lib/porota/rc6-candle-inmarket-baseline-20260917")
-                baseline = read_regular(baseline_path, 128).decode().strip()
-                require(re.fullmatch(r"[0-9]{1,20}", baseline), "INMARKET_BASELINE_UNVERIFIED")
-                baseline_args = ("--baseline-cursor", baseline)
+            # This is an operational scheduler, never a historical replay.
+            # An absent or retired profile must not select a legacy baseline.
+            require(current.get("market_provider") == "IOL_REST", "INMARKET_MARKET_PROVIDER_UNVERIFIED")
+            sample_source = IOL_SAMPLE_SOURCE
             require(manager.check_role(current, "observer")["State"].get("Running") is True, "SCHEDULER_RUNTIME_STOPPED")
             cid = current["roles"]["observer"]
             child = manager.docker.command_result("container", "exec", cid, "python",
-                "/app/scripts/rc6_candle_inmarket_evidence.py", *baseline_args, "--sample-source", sample_source,
+                "/app/scripts/rc6_candle_inmarket_evidence.py", "--sample-source", sample_source,
                 "--summary-path", "/app/data/validation/candle_inmarket_latest.json", "--journal-receipt", timeout=600)
             job_receipt["candle_evidence"] = read_candle_journal(child, sample_source)
             if child.returncode != 0:
@@ -1299,21 +1325,33 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                 # Keep its complete output private; journal only allowlisted metadata.
                 with tempfile.TemporaryFile(dir=identity.state) as output:
                     started = datetime.now(timezone.utc)
-                    try:
-                        result = run(command, cwd=root, env=env, check=False, stdout=output,
-                                     stderr=subprocess.DEVNULL, timeout=600)
-                    except subprocess.TimeoutExpired:
+                    deadline = started_at + PREOPEN_SERVICE_BUDGET_SECONDS - PREOPEN_SERVICE_RESERVE_SECONDS
+                    remaining = deadline - monotonic()
+                    result, failure_reason, receipt_code = None, None, None
+                    if remaining <= 0:
+                        failure_reason = "PREOPEN_SERVICE_BUDGET_EXHAUSTED"
+                    else:
                         try:
-                            persist_scheduled_t10(identity, current, started, None, 124)
-                        except (OSError, Hold):
-                            pass  # The diagnostic cannot change the admission result.
-                        raise
-                    child = _read_preopen_child(output)
+                            result = run(command, cwd=root, env=env, check=False, stdout=output,
+                                         stderr=subprocess.DEVNULL, timeout=remaining)
+                            receipt_code = result.returncode
+                        except subprocess.TimeoutExpired:
+                            failure_reason, receipt_code = "PREOPEN_CHILD_TIMEOUT", 124
+                        else:
+                            if monotonic() >= deadline:
+                                failure_reason, receipt_code = "PREOPEN_SERVICE_BUDGET_EXHAUSTED", 124
+                    # Partial or late output must never become a scheduled
+                    # T-10 GREEN diagnostic, even if the child emitted JSON.
+                    child = _read_preopen_child(output) if failure_reason is None else None
                     try:
-                        persist_scheduled_t10(identity, current, started, child, result.returncode)
+                        persist_scheduled_t10(identity, current, started, child, receipt_code)
                     except (OSError, Hold):
-                        pass
-                    if result.returncode != 0:
+                        pass  # The diagnostic cannot change the admission result.
+                    if failure_reason is not None:
+                        preopen_failure = {"failure_signature": failure_reason, "preopen_red_checks": [],
+                                           "child_exit_code": result.returncode if result is not None else receipt_code,
+                                           "exit_code": 1}
+                    elif result.returncode != 0:
                         receipt = _preopen_red_summary(child) if result.returncode == 2 else None
                         signature = ("PREOPEN_RED_CHECKS" if receipt is not None else
                                      "PREOPEN_CHILD_RECEIPT_UNVERIFIED" if result.returncode == 2 else

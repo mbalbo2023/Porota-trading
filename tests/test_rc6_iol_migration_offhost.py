@@ -36,7 +36,7 @@ from rc6_iol_market_gateway import (
 )
 from rc6_iol_trade_stream import IOLTradeStream, TRADE_EVIDENCE, last_trade
 from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer, SharedFeedUnavailable
-from scripts.rc6_candle_inmarket_evidence import IOL_SAMPLE_SOURCE, main as verify_inmarket_candles
+from scripts.rc6_candle_inmarket_evidence import IOL_SAMPLE_SOURCE, PPI_SAMPLE_SOURCE, main as verify_inmarket_candles
 from scripts.rc6_history_import_source_reported import _source_store
 from scripts.porota_actions_release import promotion_source
 from scripts.porota_build_deploy_bundle_v2 import build_bundle
@@ -394,6 +394,10 @@ def test_iol_scanner_phases_use_only_iol_and_hold_unqualified_trade_clock(tmp_pa
     from tests.test_rc6_ppi_gateway_family_ready import ReplayClock
 
     server, client, transport, _advance = iol_gateway
+    # Native settlement and one-unit economics are separate from a last-trade
+    # timestamp. Satisfy the current asset guard without adding trade evidence,
+    # so the historical fixture still exercises the intended trade-clock HOLD.
+    transport.overrides[GGAL[0]] = {"default_settlement_term": "T1", "units_per_lot": 1}
     register(client, "scanner")
     monkeypatch.setattr(gateway, "iol_gateway_socket_path", lambda _database: server.socket_path)
     monkeypatch.setattr(gateway, "IOLGatewayClient", type(client))
@@ -696,7 +700,14 @@ def test_iol_inmarket_candle_evidence_binds_both_frames_to_receipts(tmp_path, mo
     result_path = tmp_path / "evidence.json"
     args = ["verify-candles", "--baseline-cursor", "0", "--observed-at", observed,
             "--db-path", str(path), "--summary-path", str(result_path)]
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER", raising=False)
     monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as source_error:
+        verify_inmarket_candles()
+    assert source_error.value.code == 2
+    assert not result_path.exists()
+    # The historical PPI comparison is explicit, date-bounded and archive-only.
+    monkeypatch.setattr(sys, "argv", args + ["--sample-source", PPI_SAMPLE_SOURCE])
     # Finish fixture writes and keep a connection open so last-close
     # checkpointing cannot change the SQLite file during the read-only probe.
     with closing(store.connect()) as writer:

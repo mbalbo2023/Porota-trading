@@ -873,8 +873,10 @@ def _parse_env_values(raw: str) -> dict:
 
 
 def _paper_profile_read_only() -> bool:
-    return (os.getenv("DASHBOARD_OPERATION_MODE", "").strip().upper() == "PRODUCTION_PAPER"
-            or os.getenv("POROTA_RC6_MARKET_PROVIDER", "").strip().upper() == "IOL_REST")
+    # RC6 is PAPER ONLY. Missing, malformed or legacy profile values must
+    # never re-enable the historical mutable editor or restart requests.
+    # Configuration changes are exclusively applied through Deploy V2.
+    return True
 
 
 def _is_frozen_provider_setting(key: str) -> bool:
@@ -1504,18 +1506,10 @@ def sre_propuestas(token: str = Query(default=""),
 @app.post("/api/sre/encolar/{propuesta_id}")
 def sre_encolar(propuesta_id: str, token: str = Query(default=""),
                 authorization: Optional[str] = Header(default=None)):
-    """Lo que hace el botón "Implementar": NO aplica nada, encola y manda el
-    pedido de confirmación a Telegram. La aplicación real solo ocurre cuando
-    respondés con el código en el chat."""
+    """Historical proposal action retained as an authenticated denial."""
     _check_auth(token, authorization)
-    import an_sre_deploy as sre
-    todas = {p["id"]: p for p in sre.listar()}
-    if propuesta_id not in todas:
-        return {"ok": False, "motivo": "No existe esa propuesta."}
-    propuesta = sre.Propuesta(**todas[propuesta_id])
-    resultado = sre.encolar_para_confirmacion(propuesta, globals().get("_notifier_ref"))
-    return {"ok": True, "mensaje": "Te mandé el pedido de confirmación por Telegram.",
-            **resultado}
+    return {"ok": False, "reason": "LEGACY_SRE_DEPLOY_DISABLED_USE_GITHUB_DEPLOY_V2",
+            "motivo": "Propuestas históricas de solo lectura. Usá branch, PR y Deploy V2."}
 
 
 
@@ -1593,10 +1587,9 @@ def solapa_testing(token: str = Query(default=""),
 @app.post("/api/testing/autorizar")
 def testing_autorizar(token: str = Query(default=""), modo: str = Query(default="SIMULACION"),
                       authorization: Optional[str] = Header(default=None)):
-    """Autorización manual del arranque, para cuando Telegram no responde."""
+    """Compatibility endpoint; PAPER lifecycle belongs exclusively to Deploy V2."""
     _check_auth(token, authorization)
-    import ao_startup_gate as gate
-    return gate.autorizar(modo, origen="panel web")
+    return {"ok": False, "motivo": "LEGACY_STARTUP_CONTROL_DISABLED_USE_DEPLOY_V2"}
 
 
 @app.get("/api/testing/estado")
@@ -1609,7 +1602,7 @@ def testing_estado(token: str = Query(default=""),
 
 # Extensiones v16.3: seguridad, Telegram y diagnósticos sin red.
 import bc_dashboard_v163
-bc_dashboard_v163.install(app, _check_auth)
+bc_dashboard_v163.install(app, _check_auth, diagnostics_database_path=lambda: bg_paper_dashboard.DB_PATH)
 
 # v16.3.4 — modo de simulacion productiva aislado.
 import bg_paper_dashboard

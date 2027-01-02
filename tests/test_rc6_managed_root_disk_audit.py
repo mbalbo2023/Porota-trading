@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from scripts import rc6_managed_root_disk_audit as d
-from scripts import rc6_root_storage_bootstrap_authority as a
+from scripts import rc6_managed_inspect_authority as a
 from scripts import rc6_workflow_authority_guard as g
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -71,15 +71,12 @@ class RootDiskAudit(unittest.TestCase):
         self.assertEqual(d.docker_df_projection(raw)["state"],"HOLD")
     def test_exact_successor_keeps_old_graph_and_raw_digest(self):
         raw=(ROOT/a.WORKFLOW).read_bytes()
-        self.assertEqual(hashlib.sha256(a.project_previous(raw)).hexdigest(),a.WORKFLOW_PREVIOUS_SHA256)
+        self.assertEqual(hashlib.sha256(a.project_inspect_workflow_bytes(raw)).hexdigest(),a.WORKFLOW_INSPECT_ONLY_SHA256)
         doc=g._yaml(ROOT/a.WORKFLOW)
-        old=g.yaml.load(a.project_previous(raw),Loader=g._UniqueLoader)
-        self.assertEqual(a.project_graph(doc,old),old)
-        self.assertIs(doc["jobs"]["host"]["if"],False)
-        self.assertEqual(doc["jobs"]["host"],old["jobs"]["host"])
-        g._compact_role("HOST_MAINTENANCE",old)
+        self.assertEqual(a.project_inspect_only(doc),a.EXPECTED)
+        self.assertEqual(doc["jobs"]["host"],a.EXPECTED["jobs"]["host"])
         self.assertEqual(hashlib.sha256((ROOT/a.ROOT_AUDIT).read_bytes()).hexdigest(),a.ROOT_AUDIT_SHA256)
-        with self.assertRaises(a.Hold):a.project_previous(raw+b"\n")
+        with self.assertRaises(a.Hold):a.project_inspect_workflow_bytes(raw+b"\n")
         for defect in ("actor","branch","attempt","env","command","pin","path","mutex","original"):
             with self.subTest(defect=defect):
                 t=deepcopy(doc);job=t["jobs"]["root-storage"]
@@ -91,8 +88,8 @@ class RootDiskAudit(unittest.TestCase):
                 if defect=="pin":job["steps"][1]["run"] += "true"
                 if defect=="path":job["steps"][3]["with"]["path"]="/"
                 if defect=="mutex":t["concurrency"]["cancel-in-progress"]=True
-                if defect=="original":t["jobs"]["host"]["if"]=True
-                with self.assertRaises(a.Hold):a.project_graph(t,old)
+                if defect=="original":t["jobs"]["host"]["steps"][2]["run"] += "true"
+                with self.assertRaises(a.Hold):a.verify_document(t)
     def test_sqlite_sample_and_pager_are_bounded_not_whole_table(self):
         with tempfile.TemporaryDirectory() as tmp:
             db=Path(tmp)/"fixture.db"
@@ -170,66 +167,6 @@ class RootDiskAudit(unittest.TestCase):
                 cut["filesystems"]["data"]["floor_ok"]=not cut["filesystems"]["data"]["floor_ok"]
                 with self.assertRaises(ValueError):d.validate_capacity_receipt(cut)
         self.assertEqual(d.validate_capacity_receipt(d.empty_capacity()),d.empty_capacity())
-    def test_bootstrap_source_pins_exact(self):
-        self.assertEqual(a.verify_sources(ROOT),a.project_previous((ROOT/a.WORKFLOW).read_bytes()))
-    def test_main_guard_projection_stage_and_partial_source_denied(self):
-        import shutil
-        workflow=ROOT/a.WORKFLOW
-        self.assertEqual(g._root_storage_bootstrap_projection(ROOT,workflow,a.WORKFLOW_PREVIOUS_SHA256,managed=True),
-                         a.project_previous(workflow.read_bytes()))
-        with self.assertRaises(g.WorkflowAuthorityRed):
-            g._root_storage_bootstrap_projection(ROOT,workflow,a.WORKFLOW_PREVIOUS_SHA256,managed=False)
-        with self.assertRaises(g.WorkflowAuthorityRed):
-            g._root_storage_bootstrap_projection(ROOT,workflow,"0"*64,managed=True)
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            for name in (a.WORKFLOW,a.MODULE,a.ROOT_AUDIT,a.ROOT_AUDIT_TEST,*a.PIN_PAIRS):
-                target=root/name;target.parent.mkdir(parents=True,exist_ok=True)
-                shutil.copyfile(ROOT/name,target)
-            (root/a.ROOT_AUDIT).unlink()
-            with self.assertRaises(g.WorkflowAuthorityRed):
-                g._root_storage_bootstrap_projection(root,root/a.WORKFLOW,a.WORKFLOW_PREVIOUS_SHA256,managed=True)
-    def test_untrusted_bootstrap_bytes_never_execute(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            path=root/a.MODULE
-            path.parent.mkdir()
-            marker=root/"UNTRUSTED_MUST_NOT_RUN"
-            path.write_text("from pathlib import Path\nPath("+repr(str(marker))+").touch()\n")
-            with self.assertRaisesRegex(g.WorkflowAuthorityRed,"ROOT_STORAGE_BOOTSTRAP_DENIED"):
-                g._root_storage_bootstrap_transition(root,managed=True)
-            self.assertFalse(marker.exists())
-            with self.assertRaisesRegex(g.WorkflowAuthorityRed,"ROOT_STORAGE_BOOTSTRAP_STAGE"):
-                g._root_storage_bootstrap_transition(root,managed=False)
-            self.assertFalse(marker.exists())
-    def test_bootstrap_module_cache_and_aliases_denied(self):
-        import sys,types
-        fake=types.ModuleType("scripts.rc6_root_storage_bootstrap_authority")
-        fake.PIN_PAIRS={"untrusted":("a","b")}
-        with patch.dict(sys.modules,{"scripts.rc6_root_storage_bootstrap_authority":fake}):
-            self.assertEqual(g._root_storage_bootstrap_transition(ROOT,managed=True),a.PIN_PAIRS)
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp);path=root/a.MODULE;path.parent.mkdir()
-            target=root/"alias.py";target.write_bytes((ROOT/a.MODULE).read_bytes())
-            path.symlink_to(target)
-            with self.assertRaisesRegex(g.WorkflowAuthorityRed,"ROOT_STORAGE_BOOTSTRAP_DENIED"):
-                g._root_storage_bootstrap_module(root)
-            path.unlink();os.link(target,path)
-            with self.assertRaisesRegex(g.WorkflowAuthorityRed,"ROOT_STORAGE_BOOTSTRAP_DENIED"):
-                g._root_storage_bootstrap_module(root)
-            path.unlink();path.write_bytes(target.read_bytes())
-            self.assertEqual(g._root_storage_bootstrap_module(root).PIN_PAIRS,a.PIN_PAIRS)
-    def test_historical_fixture_and_plan_inverses_and_effective_pins(self):
-        transition=g._root_storage_bootstrap_transition(ROOT,managed=True)
-        self.assertEqual(transition,a.PIN_PAIRS)
-        for name,(old,current) in a.PIN_PAIRS.items():
-            raw=(ROOT/name).read_bytes()
-            self.assertEqual(hashlib.sha256(a.project_source(name,raw)).hexdigest(),old)
-            self.assertEqual(a.effective({name:old,"unchanged":"x"},transition),{name:current,"unchanged":"x"})
-            with self.assertRaises(ValueError):a.project_source(name,raw+b"\n")
-            with self.assertRaises(ValueError):a.effective({name:"0"*64},transition)
-        with self.assertRaises(ValueError):a.effective({}, {})
-        with self.assertRaises(g.WorkflowAuthorityRed):g._root_storage_bootstrap_transition(ROOT,managed=False)
     def test_sudo_denial_retains_independent_capacity_receipt(self):
         import json
         from contextlib import contextmanager
@@ -248,6 +185,33 @@ class RootDiskAudit(unittest.TestCase):
                 self.assertEqual(json.loads((p/"cut.json").read_text()),cut)
                 self.assertEqual(json.loads((p/"root.json").read_text())["state"],"HOLD")
                 self.assertEqual(ssh.call_count,2)
+    def test_exact_bootstrap_ancestor_and_current_verify_diagnostic(self):
+        self.assertEqual(a.verify_bootstrap_ancestor(ROOT),{"scope":"HISTORICAL_PROPOSAL_SOURCE_ONLY","runtime":"NO_VERIFICADO"})
+        self.assertEqual(a.verify_diagnostic_sources(ROOT)["automatic_go"],False)
+    def test_bootstrap_module_mutation_and_cache_cannot_grant_authority(self):
+        import shutil,types
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for file in (a.BOOTSTRAP_MODULE,a.BOOTSTRAP_FIXTURE,a.ROOT_AUDIT,a.BOOTSTRAP_MUTEX):
+                destination=root/file;destination.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(ROOT/file,destination)
+            path=root/a.BOOTSTRAP_MODULE;marker=root/"UNTRUSTED_MUST_NOT_RUN"
+            original=path.read_bytes()
+            path.write_text("from pathlib import Path\nPath("+repr(str(marker))+").touch()\n")
+            with self.assertRaises(a.Hold):a.verify_bootstrap_ancestor(root)
+            self.assertFalse(marker.exists())
+            path.unlink();target=root/"alias.py";target.write_bytes(original)
+            path.symlink_to(target)
+            with self.assertRaises(a.Hold):a.verify_bootstrap_ancestor(root)
+            path.unlink();os.link(target,path)
+            with self.assertRaises(a.Hold):a.verify_bootstrap_ancestor(root)
+            path.unlink();path.write_bytes(original)
+            fake=types.ModuleType("scripts.rc6_root_storage_bootstrap_authority")
+            fake.project_previous=lambda raw: (_ for _ in ()).throw(AssertionError("CACHE_EXECUTION"))
+            with patch.dict(sys.modules,{"scripts.rc6_root_storage_bootstrap_authority":fake}):
+                self.assertEqual(a.verify_bootstrap_ancestor(root)["runtime"],"NO_VERIFICADO")
+            fixture=root/a.BOOTSTRAP_FIXTURE;fixture.write_bytes(fixture.read_bytes()+b"\n")
+            with self.assertRaises(a.Hold):a.verify_bootstrap_ancestor(root)
     def test_worker_timeout_no_result_reuse(self):
         import time
         result=d.bounded_worker(lambda:time.sleep(1),0.05)

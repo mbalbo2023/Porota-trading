@@ -1,4 +1,4 @@
-"""New focal tests of exact MAIN-only successor; no host operations."""
+"""Focal product rebind of exact MAIN-only successor; no host operations."""
 from copy import deepcopy
 import hashlib
 import json
@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 import yaml
-from scripts import rc6_root_storage_bootstrap_authority as bootstrap
+from scripts import rc6_managed_inspect_authority as authority
 from scripts import rc6_account_stage_runner as runner
 from scripts import rc6_account_stage_transport as transport
 
@@ -21,36 +21,64 @@ def parse(raw):
 
 class MainSourceTests(unittest.TestCase):
     def test_full_source_pins_and_exact_two_ancestor_projections(self):
-        raw=(ROOT/bootstrap.WORKFLOW).read_bytes()
-        predecessor=bootstrap.project_account_stage_previous(raw)
-        self.assertEqual(bootstrap.sha(predecessor),bootstrap.WORKFLOW_MAIN_PREVIOUS_SHA256)
-        historical=bootstrap.verify_sources(ROOT)
-        self.assertEqual(bootstrap.sha(historical),bootstrap.WORKFLOW_PREVIOUS_SHA256)
-        self.assertEqual(bootstrap.project_graph(parse(raw),parse(historical)),parse(historical))
+        raw=(ROOT/authority.WORKFLOW).read_bytes()
+        predecessor=authority.project_account_stage_previous(raw)
+        self.assertEqual(authority.sha(predecessor),authority.WORKFLOW_AAH_PREVIOUS_SHA256)
+        older=authority.project_inspect_workflow_bytes(raw)
+        self.assertEqual(authority.sha(older),authority.WORKFLOW_INSPECT_ONLY_SHA256)
+        self.assertFalse(authority.verify_document(parse(raw))["release_authority"])
+        result=authority.verify_diagnostic_sources(ROOT)
+        self.assertEqual(result["runtime"],"NO_VERIFICADO")
         self.assertEqual(parse(predecessor)["jobs"],{k:parse(raw)["jobs"][k] for k in ("host","root-storage")})
-        self.assertFalse(parse(raw)["jobs"]["host"]["if"])
-        self.assertEqual(parse(raw)["concurrency"],parse(predecessor)["concurrency"])
+        self.assertIn("rc6-unified-paper-deploy",parse(raw)["concurrency"]["group"])
+        self.assertFalse(parse(raw)["concurrency"]["cancel-in-progress"])
+        self.assertEqual(authority.verify_main_maintenance_ancestor(ROOT)["runtime"],"NO_VERIFICADO")
     def test_new_actor_or_command_or_root_job_drift_denied(self):
-        raw=(ROOT/bootstrap.WORKFLOW).read_bytes()
+        raw=(ROOT/authority.WORKFLOW).read_bytes()
         for prior,after in ((b"inputs.operation == 'inspect-account-stage-metadata'",b"inputs.operation == 'prepare'"),
                             (b"python3 -B -m scripts.rc6_account_stage_runner",b"sudo -n arbitrary"),
                             (b"cancel-in-progress: false",b"cancel-in-progress: true")):
             bad=raw.replace(prior,after,1);self.assertNotEqual(raw,bad)
-            with self.assertRaises(bootstrap.Hold):bootstrap.project_previous(bad)
+            with self.assertRaises(authority.Hold):authority.project_inspect_workflow_bytes(bad)
     def test_semantic_extra_step_or_input_denied(self):
-        raw=(ROOT/bootstrap.WORKFLOW).read_bytes()
-        historical=bootstrap.project_previous(raw)
+        raw=(ROOT/authority.WORKFLOW).read_bytes()
         doc=parse(raw)
         for change in ("step","input","permission"):
             bad=deepcopy(doc)
             if change=="step":bad["jobs"]["account-stage-metadata"]["steps"].append({"run":"arbitrary"})
             elif change=="input":bad["on"]["workflow_dispatch"]["inputs"]["operation"]["options"].append("cleanup")
             else:bad["permissions"]["contents"]="write"
-            with self.assertRaises(bootstrap.Hold):bootstrap.project_graph(bad,parse(historical))
+            with self.assertRaises(authority.Hold):authority.verify_document(bad)
     def test_old_main_not_accepted_as_new_successor(self):
-        raw=(ROOT/bootstrap.WORKFLOW).read_bytes()
-        prev=bootstrap.project_account_stage_previous(raw)
-        with self.assertRaises(bootstrap.Hold):bootstrap.project_account_stage_previous(prev)
+        raw=(ROOT/authority.WORKFLOW).read_bytes()
+        prev=authority.project_account_stage_previous(raw)
+        with self.assertRaises(authority.Hold):authority.project_account_stage_previous(prev)
+
+    def test_main_fixture_and_current_payload_tamper_denied(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for name in (authority.MAIN_MAINTENANCE_FIXTURE,authority.BOOTSTRAP_MODULE,*authority.ACCOUNT_STAGE_PINS):
+                p=root/name;p.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(ROOT/name,p)
+            self.assertEqual(authority.verify_main_maintenance_ancestor(root)["runtime"],"NO_VERIFICADO")
+            for name in (authority.MAIN_MAINTENANCE_FIXTURE,authority.BOOTSTRAP_MODULE,
+                         "scripts/rc6_account_stage_runner.py"):
+                p=root/name;original=p.read_bytes();p.write_bytes(original+b"\n")
+                with self.assertRaises(authority.Hold):authority.verify_main_maintenance_ancestor(root)
+                p.write_bytes(original)
+
+    def test_a14_exact_source_custody_and_predecessor_rebind(self):
+        from scripts import rc6_a14_guard_transition as a14
+        pin=authority.sha((ROOT/a14.MODULE).read_bytes())
+        result=a14.observe(ROOT,managed=True,expected_module_sha256=pin)
+        self.assertEqual(result,a14.PIN_PAIRS)
+        old,new=result[authority.WORKFLOW]
+        self.assertEqual(old,authority.WORKFLOW_PREVIOUS_SHA256)
+        self.assertEqual(new,authority.WORKFLOW_CURRENT_SHA256)
+        self.assertEqual(a14.effective({authority.WORKFLOW:old},result),{authority.WORKFLOW:new})
+        with self.assertRaises(a14.Hold):a14.effective({authority.WORKFLOW:authority.WORKFLOW_AAH_PREVIOUS_SHA256},result)
+        with self.assertRaises(a14.Hold):a14.observe(ROOT,managed=False,expected_module_sha256=pin)
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):

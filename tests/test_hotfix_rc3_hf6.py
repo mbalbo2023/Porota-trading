@@ -183,16 +183,18 @@ def test_retencion_90_dias_exige_diario_valido_y_deja_auditoria(tmp_path):
     ultimo = source / "ultimo_hf6.md"
     ultimo.write_text("puntero", encoding="utf-8")
 
+    original = {path.name: path.read_bytes() for path in source.iterdir()}
     result = prune_hourly(source, output, retention_days=90,
                           now=datetime(2026, 9, 1, 21, tzinfo=timezone.utc))
-    assert result["status"] == "PRUNED" and result["retention_days"] == 90
-    assert not old_json.exists() and not old_md.exists()
-    assert protected.exists() and ultimo.exists()
-    audit = json.loads((output / "retention" / result["audit"]).read_text(encoding="utf-8"))
-    assert audit["state"] == "COMPLETED" and audit["deleted_bytes"] > 0
-    assert {item["file"] for item in audit["deleted_files"]} == {old_json.name, old_md.name}
-    assert all(len(item["sha256"]) == 64 for item in audit["deleted_files"])
-    assert "daily_snapshots" in audit["protected"]
+    # Same-hour sanitized timestamp is not proof of recoverable raw JSON/MD.
+    # Preserve the old cutoff and publication evidence, not unsafe deletion.
+    assert result["status"] == "BLOCKED_EXACT_ARCHIVE_UNVERIFIED"
+    assert result["reason"] == "SANITIZED_DAILY_NOT_BYTE_EQUIVALENT_RAW_ARCHIVE"
+    assert result["retention_days"] == 90 and result["cutoff_exclusive"] == "2026-06-03"
+    assert result["deleted_bytes"] == result["deleted_files"] == 0
+    assert result["inventory"] == "NOT_REQUESTED"
+    assert {path.name: path.read_bytes() for path in source.iterdir()} == original
+    assert not (output / "retention").exists()
     status_path = record_publication_status(
         output, "PUBLISHED", day="2026-09-01", retention_days=90)
     status = json.loads(status_path.read_text(encoding="utf-8"))

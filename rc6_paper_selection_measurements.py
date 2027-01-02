@@ -26,9 +26,17 @@ def retain_live_receipt(files, live, fingerprint, source_sha, tree):
     plans = {}
     for engine, plan in live["engines"].items():
         telemetry = plan.get("telemetry", [])
-        rows = sorted(telemetry, key=lambda row: not row.get("exit_priority"))
+        # Stable first-N partition: preserve exit examples before other
+        # examples, with the same order within each group as sorted(...).
+        # Keep inspecting every row (including malformed suffixes); do not
+        # allocate a sorted copy of all telemetry for a bounded receipt.
+        exits, others = [], []
+        for row in telemetry:
+            group = exits if row.get("exit_priority") else others
+            if len(group) < DETAIL_ROWS:
+                group.append(row)
         counts = measurements.get("plans", {}).get(engine, {})
-        kept = [_sample(row) for row in rows[:DETAIL_ROWS]]
+        kept = [_sample(row) for row in (exits + others)[:DETAIL_ROWS]]
         plans[engine] = {"selected_examples": kept, "retained_total": len(telemetry),
                          "evaluated": counts.get("evaluated"), "with_reasons": counts.get("with_reasons"),
                          "reason_counts": counts.get("reason_counts"), "exclusion_examples": counts.get("exclusion_examples"),

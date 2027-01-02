@@ -80,7 +80,9 @@ def test_snapshot_fails_closed_when_closed_pnl_currency_is_missing():
     snap = build_snapshot("postclose", datetime(2026, 9, 18, 17, 15, tzinfo=TZ), data)
     assert snap["status"] == "INSUFFICIENT_EVIDENCE"
     assert "CLOSED_OPERATION_CURRENCY_MISSING" in snap["urgent_alerts"]
-    assert snap["metrics"]["net_pnl_ars"] == 0.0
+    # Unattributed P&L may be ARS; a zero ARS total is not verified.
+    assert snap["metrics"]["net_pnl_ars"] is None
+    assert snap["metrics"]["net_pnl_by_currency"]["NO_VERIFICADO"] is None
 
 
 def test_postclose_after_com19031_without_verified_ppi_session_is_provisional():

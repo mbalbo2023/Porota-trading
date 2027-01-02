@@ -7,7 +7,7 @@
 from dataclasses import dataclass, asdict
 from datetime import timedelta
 from copy import deepcopy
-from math import ceil, floor
+from math import ceil, floor, isfinite
 import re
 from .common import stamp, digest, identity, percentile, number
 from .routing import strategy_route, PIPELINE, EQUITY_FAMILIES
@@ -358,9 +358,31 @@ class UniverseOrchestrator:
             event, score, key = priority(s)
             hint = iol and bool(ranks.get(tuple(key), {}).get("discovery_reference"))
             return (s["selected_at"] or "", s["last_touched_at"] or "", event, score, not hint, key)
-        discovery_due = sorted([s for s in current.values() if s["state"] == "DISCOVERY"
-                                and due(s, self.policy.discovery_seconds)],
-                               key=discovery_order)[:discovery_slots]
+        def due_discovery():
+            return (s for s in current.values() if s["state"] == "DISCOVERY"
+                    and due(s, self.policy.discovery_seconds))
+        def legacy_discovery_due():
+            return sorted(list(due_discovery()), key=discovery_order)[:discovery_slots]
+        if iol and discovery_slots == 1:
+            # The funded IOL discovery lane is exactly one turn. On ordinary
+            # strings and finite ranks the first minimum equals the stable
+            # sort, without allocating or ordering the entire cohort.
+            def strict_discovery_order(s):
+                key = discovery_order(s)
+                if type(key[0]) is not str or type(key[1]) is not str or not isfinite(key[3]):
+                    raise ValueError("NON_TOTAL_DISCOVERY_ORDER")
+                return key
+            try:
+                first = min(due_discovery(), key=strict_discovery_order, default=None)
+                discovery_due = [] if first is None else [first]
+            except (ValueError, TypeError, KeyError, OverflowError):
+                # Untrusted prior state or a JSON string such as "nan" may
+                # not define a total order. Preserve legacy selection and
+                # error ordering rather than treating a bad key as absent.
+                discovery_due = legacy_discovery_due()
+        else:
+            # Preserve the PPI path and zero-slot validation behavior.
+            discovery_due = legacy_discovery_due()
         selected = opened + [k for k in sorted(hot) if due(current[identity_digest(k)], self.policy.hot_seconds)]
         selected += [tuple(s["identity"]) for s in warm_due + discovery_due if tuple(s["identity"]) not in selected]
         if phase != "OPEN" or at < opening:

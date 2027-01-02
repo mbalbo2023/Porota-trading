@@ -281,7 +281,7 @@ def observed_source_capacity(proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
         return None, None
 
 
-def verify_receipt(proof, sha, tree, junit, *, expected_workers=parallel.SOURCE_ENGINEERING_WORKERS):
+def verify_receipt(proof, sha, tree, junit, *, expected_workers=parallel.SOURCE_ENGINEERING_WORKERS, a14_required=False, a14_expected_history=None):
     require(type(proof) is dict and proof.get("schema_version") == 1
             and proof.get("status") == "SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN"
             and proof.get("source_sha") == sha and proof.get("source_tree_sha") == tree
@@ -307,9 +307,33 @@ def verify_receipt(proof, sha, tree, junit, *, expected_workers=parallel.SOURCE_
             and positive(partition.get("archive_collected_executed"))
             and partition["active_collected_executed"] + partition["archive_collected_executed"]
                 == proof["discovered"], "SOURCE_PRODUCT_SDK_QUORUM_INVALID")
+    routed = 0
+    a14_observed = proof.get("a14_route")
+    require(type(a14_required) is bool and (a14_observed is not None)==a14_required,
+            "SOURCE_PRODUCT_A14_ROUTE_INVALID")
+    if a14_required:
+        from scripts import rc6_a14_canonical_route as a14
+        require(type(a14_observed) is dict and a14_observed.get("current_execution_verified") is True,
+                "SOURCE_PRODUCT_A14_ROUTE_INVALID")
+        try:
+            check = a14.complete_current({**a14_observed,"current_execution_verified":False},
+                        role="product",executed=proof["executed"])
+            require(check==a14_observed,"SOURCE_PRODUCT_A14_ROUTE_INVALID")
+        except (ValueError,TypeError):
+            raise SourceProductRed("SOURCE_PRODUCT_A14_ROUTE_INVALID") from None
+        if a14_expected_history is not None:
+            require(type(a14_expected_history) is dict and all(
+                    a14_observed.get(k)==v for k,v in a14_expected_history.items()),
+                    "SOURCE_PRODUCT_A14_ARCHIVE_MISMATCH")
+        from scripts import rc6_a14_provisioner_supplement as provisioner
+        require(a14_observed.get("supplemental_provisioner")==provisioner.acquired_receipt_fields(),
+                "SOURCE_PRODUCT_A14_SUPPLEMENT_REQUIRED")
+        routed = a14.COUNTS["product"] + 1
+        require(a14_observed["full_current"] == proof["discovered"]+routed,
+                "SOURCE_PRODUCT_A14_ROUTE_INVALID")
     require(type(proof.get("retired_testcases")) is int and proof["retired_testcases"] >= 0
             and type(proof.get("globally_discovered")) is int
-            and proof["globally_discovered"] == proof["discovered"] + proof["retired_testcases"],
+            and proof["globally_discovered"] == proof["discovered"] + proof["retired_testcases"] + routed,
             "SOURCE_PRODUCT_QUORUM_INVALID")
     info = junit.lstat()
     require(junit.resolve(strict=True) == junit and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
@@ -336,7 +360,8 @@ def verify_receipt(proof, sha, tree, junit, *, expected_workers=parallel.SOURCE_
     return {"schema": "rc6.source-product-regression.v1", "status": "SOURCE_ONLY_GREEN",
             "source_sha": sha, "source_tree_sha": tree, "discovered": proof["discovered"],
             "executed": proof["executed"], "globally_discovered": proof["globally_discovered"],
-            "retired_testcases": proof["retired_testcases"], "active": partition["active_collected_executed"],
+            "retired_testcases": proof["retired_testcases"],
+            **({"a14_route":a14_observed} if a14_required else {}), "active": partition["active_collected_executed"],
             "archive": partition["archive_collected_executed"], "collection_sha256": proof["collection_sha256"],
             "junit_sha256": digest, "failures": 0, "errors": 0, "skipped": 0,
             "execution_workers": proof["execution_workers"], "worker_isolation": proof["worker_isolation"],
@@ -347,15 +372,25 @@ def verify_receipt(proof, sha, tree, junit, *, expected_workers=parallel.SOURCE_
             "artifact_admission": False, "automatic_go": False}
 
 
-def run(repo, sha, tree):
+def run(repo, sha, tree, *, a14_history=None, a14_archive=None):
     scratch = preflight(repo, sha, tree)
+    from scripts import rc6_a14_canonical_route as a14
+    archive=a14.reviewed_archive(repo,"product",acquired=a14_archive,replay_root=a14_history)
+    require(archive is None or a14_history is None,"SOURCE_PRODUCT_A14_ROUTE_INVALID")
+    archive_history=None
+    if archive is not None:
+        from scripts import rc6_a14_prior_archive as prior
+        mapping=a14.parse_plan((repo/a14.PLAN).read_bytes())["product"]
+        archive_history=prior.verify_projection("product",archive.read_bytes(),mapping,a14.CENSUSES["product"])
     workers = select_source_workers(*observed_source_capacity())
     with tempfile.TemporaryDirectory(prefix="rc6-source-proof-", dir=scratch) as temp:
         junit = Path(temp) / "product.junit.xml"
         result = quiet(repo, [sys.executable, "-B", "-m", "scripts.rc6_ci_parallel_runner",
                               "--source-engineering", "--source-workers", str(workers), "--schedule-diagnostic",
                               "--source-sha", sha, "--source-tree-sha", tree,
-                              "--repo", str(repo), "--shards", "16", "--output-junit", str(junit)],
+                              "--repo", str(repo), "--shards", "16", "--output-junit", str(junit),
+                              *(["--a14-history",str(a14_history)] if a14_history is not None else []),
+                              *(["--a14-prior-evidence",str(archive)] if archive is not None else [])],
                        timeout=3600)
         # No raw output or JUnit leaves the private runner.
         if result.returncode != 0:
@@ -374,7 +409,8 @@ def run(repo, sha, tree):
         lines = result.stdout.splitlines()
         require(len(lines) == 1 and lines[0].startswith("RC6_PARALLEL_PILOT="),
                 "SOURCE_PRODUCT_QUORUM_INVALID")
-        proof = verify_receipt(json.loads(lines[0].split("=", 1)[1]), sha, tree, junit, expected_workers=workers)
+        proof = verify_receipt(json.loads(lines[0].split("=", 1)[1]), sha, tree, junit, expected_workers=workers,
+                               a14_required=a14_history is not None or archive is not None, a14_expected_history=archive_history)
         # Only after existing authenticated source-quorum checks. Never relay
         # raw child stderr, multiple lines, unknown keys, or test observations.
         try:
@@ -391,9 +427,11 @@ def main():
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--source-tree-sha", required=True)
+    parser.add_argument("--a14-history", type=Path, default=None)
+    parser.add_argument("--a14-prior-evidence", type=Path, default=None)
     args = parser.parse_args()
     try:
-        proof = run(args.repo, args.source_sha, args.source_tree_sha)
+        proof = run(args.repo, args.source_sha, args.source_tree_sha, a14_history=args.a14_history,a14_archive=args.a14_prior_evidence)
     except SourceProductRed as exc:
         print("RC6_SOURCE_PRODUCT=RED|" + str(exc) + "|automatic_go=NO", file=sys.stderr)
         return 2

@@ -98,6 +98,21 @@ def fund_evidence_digest(evidence: FundClassEvidence | FundReceipt) -> str:
     return hashlib.sha256(fund_evidence_json(evidence).encode("utf-8")).hexdigest()
 
 
+def iter_fund_event_rows(connection, lifecycle_id, *, limit=-1):
+    """One ordered ledger query; callers own the read snapshot.
+
+    Native PAPER may have repeated NAV_MARKED events, so its default horizon
+    is unlimited. The external receipt contract supplies its finite maximum
+    plus one overflow sentinel and must reject that sentinel, not truncate.
+    Do not filter by family: inconsistent durable rows must remain visible.
+    """
+    rows = connection.execute(
+        """SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=?
+           ORDER BY rowid LIMIT ?""", (lifecycle_id, limit))
+    for row in rows:
+        yield dict(row)
+
+
 def read_locked_fund_events(connection, lifecycle_id, evidence):
     """Read the fund root and its immutable events using the caller's snapshot."""
     if not isinstance(evidence, FundClassEvidence):
@@ -107,9 +122,10 @@ def read_locked_fund_events(connection, lifecycle_id, evidence):
     if not root or (root["family"], root["instrument"], root["currency"]) != (
             "FCI", evidence.terms.symbol, evidence.terms.currency):
         raise ValueError("FCI_DURABLE_IDENTITY_MISMATCH")
-    rows = connection.execute("""SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=?
-                                ORDER BY rowid""", (lifecycle_id,)).fetchall()
-    return root, [{**dict(row), "detail": json.loads(row["detail_json"])} for row in rows]
+    rows = list(iter_fund_event_rows(connection, lifecycle_id, limit=len(_STATES) + 1))
+    if len(rows) > len(_STATES):
+        raise ValueError("FCI_EVENT_SEQUENCE_INVALID")
+    return root, [{**row, "detail": json.loads(row["detail_json"])} for row in rows]
 
 
 def _required(value, code):

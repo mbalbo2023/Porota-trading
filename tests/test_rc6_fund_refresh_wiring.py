@@ -58,16 +58,19 @@ def test_health_refresh_uses_only_dated_obligations_after_market(monkeypatch, tm
     monkeypatch.setattr(dispatch, "source_cycle_lock", lambda path: nullcontext())
     identity = SimpleNamespace(state=tmp_path)
     manager, current = object(), {}
+    monkeypatch.setattr(host, "monotonic", lambda: 100.0)
+    deadline = 155.0
 
     assert host.refresh_pending_fund_nav(manager, current, tmp_path, identity,
-        now=datetime.fromisoformat("2026-12-11T13:00:00-03:00")) is None
+        now=datetime.fromisoformat("2026-12-11T13:00:00-03:00"), automatic_deadline=deadline) is None
     due.assert_not_called()
     observer.assert_not_called()
     assert host.refresh_pending_fund_nav(manager, current, tmp_path, identity,
-        now=datetime.fromisoformat("2026-12-11T19:15:00-03:00")) == {"receipt": "RECEIPT"}
+        now=datetime.fromisoformat("2026-12-11T19:15:00-03:00"), automatic_deadline=deadline) == {"receipt": "RECEIPT"}
     assert due.call_args.kwargs["pending_only"] is True
     observer.assert_called_once_with(manager, current,
-        ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"), timeout=45)
+        ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"),
+        timeout=45, automatic_deadline=deadline)
 
 
 def test_production_warmup_replans_two_funds_after_actual_native_receipt_clock():
@@ -186,4 +189,146 @@ def test_fund_dispatch_reports_wire_calls_and_nav_separately_from_publication(
         "steps": 1, "observed": observed, "unavailable": 0, "nav_values": nav_values, "remaining": 1}
     assert result["real_orders_sent"] == 0
     funds_runner.assert_called_once_with(timeout=110)
+    other_sources.assert_not_called()
+
+
+@pytest.mark.parametrize("field,first,last,diagnostic", [
+    ("CALLS", "0", "2", "wire_calls"),
+    ("CALLS", "2", "0", "wire_calls"),
+    ("CALLS", "2", "2", "wire_calls"),
+    ("OAUTH", "2", "0", "oauth_calls"),
+    ("NAV_VALUES", "0", "1", "nav_values"),
+    ("NAV_VALUES", "1", "0", "nav_values"),
+])
+def test_fund_dispatch_duplicate_effect_never_certifies_observation(tmp_path, field, first, last, diagnostic):
+    market = tmp_path / "market"
+    market.mkdir()
+    output = market / "iol_family_reference_latest.json"
+    other_sources = Mock(side_effect=AssertionError("spot/public/evidence called"))
+    fields = {"CALLS": "2", "OAUTH": "0", "STEPS": "1", "OBSERVED": "1",
+              "UNAVAILABLE": "0", "NAV_VALUES": "1", "REMAINING": "0"}
+    fields[field] = first
+    marker = ("IOL_FUND_COLLECTION=UPDATED " +
+              " ".join(f"{k}={v}" for k, v in fields.items()) +
+              f" {field}={last} REASON=FCI_NATIVE_STEP_OBSERVED CHECKED_AT={HOLIDAY.isoformat()}\n")
+
+    def funds(*, timeout):
+        assert timeout == 110
+        output.write_text('{"collection_scope":"FCI_ONLY"}')
+        return SimpleNamespace(returncode=0, stdout=marker)
+
+    with patch("rc6_iol_family_reference.funds_reference_due", return_value=True), \
+         patch.object(dispatch, "_paper_zero"):
+        result = dispatch.run_cycle(now=HOLIDAY, db=tmp_path / "source.db", market_root=market,
+            lock=tmp_path / "source.lock", runner=other_sources, funds_runner=funds,
+            environment={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"})
+    assert result["status"] == "DEGRADED"
+    assert result["stages"] == {"fci": "SOURCE_EFFECT_UNVERIFIED"}
+    assert result["fci_effects"][diagnostic] == "NO_VERIFICADO"
+    if field in {"CALLS", "OAUTH"}:
+        assert result["fci_effects"]["market_calls"] == "NO_VERIFICADO"
+    assert result["real_orders_sent"] == 0
+    other_sources.assert_not_called()
+
+
+def test_duplicate_regular_effect_remains_unknown_without_erasing_independent_counts():
+    result = dispatch._iol_effects("IOL_OBSERVATION_COLLECTION=COMPLETE "
+        "CALLS=4 OAUTH=1 BATCH=2 BATCH_READY=1 BATCH_READY=2 BATCH_FRESH=1")
+    assert result["market_calls"] == 3
+    assert result["batch_ready"] == "NO_VERIFICADO"
+    assert result["batch_symbols"] == 2 and result["batch_provider_fresh"] == 1
+
+
+@pytest.mark.parametrize("first,second,republished", [
+    ("UPDATED", "UNAVAILABLE", True),
+    ("UPDATED", "UPDATED", True),
+    ("NOT_DUE", "UPDATED", False),
+    ("NOT_DUE", "NOT_DUE", False),
+    ("DEFERRED", "UPDATED", True),
+])
+def test_fund_dispatch_duplicate_status_is_not_a_receipt(tmp_path, first, second, republished):
+    market = tmp_path / "market"
+    market.mkdir()
+    output = market / "iol_family_reference_latest.json"
+    wire, steps = (0, 0) if first == "NOT_DUE" else (2, 1)
+    marker = (f"IOL_FUND_COLLECTION={first} CALLS={wire} OAUTH=0 STEPS={steps} OBSERVED={steps} "
+              f"UNAVAILABLE=0 NAV_VALUES={steps} REMAINING=0 IOL_FUND_COLLECTION={second} "
+              f"REASON=FCI_NATIVE_STEP_OBSERVED CHECKED_AT={HOLIDAY.isoformat()}\n")
+    def funds(*, timeout):
+        assert timeout == 110
+        if republished:
+            output.write_text('{"collection_scope":"FCI_ONLY"}')
+        return SimpleNamespace(returncode=0, stdout=marker)
+    other_sources = Mock(side_effect=AssertionError("spot/public/evidence called"))
+    with patch("rc6_iol_family_reference.funds_reference_due", return_value=True), \
+         patch.object(dispatch, "_paper_zero"):
+        result = dispatch.run_cycle(now=HOLIDAY, db=tmp_path / "source.db", market_root=market,
+            lock=tmp_path / "source.lock", runner=other_sources, funds_runner=funds,
+            environment={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"})
+    assert result["status"] == "DEGRADED"
+    assert result["stages"] == {"fci": "COLLECTOR_NOT_COMPLETED"}
+    assert result["fci_effects"]["market_calls"] == "NO_VERIFICADO"
+    assert result["fci_effects"]["nav_values"] == "NO_VERIFICADO"
+    assert result["real_orders_sent"] == 0
+    other_sources.assert_not_called()
+
+
+@pytest.mark.parametrize("size,expected,stage", [
+    (2048, "COMPLETE", "OK"),
+    (2049, "DEGRADED", "COLLECTOR_NOT_COMPLETED"),
+])
+def test_fund_dispatch_obeys_existing_marker_length_boundary(tmp_path, size, expected, stage):
+    market = tmp_path / "market"
+    market.mkdir()
+    output = market / "iol_family_reference_latest.json"
+    marker = ("IOL_FUND_COLLECTION=UPDATED CALLS=2 OAUTH=0 STEPS=1 OBSERVED=1 "
+              "UNAVAILABLE=0 NAV_VALUES=1 REMAINING=0 REASON=FCI_NATIVE_STEP_OBSERVED "
+              f"CHECKED_AT={HOLIDAY.isoformat()}")
+    # Whitespace is already permitted by the marker token protocol; no extra
+    # field or counter is added to isolate the existing 2048-char boundary.
+    marker = marker.ljust(size)
+    assert len(marker) == size
+    def funds(*, timeout):
+        assert timeout == 110
+        output.write_text('{"collection_scope":"FCI_ONLY"}')
+        return SimpleNamespace(returncode=0, stdout=marker + "\n")
+    other_sources = Mock(side_effect=AssertionError("spot/public/evidence called"))
+    with patch("rc6_iol_family_reference.funds_reference_due", return_value=True), \
+         patch.object(dispatch, "_paper_zero"):
+        result = dispatch.run_cycle(now=HOLIDAY, db=tmp_path / "source.db", market_root=market,
+            lock=tmp_path / "source.lock", runner=other_sources, funds_runner=funds,
+            environment={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"})
+    assert result["status"] == expected
+    assert result["stages"] == {"fci": stage}
+    assert result["fci_effects"]["market_calls"] == (2 if size == 2048 else "NO_VERIFICADO")
+    assert result["real_orders_sent"] == 0
+    other_sources.assert_not_called()
+
+
+@pytest.mark.parametrize("state,republished,status,stage", [
+    ("NOT_DUE", False, "NOT_DUE", "NOT_DUE"),
+    ("NOT_DUE", True, "DEGRADED", "UNEXPECTED_PUBLICATION"),
+    ("UNAVAILABLE", False, "DEGRADED", "SOURCE_UNAVAILABLE"),
+])
+def test_single_fund_status_retains_existing_non_success_disposition(tmp_path, state, republished, status, stage):
+    market = tmp_path / "market"
+    market.mkdir()
+    output = market / "iol_family_reference_latest.json"
+    marker = (f"IOL_FUND_COLLECTION={state} CALLS=0 OAUTH=0 STEPS=0 OBSERVED=0 "
+              "UNAVAILABLE=0 NAV_VALUES=0 REMAINING=0 REASON=FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING "
+              f"CHECKED_AT={HOLIDAY.isoformat()}\n")
+    def funds(*, timeout):
+        assert timeout == 110
+        if republished:
+            output.write_text('{"collection_scope":"FCI_ONLY"}')
+        return SimpleNamespace(returncode=0, stdout=marker)
+    other_sources = Mock(side_effect=AssertionError("spot/public/evidence called"))
+    with patch("rc6_iol_family_reference.funds_reference_due", return_value=True), \
+         patch.object(dispatch, "_paper_zero"):
+        result = dispatch.run_cycle(now=HOLIDAY, db=tmp_path / "source.db", market_root=market,
+            lock=tmp_path / "source.lock", runner=other_sources, funds_runner=funds,
+            environment={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"})
+    assert result["status"] == status
+    assert result["stages"] == {"fci": stage}
+    assert result["real_orders_sent"] == 0
     other_sources.assert_not_called()

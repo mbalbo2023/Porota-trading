@@ -13,7 +13,7 @@ import json
 import re
 
 from be_paper_engine import Quote
-from bs_instrument_contracts import FAMILIES, aware_datetime, decimal_value
+from bs_instrument_contracts import ARCHIVED_SPOT_UNIT_CONVENTION, FAMILIES, aware_datetime, decimal_value
 from iol_rest_readonly_rc6 import IOLRestError
 from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, etf_quantity_conflict
 from rc6_multisource_discovery import canonical_family
@@ -210,27 +210,44 @@ def _positive(value):
         raise IOLRestError("IOL_MARKET_NUMERIC_UNVERIFIED") from None
 
 
-def _best_level(levels, *, bid):
+def _best_level_with_row(levels, *, bid):
     if not isinstance(levels, list) or not levels or any(not isinstance(level, dict) for level in levels):
         raise IOLRestError("IOL_BOOK_TWO_SIDED_UNVERIFIED")
-    levels = [(_positive(level.get("price")), _positive(level.get("size"))) for level in levels]
-    pick = max if bid else min
-    price, size = pick(levels, key=lambda level: level[0])
-    if sum(level[0] == price for level in levels) != 1:
+    best_price = best_size = best_row = None
+    tied = False
+    for row in levels:
+        price, size = _positive(row.get("price")), _positive(row.get("size"))
+        if best_price is None or (price > best_price if bid else price < best_price):
+            best_price, best_size, best_row = price, size, row
+            tied = False
+        elif price == best_price:
+            tied = True
+    # Validate every level, even a non-best one, before ambiguity is checked.
+    if tied:
         raise IOLRestError("IOL_BOOK_BEST_LEVEL_AMBIGUOUS")
+    return best_price, best_size, best_row
+
+
+def _best_level(levels, *, bid):
+    price, size, _ = _best_level_with_row(levels, bid=bid)
     return price, size
 
 
 def _depth_units(depth, bid, ask):
+    """Compatibility path when the caller has only the two prices."""
+    bid_row = next(row for row in depth["bids"] if _positive(row["price"]) == bid)
+    ask_row = next(row for row in depth["asks"] if _positive(row["price"]) == ask)
+    return _depth_units_from_best(depth, bid_row, ask_row)
+
+
+def _depth_units_from_best(depth, bid_row, ask_row):
     """Use only labels on the response and on the two actual best levels.
 
     Keep a bounded presence map in that order, without storing provider text.
     A trade's X/shares, its nominal counter and the asset lot have different
     meanings. None of them states the unit of a resting order's size.
     """
-    levels = [depth]
-    for name, price in (("bids", bid), ("asks", ask)):
-        levels.append(next(row for row in depth[name] if _positive(row["price"]) == price))
+    levels = (depth, bid_row, ask_row)
     tags = [{str(row[k]).strip().upper() for k in ("size_unit", "sizeUnit") if k in row}
             for row in levels]
     labels = "".join("-" if not values else "C" if len(values) > 1 else
@@ -346,16 +363,26 @@ class IOLMarketReader:
         # The independently admitted native one-unit spot contract must
         # renew that exact economics on the live asset, not only on the
         # collector's prior reference. A later contradiction vetoes the key.
+        from rc6_etf_native_paper_model import exact_variant
+        local_etf = family == "ETFS" and exact_variant(identity)
+        archived_spot = False
         if contract is not None:
             from rc6_iol_reference_inventory import NATIVE_SPOT_SOURCE
-            if contract.metadata_source == NATIVE_SPOT_SOURCE and (
+            from rc6_operational_market_profile import current_source_scope
+            # A live read does not requalify generic or explicit archived
+            # economics. Preserve held EXIT; final admission independently
+            # rechecks the native catalog receipt or exact local ETF model.
+            archived_spot = (not exit_only and family in {"ACCIONES", "CEDEARS", "ETFS"}
+                             and current_source_scope(self.clock())
+                             and contract.metadata_source != NATIVE_SPOT_SOURCE
+                             and not (local_etf and contract.metadata_source == "BYMA_FIMA_MERV_REFERENCE"))
+            if (contract.metadata_source == NATIVE_SPOT_SOURCE or
+                    (archived_spot and contract.metadata_source == ARCHIVED_SPOT_UNIT_CONVENTION)) and (
                     asset.get("term") != TERMS[term] or not _one_rest_lot(asset.get("units_per_lot"))):
                 raise IOLRestError("IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED")
         # Preserve the unmodified asset, quote, depth and hashes. The quote
         # emitted to the ledger always uses the exact five-part local key.
         wire_currency = asset["currency"]
-        from rc6_etf_native_paper_model import exact_variant
-        local_etf = family == "ETFS" and exact_variant(identity)
         require_rest_lots = local_etf and asset.get("units_per_lot") is None
         native_term = asset.get("term")
         if self.catalog_received and isinstance(native_term, str) and native_term.strip().upper() == venue_key[2]:
@@ -365,6 +392,10 @@ class IOLMarketReader:
         evidence = None
         if not exit_only:
             raw, received = self._read("quote", identity)
+            # A cached asset may be older, never from after this fresh read.
+            # These receipt clocks are distinct from provider event clocks.
+            if received < asset_at:
+                raise IOLRestError("IOL_MARKET_CLOCK_UNVERIFIED")
             if not isinstance(raw, dict) or raw.get("currency") != wire_currency:
                 raise IOLRestError("IOL_QUOTE_CURRENCY_UNVERIFIED")
             if (raw.get("symbol"), raw.get("market"), raw.get("settlement_term")) != venue_key:
@@ -406,18 +437,22 @@ class IOLMarketReader:
             last = _positive(prices.get("current") if isinstance(prices, dict) else None)
 
         depth, received = self._read("depth", identity)
+        # A PAPER decision cannot use a quote or asset receipt that is from
+        # after its final book receipt (e.g. a wall-clock correction mid-read).
+        if received < asset_at or (current is not None and received < _instant(current.received_at)):
+            raise IOLRestError("IOL_MARKET_CLOCK_UNVERIFIED")
         book = _capture(depth, received=received, venue_key=venue_key, currency=wire_currency,
                         source_time=depth.get("last_updated") if isinstance(depth, dict) else None)
         if local_etf:
             _check_local_etf_lot(depth, "DEPTH", required=require_rest_lots)
-        bid, bid_size = _best_level(depth.get("bids"), bid=True)
-        ask, ask_size = _best_level(depth.get("asks"), bid=False)
+        bid, bid_size, bid_row = _best_level_with_row(depth.get("bids"), bid=True)
+        ask, ask_size, ask_row = _best_level_with_row(depth.get("asks"), bid=False)
         if bid > ask:
             raise IOLRestError("IOL_BOOK_CROSSED")
         if isinstance(evidence, dict) and family in {"CEDEARS", "ACCIONES", "ETFS"}:
             # Preserve explicit units with the exact existing receipt. Nothing
             # reported for a different trade, term or snapshot is transferable.
-            unit, reason, labels = _depth_units(depth, bid, ask)
+            unit, reason, labels = _depth_units_from_best(depth, bid_row, ask_row)
             evidence = {k: v for k, v in evidence.items()
                         if k not in ("depth_basis", "depth_unit_reason", "depth_trace", "local_etf_lot",
                                      "local_etf_amount_minimum")}
@@ -450,7 +485,8 @@ class IOLMarketReader:
                       metadata_source="IOL_REST", book_at=book.provider_at,
                       trade_at=current.provider_at if current else None,
                       last_kind="TRADE" if current else "REFERENCE",
-                      opening_block_reason="IOL_EXIT_OBSERVATION_ONLY" if exit_only else "",
+                      opening_block_reason=("IOL_EXIT_OBSERVATION_ONLY" if exit_only else
+                                            "IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED" if archived_spot else ""),
                       iol_trade_evidence=evidence)
         quote.monetary_identity()
         error = quote.time_error(_instant(self.clock()).isoformat(), require_trade=not exit_only,

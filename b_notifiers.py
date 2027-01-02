@@ -17,6 +17,7 @@ import requests
 from dotenv import load_dotenv
 import ac_db  # NUEVO EN v15.0 — conexión SQLite única (WAL + timeout)
 import bb_runtime_status as runtime_status
+from rc6_secret_redaction import redact_diagnostic_text
 
 load_dotenv()
 logger = logging.getLogger("notifiers")
@@ -26,25 +27,26 @@ DB_PATH = os.getenv("DB_PATH", "data/trading_system.db")
 def _save_failed_notification(message: str, error: str):
     """NUEVO EN v10.5 (segunda revisión) — ver docstring de send_telegram()."""
     try:
-        conn = ac_db.connect_raw()
-        c = conn.cursor()
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS failed_notifications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                failed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                message TEXT,
-                error TEXT
-            )
-        """)
-        c.execute("INSERT INTO failed_notifications (message, error) VALUES (?, ?)", (message, error))
-        conn.commit()
-        conn.close()
+        safe_message = redact_diagnostic_text(message)
+        safe_error = redact_diagnostic_text(error)
+        with ac_db.connect() as conn:
+            c = conn.cursor()
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS failed_notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    failed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    message TEXT,
+                    error TEXT
+                )
+            """)
+            c.execute("INSERT INTO failed_notifications (message, error) VALUES (?, ?)",
+                      (safe_message, safe_error))
         logger.critical("No se pudo enviar por Telegram tras 3 intentos — guardado en "
-                        "failed_notifications para revisión manual. Error: %s", error)
+                        "failed_notifications para revisión manual. Error: %s", safe_error)
     except Exception as e:
         # Si hasta guardar el registro de la falla falla, no hay mucho más
         # que hacer acá salvo dejarlo bien claro en el log del proceso.
-        logger.critical("Notificación perdida y no se pudo ni registrar el fallo: %s / mensaje: %s", e, message)
+        logger.critical("Notificación perdida y no se pudo ni registrar el fallo: %s", type(e).__name__)
 
 
 def get_failed_notifications(limit: int = 20) -> list:
@@ -96,11 +98,11 @@ class MultiChannelNotifier:
                 if res.status_code == 200 and respuesta.get("ok") is True:
                     runtime_status.record_telegram("SALIENTE", "MENSAJE", "ENTREGADO", message)
                     return True
-                last_error = f"HTTP {res.status_code}: {res.text}"
-                logger.error("Telegram respondió %s: %s", res.status_code, res.text)
+                last_error = f"HTTP {res.status_code}"
+                logger.error("Telegram respondió HTTP %s", res.status_code)
             except Exception as e:
-                last_error = str(e)
-                logger.error("Error enviando Telegram (intento %d/3): %s", intento + 1, e)
+                last_error = type(e).__name__
+                logger.error("Error enviando Telegram (intento %d/3): %s", intento + 1, type(e).__name__)
             if intento < 2:
                 time.sleep(2 * (intento + 1))
         _save_failed_notification(message, last_error)
@@ -138,11 +140,11 @@ class MultiChannelNotifier:
                 if res.status_code == 200 and respuesta.get("ok") is True:
                     runtime_status.record_telegram("SALIENTE", "MENSAJE", "ENTREGADO", message)
                     return True
-                last_error = f"HTTP {res.status_code}: {res.text}"
-                logger.error("Telegram respondió %s: %s", res.status_code, res.text)
+                last_error = f"HTTP {res.status_code}"
+                logger.error("Telegram respondió HTTP %s", res.status_code)
             except Exception as e:
-                last_error = str(e)
-                logger.error("Error enviando Telegram (intento %d/3): %s", intento + 1, e)
+                last_error = type(e).__name__
+                logger.error("Error enviando Telegram (intento %d/3): %s", intento + 1, type(e).__name__)
             if intento < 2:
                 time.sleep(2 * (intento + 1))  # 2s, luego 4s
         _save_failed_notification(message, last_error)
@@ -174,13 +176,13 @@ class MultiChannelNotifier:
             except Exception:
                 respuesta = {}
             if res.status_code != 200 or respuesta.get("ok") is not True:
-                logger.error("Telegram (confirmación) respondió %s: %s", res.status_code, res.text)
+                logger.error("Telegram (confirmación) respondió HTTP %s", res.status_code)
                 runtime_status.record_telegram("SALIENTE", "CONFIRMACION", "FALLIDO", message)
                 return False
             runtime_status.record_telegram("SALIENTE", "CONFIRMACION", "ENTREGADO", message)
             return True
         except Exception as e:
-            logger.error("Error enviando confirmación por Telegram: %s", e)
+            logger.error("Error enviando confirmación por Telegram: %s", type(e).__name__)
             runtime_status.record_telegram("SALIENTE", "CONFIRMACION", "FALLIDO", message)
             return False
 
@@ -220,13 +222,13 @@ class MultiChannelNotifier:
             except Exception:
                 respuesta = {}
             if res.status_code != 200 or respuesta.get("ok") is not True:
-                logger.error("Telegram (confirmación genérica) respondió %s: %s", res.status_code, res.text)
+                logger.error("Telegram (confirmación genérica) respondió HTTP %s", res.status_code)
                 runtime_status.record_telegram("SALIENTE", "CONFIRMACION", "FALLIDO", message)
                 return False
             runtime_status.record_telegram("SALIENTE", "CONFIRMACION", "ENTREGADO", message)
             return True
         except Exception as e:
-            logger.error("Error enviando confirmación genérica por Telegram: %s", e)
+            logger.error("Error enviando confirmación genérica por Telegram: %s", type(e).__name__)
             runtime_status.record_telegram("SALIENTE", "CONFIRMACION", "FALLIDO", message)
             return False
 
@@ -265,7 +267,8 @@ class MultiChannelNotifier:
         Esto sigue siendo relevante en v10.5 aunque el modo de ejecución
         automática (SANDBOX) ya no dependa de botones — en PRODUCTION, con
         confirmación por Telegram, este control sigue siendo obligatorio."""
-        if not self.telegram_token:
+        # An unconfigured allowlist is never an authorization.
+        if not self.telegram_token or not str(self.telegram_chat_id or "").strip():
             return [], offset
         url = f"https://api.telegram.org/bot{self.telegram_token}/getUpdates"
         try:
@@ -280,7 +283,7 @@ class MultiChannelNotifier:
                 cq = update.get("callback_query")
                 if cq and "data" in cq:
                     sender_id = str(cq.get("from", {}).get("id", ""))
-                    if self.telegram_chat_id and sender_id != str(self.telegram_chat_id):
+                    if sender_id != str(self.telegram_chat_id):
                         logger.warning("Tap de Telegram NO AUTORIZADO rechazado (sender_id=%s).", sender_id)
                         continue
                     taps.append({"callback_id": cq["id"], "data": cq["data"],
@@ -304,15 +307,14 @@ class MultiChannelNotifier:
                 texto = (msg.get("text") or "").strip()
                 if texto:
                     sender_id = str(msg.get("from", {}).get("id", ""))
-                    if self.telegram_chat_id and sender_id != str(self.telegram_chat_id):
+                    if sender_id != str(self.telegram_chat_id):
                         logger.warning(
-                            "Mensaje de Telegram NO AUTORIZADO rechazado (sender_id=%s, "
-                            "texto=%r).", sender_id, texto[:40])
+                            "Mensaje de Telegram NO AUTORIZADO rechazado.")
                         continue
                     taps.append({"text": texto, "sender_id": sender_id})
             return taps, next_offset
         except Exception as e:
-            logger.error("Error consultando updates de Telegram: %s", e)
+            logger.error("Error consultando updates de Telegram: %s", type(e).__name__)
             return [], offset
 
     def answer_telegram_callback(self, callback_id: str, text: str = ""):
@@ -324,7 +326,7 @@ class MultiChannelNotifier:
         try:
             requests.post(url, json={"callback_query_id": callback_id, "text": text}, timeout=5)
         except Exception as e:
-            logger.error("Error respondiendo callback de Telegram: %s", e)
+            logger.error("Error respondiendo callback de Telegram: %s", type(e).__name__)
 
     def notify_order_auto_executed(self, ticker: str, asset_class: str, quantity: int,
                                     price: float, amount_ars: float, stop_loss_price: float,
@@ -380,7 +382,7 @@ class MultiChannelNotifier:
         # completo (headers con el Bearer token). Se ofusca acá, en el
         # borde de salida hacia Telegram, sin tocar el valor real usado
         # para autenticar en el resto del sistema.
-        from c_ppi_client import obfuscate_secret
+        from rc6_secret_redaction import obfuscate_secret
         self.send_telegram(
             f"⚠️ *ALERTA SISTEMA TRADING*\nDetalle: {obfuscate_secret(error_msg)}\n"
             "Estado: Intentando autocuración..."
@@ -408,7 +410,7 @@ class MultiChannelNotifier:
         excepción — un halt por crash del motor SRE puede traer el texto
         crudo de la excepción original.
         """
-        from c_ppi_client import obfuscate_secret
+        from rc6_secret_redaction import obfuscate_secret
         message = (
             f"🔴 *ALERTA CRÍTICA: {event_type}*\n"
             f"🕒 Hora: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"

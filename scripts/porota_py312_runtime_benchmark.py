@@ -7,6 +7,14 @@ import importlib.metadata
 from types import SimpleNamespace
 from scripts.rc6_ci_sdk_partition import _sdk_scope_check, SDKDenyFinder
 
+
+def _require(condition, message=None):
+    """Keep parity checks and their workload active under Python optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError()
+        raise AssertionError(message)
+
 def iol_native_vector():
     """Synthetic native IOL quote and depth parser; no constructor or wire."""
     from iol_rest_readonly_rc6 import IOLRestReadOnly, IOLRestError
@@ -20,27 +28,27 @@ def iol_native_vector():
              "bids": [{"price": 100.9, "size": 20}], "asks": [{"price": 101.1, "size": 15}]}
     calls = []
     def read(kind, *key):
-        assert key == identity
+        _require(key == identity)
         calls.append(kind)
         return {"quote": quote, "depth": depth}[kind]
     fixture = SimpleNamespace(read_market_data=read)
     fixture._quote_depth = lambda *args: IOLRestReadOnly._quote_depth(fixture, *args)
     matched = IOLRestReadOnly._quote(fixture, *identity)
-    assert matched == {"last": 101.0, "variation_pct": 1.5, "cash_volume": 30000,
+    _require(matched == {"last": 101.0, "variation_pct": 1.5, "cash_volume": 30000,
                        "provider_observed_at": stamp, "currency": "ARS",
                        "provider_book_at": stamp, "bid": 100.9, "bid_size": 20,
-                       "ask": 101.1, "ask_size": 15}
-    assert calls == ["quote", "depth"]
+                       "ask": 101.1, "ask_size": 15})
+    _require(calls == ["quote", "depth"])
     depth["currency"] = "USD"
-    assert not {"bid", "ask", "bid_size", "ask_size"} & IOLRestReadOnly._quote(fixture, *identity).keys()
+    _require(not {"bid", "ask", "bid_size", "ask_size"} & IOLRestReadOnly._quote(fixture, *identity).keys())
     quote["symbol"] = "OTHER"
     try:
         IOLRestReadOnly._quote(fixture, *identity)
     except IOLRestError as error:
-        assert str(error) == "IOL_REST_QUOTE_IDENTITY_UNVERIFIED"
+        _require(str(error) == "IOL_REST_QUOTE_IDENTITY_UNVERIFIED")
     else:
         raise AssertionError("IOL_NATIVE_QUOTE_IDENTITY_MISMATCH_ACCEPTED")
-    assert calls == ["quote", "depth", "quote", "depth", "quote"]
+    _require(calls == ["quote", "depth", "quote", "depth", "quote"])
     return {"scope": "OFFHOST_SYNTHETIC_NATIVE_IOL", "cases": 3,
             "result_sha256": hashlib.sha256(json.dumps(matched, sort_keys=True,
                               separators=(",", ":")).encode()).hexdigest(),
@@ -69,12 +77,12 @@ def canonical_native_inputs():
 
 def canonical_native_vector():
     from rc6_json_codec import _native_json_bound as n, FrozenJSONDict, _small_json_tree_python, canonical_ascii_chunks
-    assert n is not None, "NATIVE_FALLBACK_FORBIDDEN"
+    _require(n is not None, "NATIVE_FALLBACK_FORBIDDEN")
     native=[]
     for value in canonical_native_inputs():
-        assert n.is_small(value,FrozenJSONDict) == _small_json_tree_python(value)
+        _require(n.is_small(value,FrozenJSONDict) == _small_json_tree_python(value))
         encoded=b"".join(canonical_ascii_chunks(value))
-        assert encoded == json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False,default=str).encode("ascii")
+        _require(encoded == json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False,default=str).encode("ascii"))
         native.append(hashlib.sha256(encoded).hexdigest())
     return native
 
@@ -99,17 +107,17 @@ def exercise(*, archive_sdk=False):
     if archive_sdk:
         from signalrcore.protocol.messagepack_protocol import MessagePackHubProtocol
         from ppi_client.ppi import PPI
-        assert MessagePackHubProtocol is not None and PPI is not None
+        _require(MessagePackHubProtocol is not None and PPI is not None)
     import d_economics as economics
     from sklearn.ensemble import IsolationForest
     import e_technical_engine as tech
     import q_backtest as backtest
     msgpack_backend=msgpack.Packer.__module__
-    assert msgpack_backend in {"msgpack._cmsgpack","msgpack.fallback"}
+    _require(msgpack_backend in {"msgpack._cmsgpack","msgpack.fallback"})
     # No connection, login, provider calls, or client constructor.
     sample={"instrument":"AAPL","book":[[10.2,2],[10.3,5]],"value":None,"nested":{"x":True}}
     wire=msgpack.packb(sample,use_bin_type=True)
-    assert msgpack.unpackb(wire,raw=False)==sample
+    _require(msgpack.unpackb(wire,raw=False)==sample)
     broker_wire=hashlib.sha256(wire).hexdigest()
     # Fixed isolated workload for actual technical indicators and AIOps
     # output, not merely library import.
@@ -126,14 +134,14 @@ def exercise(*, archive_sdk=False):
         for family,currency in [(f,"ARS") for f in ("ACCIONES","CEDEARS","BONOS","LETRAS","OBLIGACIONES","ETFS","OPCIONES","FUTUROS")]+[("LETRAS","USD")]:
             cost=economics.calculate_trade_costs_fraction(0.25,family,currency=currency)
             pct=economics.calculate_trade_costs_pct(0.25,family,currency=currency)
-            assert abs(pct-cost*100)<1e-8
+            _require(abs(pct-cost*100)<1e-8)
             for gross in (-4,0,1,1.999,2,10):
                 net=economics.calculate_net_return_pct(gross,spread_pct=0.25,asset_class=family,currency=currency)
                 decision=economics.passes_hurdle(net,days_held_estimate=5,hurdle_monthly_pct=3.0)
                 finance.append([family,currency,gross,f(cost),f(pct),f(net),decision["approved"],f(decision["hurdle_prorated_pct"])])
         for s in (90,95,99.9,100,101):
             finance.append(["position",s,economics.calculate_position_size(1_000_000,100.0,s,1.0)])
-        assert economics.passes_hurdle(float("inf"),1,3)["approved"] is False
+        _require(economics.passes_hurdle(float("inf"),1,3)["approved"] is False)
         series=pd.Series([(100_000+i*17+(i%13)*81)/1000 for i in range(2048)],dtype=float)
         ema=EMAIndicator(series,window=14).ema_indicator().iloc[-16:]
         rsi=RSIIndicator(series,window=14).rsi().iloc[-16:]
@@ -148,7 +156,7 @@ def exercise(*, archive_sdk=False):
             close=pd.Series(values,dtype=float)
             df=pd.DataFrame({"Close":close,"High":close+2,"Low":close-2})
             result=backtest._compute_daily_scores(df)
-            assert df.columns.tolist()==["Close","High","Low"]
+            _require(df.columns.tolist()==["Close","High","Low"])
             cols=("ema_fast","ema_slow","rsi","atr")
             for col in cols:
                 for v in result[col]:
@@ -161,7 +169,7 @@ def exercise(*, archive_sdk=False):
     wall=[];cpu=[]
     for _ in range(5):
         w=time.perf_counter();c=time.process_time()
-        for i in range(20): assert calc()==first
+        for i in range(20): _require(calc()==first)
         wall.append(time.perf_counter()-w);cpu.append(time.process_time()-c)
     return ({"status":"OFFHOST_SYNTHETIC_VECTOR_PASS","vector":first,
       "strict_finance_sha256":hashlib.sha256(encoded(first["finance"])).hexdigest(),
@@ -175,25 +183,25 @@ def exercise(*, archive_sdk=False):
 
 def verify_semantics(actual, expected, *, archive_sdk=False):
     """Release gate: version, protocol, ABI, and the frozen decision vector."""
-    assert actual["python"]=="3.12.16" and actual["msgpack_backend"]=="msgpack.fallback"
+    _require(actual["python"]=="3.12.16" and actual["msgpack_backend"]=="msgpack.fallback")
     for name,v in {"numpy":"2.5.5","scipy":"1.18.1","scikit-learn":"1.10.0","pandas":"2.3.3",
                    "websocket-client":"1.0.0","msgpack":"1.0.2"}.items():
-        assert importlib.metadata.version(name)==v
+        _require(importlib.metadata.version(name)==v)
     if archive_sdk:
         for name, v in {"ppi-client":"1.3.0", "signalrcoreppi":"0.9.2","requests-toolbelt":"1.0.0"}.items():
-            assert importlib.metadata.version(name)==v
+            _require(importlib.metadata.version(name)==v)
     av,ev=actual["vector"],expected["vector"]
-    assert av["finance"]==ev["finance"], "PARITY_MISMATCH:finance"
+    _require(av["finance"]==ev["finance"], "PARITY_MISMATCH:finance")
     # Historical snapshot hashes have no byte-comparability with canonical
     # JSON. Both the ordered current values and their aggregate remain exact.
-    assert actual.get("native_digest_domain")==CANONICAL_NATIVE_DOMAIN, "PARITY_MISMATCH:native_domain"
-    assert type(av.get("native")) is list and tuple(av["native"])==CANONICAL_NATIVE_DIGESTS, "PARITY_MISMATCH:native"
-    assert actual.get("native_sha256")==CANONICAL_NATIVE_SHA256, "PARITY_MISMATCH:native_sha256"
+    _require(actual.get("native_digest_domain")==CANONICAL_NATIVE_DOMAIN, "PARITY_MISMATCH:native_domain")
+    _require(type(av.get("native")) is list and tuple(av["native"])==CANONICAL_NATIVE_DIGESTS, "PARITY_MISMATCH:native")
+    _require(actual.get("native_sha256")==CANONICAL_NATIVE_SHA256, "PARITY_MISMATCH:native_sha256")
     for k in ("broker_wire","aiops_labels","technical_flags"):
-        assert av[k]==ev[k], f"PARITY_MISMATCH:{k}"
+        _require(av[k]==ev[k], f"PARITY_MISMATCH:{k}")
     numbers=av["numeric_values"]; frozen=ev["numeric_values"]
-    assert len(numbers)==len(frozen)
-    assert all(math.isclose(x,y,abs_tol=1e-10,rel_tol=1e-12) for x,y in zip(numbers,frozen))
+    _require(len(numbers)==len(frozen))
+    _require(all(math.isclose(x,y,abs_tol=1e-10,rel_tol=1e-12) for x,y in zip(numbers,frozen)))
     return max(abs(x-y) for x,y in zip(numbers,frozen))
 
 

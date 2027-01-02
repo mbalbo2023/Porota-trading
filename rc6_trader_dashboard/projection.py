@@ -23,7 +23,7 @@ from rc6_iol_reference_inventory import IOL_CATALOG_UNAMBIGUOUS
 from rc6_iol_catalog_receipt import KEY as CATALOG_KEY, CLOCKS as IOL_CATALOG_CLOCKS, DIGESTS as IOL_CATALOG_DIGESTS
 
 # Existing public imports remain aliases; pure renderers can import the leaf.
-from .primitives import UNKNOWN, TZ, JSON_LIMIT, decimal_amount, utc_clock, json_object, age, freshness
+from .primitives import UNKNOWN, TZ, JSON_LIMIT, decimal_amount, utc_clock, json_object, age, freshness, mark_freshness
 FILE_LIMIT = 1024 * 1024
 ROW_LIMIT = 10
 POSITION_FILTERS = {"q": "symbol", "family": "asset_class", "currency": "currency",
@@ -388,6 +388,37 @@ class Store(AbstractContextManager):
             return []
         finally:
             self.query_seconds += time.perf_counter() - start
+
+    def iter_query(self, sql, params=()):
+        """Stream the full read on the same snapshot, keeping bounded Python rows."""
+        self.query_count += 1
+        if self.connection is None:
+            return
+        cursor = None
+        try:
+            start = time.perf_counter()
+            try:
+                cursor = self.connection.execute(sql, params)
+            finally:
+                self.query_seconds += time.perf_counter() - start
+            while True:
+                start = time.perf_counter()
+                try:
+                    batch = [dict(row) for row in cursor.fetchmany(100)]
+                finally:
+                    self.query_seconds += time.perf_counter() - start
+                if not batch:
+                    break
+                yield from batch
+                del batch
+        except sqlite3.Error:
+            self.errors.append("QUERY_UNAVAILABLE")
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except sqlite3.Error:
+                    self.errors.append("QUERY_UNAVAILABLE")
 
     def columns(self, table):
         if table not in TABLE_FIELDS:
@@ -971,8 +1002,8 @@ class Projection:
                     if residual is not None:
                         quantity, cost, entry, factor = entry_terms(residual)
                         remaining = str(quantity)
-                        if (freshness(mark_record.get("book_at"), self.now, 120) == "FRESH"
-                                and freshness(mark_record.get("marked_at"), self.now, 120) == "FRESH"
+                        if (mark_freshness(mark_record.get("book_at"), mark_record.get("marked_at"),
+                                           row.get("opened_at"), self.now, 120) == "FRESH"
                                 and age(row.get("opened_at"), datetime.fromisoformat(
                                     str(mark_record.get("book_at")).replace("Z", "+00:00"))) is not None):
                             bid = Decimal(str(mark_record.get("mark_price")))

@@ -1397,7 +1397,11 @@ class DeploymentFailureTests(unittest.TestCase):
                 "CREATE TABLE paper_cauciones(status TEXT NOT NULL);"
                 "CREATE TABLE paper_future_positions(status TEXT NOT NULL);"
                 "CREATE TABLE paper_family_lifecycle(family TEXT NOT NULL,state TEXT NOT NULL);")
-        manifest = b'{"schema_version":1,"status":"GREEN","files":[]}'
+        policy_path = "ops/policy/rc6-disk-housekeeping-v1.json"
+        raw_policy = (host.REPO / policy_path).read_bytes()
+        manifest = json.dumps({"schema_version": 1, "status": "GREEN", "files": [{
+            "path": policy_path, "bytes": len(raw_policy),
+            "sha256": hashlib.sha256(raw_policy).hexdigest()}]}).encode()
         (self.root / "porota-deploy-bundle-v2-manifest.json").write_bytes(manifest)
         # Mocked verifier still models the legacy code-test member consumed by Host.deploy.
         code_tests = b'{"schema":"porota.code-tests.v1","status":"PASS"}'
@@ -1417,6 +1421,10 @@ class DeploymentFailureTests(unittest.TestCase):
         self.disk = patch.object(host.shutil, "disk_usage", return_value=types.SimpleNamespace(free=20 * 1024**3))
         self.disk.start()
         self.addCleanup(self.disk.stop)
+        self.inodes = patch.object(host.os, "statvfs", return_value=types.SimpleNamespace(
+            f_files=1000, f_ffree=900, f_favail=900))
+        self.inodes.start()
+        self.addCleanup(self.inodes.stop)
         self.persistence = patch.object(host, "persist_release", return_value="e" * 64)
         self.persistence.start()
         self.addCleanup(self.persistence.stop)
@@ -1644,6 +1652,33 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertFalse(any(args[:2] in (("container", "start"), ("container", "stop"),
                                            ("container", "update"), ("image", "load"))
                              for args in manager.docker.calls))
+
+    def test_inode_reserve_blocks_image_load_and_candidate_birth_for_both_filesystems(self):
+        for phase, path, reason in (
+            ("pre", self.identity.store, "ROOTLESS_INODE_CAPACITY"),
+            ("pre", self.root/"data", "DATA_INODE_CAPACITY"),
+            ("post", self.identity.store, "ROOTLESS_POSTLOAD_INODE_RESERVE"),
+            ("post", self.root/"data", "DATA_POSTLOAD_INODE_RESERVE"),
+        ):
+            with self.subTest(phase=phase, filesystem=path.name):
+                manager = self.manager()
+                transition = []
+                attempt = "inode-" + phase + "-" + ("store" if path == self.identity.store else "data")
+                def statvfs(checked_path):
+                    loaded = any(args[:2] == ("image", "load") for args in manager.docker.calls)
+                    low = checked_path == path and (phase == "pre" or loaded)
+                    return types.SimpleNamespace(f_files=1000, f_ffree=900,
+                                                 f_favail=99 if low else 900)
+                with patch.object(host.os, "statvfs", side_effect=statvfs), \
+                     self.assertRaisesRegex(host.Hold, reason):
+                    manager.deploy(self.root, SHA, TREE, attempt, transition=lambda: transition.append(True))
+                loaded = any(args[:2] == ("image", "load") for args in manager.docker.calls)
+                self.assertEqual(loaded, phase == "post")
+                self.assertFalse(transition)
+                self.assertEqual(manager.docker.containers, {})
+                self.assertFalse((self.identity.state/"current.json").exists())
+                if phase == "post":
+                    self.assertNotIn(IMAGE, manager.docker.images)
 
     def test_partial_creation_is_cleaned_without_touching_legacy_runtime(self):
         manager = self.manager(failure="partial_create")

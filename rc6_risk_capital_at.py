@@ -72,6 +72,16 @@ def capital_at(connection, currency, initial, as_of, *, daily_configured, locked
                 LEFT JOIN paper_future_positions p ON p.lifecycle_id=m.lifecycle_id
                 WHERE p.lifecycle_id IS NULL LIMIT 1""").fetchone():
                 return ZERO, 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'
+            if connection.execute("""SELECT 1 FROM paper_position_marks m
+                LEFT JOIN paper_positions p ON p.paper_id=m.paper_id
+                WHERE p.paper_id IS NULL LIMIT 1""").fetchone():
+                return ZERO, 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'
+            # A valuation sidecar without its currency's equity snapshot is
+            # evidence of a broken/restored valuation, not a cold ledger.
+            for table in ('paper_equity_reconciliation', 'paper_valuation_quality'):
+                if connection.execute(f'SELECT 1 FROM {table} WHERE currency=? LIMIT 1',
+                                      (currency,)).fetchone():
+                    return ZERO, 'RISK_CAPITAL_HISTORY_WITHOUT_VALUATION'
             return initial, 'INITIAL_NO_EQUITY_SNAPSHOT'
         if (latest[3] != latest[0] or latest[4] is None or latest[5] != 'CURRENT'
                 or type(latest[6]) is not int or latest[6] != 0):

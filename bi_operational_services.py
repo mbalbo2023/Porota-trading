@@ -59,6 +59,7 @@ REPORT_SQLITE_RETRY_SECONDS = 15 * 60
 REPORT_REAL_ORDERS_UNVERIFIED = "NO_VERIFICADO"  # Report DB alone is not host/runtime attestation.
 PPI_EOD_SOURCE_VERIFIED = "PPI_HISTORY_EXACT_SESSION_VERIFIED"  # Batch only, never entire report.
 PPI_EOD_SOURCE_PROVISIONAL = "PPI_HISTORY_PROVISIONAL"
+IOL_EOD_SOURCE_NOT_CERTIFIED = "IOL_HISTORY_NOT_CERTIFIED_BY_THIS_REPORT"
 
 
 def now_iso():
@@ -230,7 +231,11 @@ def _postclose_history_source_ready(store, at):
 
 
 def _report_eod_source_status(store, period_type, period_key, start, end, at):
-    """Only the exact current single-day report may cite the current EOD batch."""
+    """Only the legacy PPI exact current single-day report may cite its EOD batch."""
+    if iol_primary_enabled():
+        # The IOL postclose verifier owns its separate history contract. This
+        # report neither reads the retired PPI receipt nor repeats that census.
+        return IOL_EOD_SOURCE_NOT_CERTIFIED
     try:
         today = at.astimezone(TZ).date()
         first = datetime.fromisoformat(start.replace("Z", "+00:00"))
@@ -706,11 +711,12 @@ def _pdf(story, path):
     doc = SimpleDocTemplate(str(path), pagesize=A4, rightMargin=14*mm, leftMargin=14*mm,
                             topMargin=14*mm, bottomMargin=14*mm,
                             title=story["titulo"], author="Porota Trading")
+    eod_source_status = story.get("fuente_historial_eod", PPI_EOD_SOURCE_PROVISIONAL)
+    eod_provider = "IOL REST" if eod_source_status == IOL_EOD_SOURCE_NOT_CERTIFIED else "PPI"
     blocks = [Paragraph(html.escape(story["titulo"]), styles["Title"]),
               Paragraph(f"{html.escape(story['periodo'])} · Modo SIMULACIÓN PRODUCTIVA · "
                         f"órdenes reales: {html.escape(str(story['ordenes_reales']))}", styles["Normal"]),
-              Paragraph("Fuente histórica EOD PPI: " + html.escape(
-                  story.get("fuente_historial_eod", PPI_EOD_SOURCE_PROVISIONAL)) +
+              Paragraph(f"Fuente histórica EOD {eod_provider}: " + html.escape(eod_source_status) +
                   " (sólo lote histórico; no certifica PnL ni órdenes reales)", styles["Normal"]),
               Spacer(1, 8)]
     summary = story["resumen"]

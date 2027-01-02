@@ -31,6 +31,7 @@ from rc6_paper_admission_gate import (
 )
 from scripts import porota_rootless_host as rootless
 from scripts.rc6_operator_paper_rearm import evaluate_rearm, trusted_operator_pause
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 TZ = ZoneInfo('America/Argentina/Buenos_Aires')
 ROOT = Path('/opt/porota-trading')
@@ -411,6 +412,7 @@ def _iol_observer_db():
             connection.execute('PRAGMA query_only=ON')
             connection.execute('BEGIN')
             schema = int(connection.execute('PRAGMA schema_version').fetchone()[0])
+            paper_safe = exact_paper_ledger_zero(connection)
             row = connection.execute('SELECT mode,process_state,session_state,ppi_auth,real_orders_sent,'
                                      'heartbeat_at FROM observer_state WHERE id=1').fetchone()
     except (OSError, sqlite3.Error, ValueError, TypeError):
@@ -420,6 +422,9 @@ def _iol_observer_db():
     reason = _iol_paper_state_reason(state)
     if reason:
         return {**result, 'reason': reason}
+    if not paper_safe:
+        # A filtered row with zero cannot prove the sole PAPER ledger count.
+        return {**result, 'reason': 'IOL_PAPER_ORDER_COUNT_UNVERIFIED'}
     try:
         owner = _iol_owner_status()
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):

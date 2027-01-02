@@ -212,7 +212,7 @@ def test_book_failure_materializes_sampled_candles_without_a_market_snapshot(tmp
     import bf_production_paper_observer as observer
     from bl_candle_engine import CandleArchive, SampleMaterializer, Series
     from rc6_ppi_gateway_reader_adapter import SharedFeedUnavailable, SharedPPIReaderAdapter
-    from scripts.rc6_candle_inmarket_evidence import build_summary, collect_inputs
+    from scripts.rc6_candle_inmarket_evidence import PPI_SAMPLE_SOURCE, build_summary, collect_inputs
 
     store = PaperStore(str(tmp_path / "paper.db"))
     store.state(mode="PRODUCTION_PAPER", real_orders_sent=0)
@@ -247,7 +247,15 @@ def test_book_failure_materializes_sampled_candles_without_a_market_snapshot(tmp
                         "OBSERVED_NOMINAL_PRICE", "TRADE_SAMPLES", "UNKNOWN")
         bar, = archive.read(series, as_of=end, qualities=("SAMPLED",))
         assert bar["close"] == "100" and bar["samples"] == 1 and bar["volume"] is None
-    inputs = collect_inputs(db_path=store.path, observed_at=end)
+    # Historical PPI replay is explicit; current-source selection must not
+    # silently grant authority to archived candles.
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER", raising=False)
+    with pytest.raises(ValueError, match="CANDLE_EVIDENCE_MARKET_PROVIDER_UNVERIFIED"):
+        collect_inputs(db_path=store.path, observed_at=end)
+    with pytest.raises(ValueError, match="CANDLE_EVIDENCE_PPI_SOURCE_RETIRED"):
+        collect_inputs(db_path=store.path, observed_at="2026-12-26T15:00:00+00:00",
+                       sample_source=PPI_SAMPLE_SOURCE)
+    inputs = collect_inputs(db_path=store.path, observed_at=end, sample_source=PPI_SAMPLE_SOURCE)
     summary = build_summary(baseline_cursor=0, observed_at=end, **inputs)
     assert summary["status"] == "GREEN" and summary["current_cursor"] == 0
     assert summary["guarded_current_sampled_progress"] == {
@@ -255,7 +263,8 @@ def test_book_failure_materializes_sampled_candles_without_a_market_snapshot(tmp
     }
     late = (AT + timedelta(minutes=25)).isoformat()
     expired = build_summary(
-        baseline_cursor=0, observed_at=late, **collect_inputs(db_path=store.path, observed_at=late))
+        baseline_cursor=0, observed_at=late,
+        **collect_inputs(db_path=store.path, observed_at=late, sample_source=PPI_SAMPLE_SOURCE))
     assert expired["status"] == "RED"
     with store.connect() as connection:
         assert connection.execute("SELECT count(*) FROM market_snapshots").fetchone()[0] == 0

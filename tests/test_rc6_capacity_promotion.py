@@ -80,12 +80,16 @@ from rc6_dynamic_universe.promotion import DEFAULT_POLICY, RuntimeCapacityContro
 from rc6_dynamic_universe.live import plan_observations
 for mode in ("OFF", "SHADOW", "APPROVED"):
     ctl = RuntimeCapacityController(environ={}, policy={**DEFAULT_POLICY, "mode": mode})
-    assert ctl.state()["status"] in {"OFF_BASELINE", "BASELINE_FAIL_CLOSED"}
-    assert not ctl.selection("SCALPING", [])["dynamic"]
+    if not (ctl.state()["status"] in {"OFF_BASELINE", "BASELINE_FAIL_CLOSED"}):
+        raise AssertionError('RC6_CHILD_CHECK_FAILED: ctl.state()["status"] in {"OFF_BASELINE", "BASELINE_FAIL_CLOSED"}')
+    if not (not ctl.selection("SCALPING", [])["dynamic"]):
+        raise AssertionError('RC6_CHILD_CHECK_FAILED: not ctl.selection("SCALPING", [])["dynamic"]')
 ctl = RuntimeCapacityController(environ={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"},
                                policy=DEFAULT_POLICY)
-assert ctl.state()["status"] == "BASELINE_FAIL_CLOSED"
-assert "rc6_dynamic_universe.capacity" not in sys.modules
+if not (ctl.state()["status"] == "BASELINE_FAIL_CLOSED"):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: ctl.state()["status"] == "BASELINE_FAIL_CLOSED"')
+if not ("rc6_dynamic_universe.capacity" not in sys.modules):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: "rc6_dynamic_universe.capacity" not in sys.modules')
 """
     subprocess.run([sys.executable, "-c", program], check=True,
                    cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)

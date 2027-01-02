@@ -22,6 +22,7 @@ import ak_byma_calendar as calendar
 from bl_candle_engine import Bar, CandleArchive, Series, canonical, fingerprint, init_schema, stamp
 from co_market_sessions_hf6 import TZ, byma_eod_publication_floor, byma_source_session_for
 from cv_history_store_adapter_hf6 import HistoricalStore
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 HEADROOM = 64 * 1024**2
 DISK_RESERVE = 2 * 1024**3
@@ -79,10 +80,11 @@ class _ColdStore(HistoricalStore):
 
 
 def _runtime_block(read, at):
-    safety = read.execute('SELECT mode,real_orders_sent,session_state,heartbeat_at FROM observer_state WHERE id=1').fetchone()
-    if (not safety or safety['mode'] != 'PRODUCTION_PAPER' or
-            type(safety['real_orders_sent']) is not int or safety['real_orders_sent'] != 0):
+    if not exact_paper_ledger_zero(read):
         raise ValueError('LOCAL_EOD_PAPER_SAFETY_REQUIRED')
+    # Both reads share the caller's existing read transaction. The exact
+    # singleton predicate already established the row's typed identity.
+    safety = read.execute('SELECT session_state,heartbeat_at FROM observer_state').fetchone()
     heartbeat = datetime.fromisoformat(stamp(safety['heartbeat_at']))
     if safety['session_state'] not in {'CLOSED','MARKET_CLOSED'} or not 0 <= (at-heartbeat).total_seconds() <= 180:
         return 'RUNTIME_CLOSED_UNVERIFIED'
@@ -105,6 +107,17 @@ def _runtime_block(read, at):
     return None
 
 
+def _cold_cursor_error(connection, source_id, cursor):
+    # The committed prefix can be resumed only from its own durable receipt.
+    # Apply the same condition to the idle hint and the locked writer.
+    if type(cursor) is not int or cursor < 0:
+        return 'LOCAL_EOD_COLD_CURSOR_INVALID'
+    if cursor and not connection.execute('''SELECT 1 FROM local_eod_receipts_v1
+            WHERE source_id=? AND version_id=?''', (source_id, cursor)).fetchone():
+        return 'LOCAL_EOD_COLD_CURSOR_RECEIPT_MISSING'
+    return None
+
+
 def _committed_ready_cursor(target, source_id):
     """Read a committed READY checkpoint without opening the COLD writer.
 
@@ -123,14 +136,10 @@ def _committed_ready_cursor(target, source_id):
             cold.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             checkpoint = cold.execute('''SELECT cursor,state FROM local_eod_cursor_v1
                 WHERE source_id=?''', (source_id,)).fetchone()
-            if (not checkpoint or checkpoint['state'] != 'LOCAL_EOD_READY' or
-                    type(checkpoint['cursor']) is not int or checkpoint['cursor'] < 0):
+            if not checkpoint or checkpoint['state'] != 'LOCAL_EOD_READY':
                 return None
             cursor = checkpoint['cursor']
-            # A READY pointer without its last durable receipt is not enough
-            # evidence to bypass the normal archive writer.
-            if cursor and not cold.execute('''SELECT 1 FROM local_eod_receipts_v1
-                    WHERE source_id=? AND version_id=?''', (source_id, cursor)).fetchone():
+            if _cold_cursor_error(cold, source_id, cursor):
                 return None
             return cursor if time.monotonic() <= deadline else None
     except sqlite3.Error:
@@ -246,6 +255,8 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
                 write.execute('BEGIN IMMEDIATE')
                 prior = write.execute('SELECT cursor FROM local_eod_cursor_v1 WHERE source_id=?',(source_id,)).fetchone()
                 cursor = prior[0] if prior else 0
+                if error := _cold_cursor_error(write, source_id, cursor):
+                    return base | {'state':'BLOCKED','reason':error}
                 if time.monotonic()>prepare_deadline:
                     raise ValueError('LOCAL_EOD_COLD_PREPARE_BUDGET')
                 deadline=time.monotonic()+2
@@ -255,6 +266,11 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
                 blocked = _runtime_block(read,at)
                 if blocked:
                     return base | {'state':'BLOCKED','reason':blocked}
+                # The same HOT high-water guard used by the idle path must
+                # hold in this snapshot before consuming a fallback cursor.
+                high_water = read.execute('SELECT COALESCE(MAX(id),0) FROM candle_versions').fetchone()[0]
+                if high_water < cursor:
+                    return base | {'state':'BLOCKED','reason':'LOCAL_EOD_HOT_CURSOR_REGRESSION'}
                 selected = read.execute('''SELECT v.*,s.identity_json FROM candle_versions v
                     JOIN candle_series s USING(series_id) WHERE v.id>? ORDER BY v.id LIMIT ?''',
                     (cursor,batch_size))
@@ -265,10 +281,16 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
                         raise ValueError('LOCAL_EOD_BATCH_BYTE_BUDGET')
                     rows.append(row)
                 clocks={}
+                publication_cut = stamp(at)
                 for row in rows:
+                    # Provenance belongs to this immutable HOT version, not
+                    # to every receipt available by the later EOD publication.
+                    # A still-dirty late native sample may precede the copy
+                    # but postdate the version it will eventually supersede.
+                    revision_cut = min(stamp(row['known_at']), publication_cut)
                     clocks[row['id']]=tuple(read.execute('''SELECT MIN(event_at),MAX(event_at),MIN(received_at),MAX(received_at)
                         FROM candle_samples WHERE series_id=? AND event_at>=? AND event_at<?
-                        AND received_at<=?''',(row['series_id'],row['bar_start'],row['bar_end'],stamp(at))).fetchone())
+                        AND received_at<=?''',(row['series_id'],row['bar_start'],row['bar_end'],revision_cut)).fetchone())
                 more=bool(read.execute('SELECT 1 FROM candle_versions WHERE id>? LIMIT 1',
                                       (rows[-1]['id'] if rows else cursor,)).fetchone())
                 if time.monotonic()>deadline:

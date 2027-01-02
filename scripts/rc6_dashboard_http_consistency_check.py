@@ -69,8 +69,14 @@ def main() -> int:
         print("DASHBOARD_TRUTH_JSON=INVALID")
         return 3
 
+    if not isinstance(truth, dict):
+        print("DASHBOARD_TRUTH_JSON=INVALID")
+        return 3
     failures = []
-    if int(truth.get("real_orders_sent") or 0) != 0:
+    count = truth.get("real_orders_sent")
+    if type(count) is not int or count < 0:
+        failures.append("REAL_ORDERS_LOCAL_COUNTER_UNVERIFIED_OR_INVALID")
+    elif count != 0:
         failures.append("REAL_ORDERS_NONZERO")
     for path in EXPECTED_ROUTES:
         status, html = fetch(path)
@@ -85,7 +91,9 @@ def main() -> int:
     print("EXECUTION=" + str(truth.get("execution")))
     print("SESSION=" + str(truth.get("session_state")))
     print("PROCESS=" + str(truth.get("process_state")))
-    print("REAL_ORDERS_SENT=" + str(truth.get("real_orders_sent")))
+    print("REAL_ORDERS_SENT=" + str(count))
+    print("COUNTER_SCOPE=LOCAL_DASHBOARD_HTTP_ONLY")
+    print("RUNTIME_ATTESTATION=NO_VERIFICADO")
     print("ROUTES_CHECKED=" + str(len(EXPECTED_ROUTES)))
     if failures:
         for item in failures:

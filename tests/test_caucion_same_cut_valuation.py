@@ -39,8 +39,11 @@ def test_locked_mark_projects_once_and_matches_independent_cash_and_valuation(bo
 
     def counted(connection, rows, *, as_of=None):
         assert connection.in_transaction
-        calls.append((len(rows), as_of))
-        return original(connection, rows, as_of=as_of)
+        # The projection accepts an iterable (possibly a lazy SQLite cursor).
+        # Count the validated projection without consuming the input early.
+        projected = original(connection, rows, as_of=as_of)
+        calls.append((len(projected), as_of))
+        return projected
 
     monkeypatch.setattr(caucions, 'paper_caucion_economic_projection', counted)
     marks = book.mark_equity({}, as_of=cut)

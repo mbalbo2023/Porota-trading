@@ -87,6 +87,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: infrastructure
     timeout-minutes: 80
+    permissions:
+      contents: read
+      actions: read
     env:
       EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     outputs:
@@ -126,6 +129,28 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12.16'
+
+      - name: Acquire exact authenticated historical product source evidence
+        shell: bash
+        timeout-minutes: 5
+        env:
+          RC6_A14_PRIOR_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(sha256sum scripts/rc6_a14_prior_acquisition.py | cut -d' ' -f1)" = "5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4"
+          python -I -S scripts/rc6_a14_prior_acquisition.py product
+
+      - name: Acquire exact supplemental provisioner archive only
+        shell: bash
+        timeout-minutes: 5
+        env:
+          RC6_A14_SUPPLEMENT_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(sha256sum scripts/rc6_a14_provisioner_acquisition.py | cut -d' ' -f1)" = "58a329ace6e042d443b852d848c52f3398985fa1ba1424d63ac45a0997d12ea7"
+          python -I -S scripts/rc6_a14_provisioner_acquisition.py
 
       - name: Execute exact source product quorum in isolated hosted runner
         if: steps.scope.outputs.scope == 'APPLICATION'
@@ -237,6 +262,11 @@ jobs:
           }
           copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"
           repo="$scratch/repo"
+          # Copy only the already authenticated sanitized projection before dropping privileges.
+          install -m 0600 "$RUNNER_TEMP/rc6-a14-prior-product.json" "$scratch/a14-prior-product.json"
+          rm -- "$RUNNER_TEMP/rc6-a14-prior-product.json"
+          install -m 0600 "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json" "$scratch/a14-provisioner-supplement.json"
+          rm -- "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json"
           # Root must never execute the candidate. Transfer only this fresh,
           # validated private scratch (never the original checkout).
           sudo chown -hR -P "$uid:$gid" -- "$scratch"
@@ -295,14 +325,17 @@ jobs:
           sudo chmod -R a-w,a+rX "$overlay"
           include="$(launch offline "$vpy" -c 'import sysconfig;print(sysconfig.get_path("include"))')"
           launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so
-          launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree"
+          launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree" --a14-prior-evidence "$scratch/a14-prior-product.json"
           echo 'PRODUCT_SOURCE_TESTS=EXECUTED|image=NOT_BUILT|artifact=NOT_CREATED|native_FCI=NOT_EXECUTED|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
 
   control-source:
     name: Independent current and historical control regression
     runs-on: ubuntu-latest
     needs: infrastructure
-    timeout-minutes: 10
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     env:
       EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     outputs:
@@ -349,6 +382,17 @@ jobs:
           cache: pip
           cache-dependency-path: .github/requirements-control-ci.txt
 
+      - name: Acquire exact authenticated historical control source evidence
+        shell: bash
+        timeout-minutes: 5
+        env:
+          RC6_A14_PRIOR_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(sha256sum scripts/rc6_a14_prior_acquisition.py | cut -d' ' -f1)" = "5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4"
+          python -I -S scripts/rc6_a14_prior_acquisition.py control
+
       - name: Validate pinned control-plane dependencies
         run: python -m scripts.rc6_main_ci_scope validate-control-deps
 
@@ -366,6 +410,7 @@ jobs:
       - name: Run discovered control-plane tests
         env:
           RC6_CONTROL_HISTORICAL_ROOT: ${{ github.workspace }}/tmp/rc6-control-history
+          RC6_A14_PRIOR_EVIDENCE: ${{ runner.temp }}/rc6-a14-prior-control.json
         run: python -m scripts.rc6_main_ci_scope test-control
 
       - name: Record scope of this result
@@ -575,10 +620,916 @@ jobs:
           overwrite: false
         continue-on-error: true
 
+  ancestor-boundary-v3-selector:
+    name: V3 exact immutable V2 and current selector witness (source only)
+    needs: infrastructure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    outputs:
+      source_sha: ${{ steps.witness.outputs.source_sha }}
+      source_tree: ${{ steps.witness.outputs.source_tree }}
+      witness_sha256: ${{ steps.witness.outputs.witness_sha256 }}
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+      artifact_digest: ${{ steps.archive.outputs.artifact-digest }}
+    steps:
+    - name: Checkout exact .rc6-v3-current-control
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
+        path: .rc6-v3-current-control
+        fetch-depth: 1
+        persist-credentials: false
+    - name: Checkout exact .rc6-v3-immutable-v2
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: 22937d5d15ad3b5c02784cc2e286f34785234cf1
+        path: .rc6-v3-immutable-v2
+        fetch-depth: 1
+        persist-credentials: false
+    - name: Select reviewed Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      timeout-minutes: 3
+      with:
+        python-version: 3.12.16
+    - name: Install pinned control dependencies
+      working-directory: .rc6-v3-current-control
+      shell: bash
+      timeout-minutes: 4
+      run: 'set -Eeuo pipefail
+  
+        python3 -B -m scripts.rc6_main_ci_scope validate-control-deps
+  
+        python3 -m pip install --disable-pip-version-check -r .github/requirements-control-ci.txt
+  
+        '
+    - name: Run both exact source fixture partitions
+      working-directory: .rc6-v3-current-control
+      shell: bash
+      timeout-minutes: 20
+      id: witness
+      run: 'set -Eeuo pipefail
+  
+        python3 -B -m scripts.rc6_ancestor_boundary_ci_selector_v3
+  
+        '
+    - name: Preserve sanitized non-authorizing selector witness
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      timeout-minutes: 3
+      id: archive
+      with:
+        name: rc6-ancestor-boundary-v3-ci-witness-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/rc6-ancestor-boundary-v3-ci-witness.json
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: false
+
+  ancestor-boundary-v3-product-route-diagnostic:
+    name: Observe V3 legacy product routes only (HOLD)
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 && github.event.pull_request.head.sha == 'c5d37e95ca89a77c6171a21d4e50ea40492c9647' }}
+    runs-on: ubuntu-24.04
+    needs: infrastructure
+    timeout-minutes: 80
+    env:
+      EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+    - name: Checkout exact candidate source
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Identify exact application source scope
+      id: scope
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+        test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        echo "source_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+        if test -f requirements.txt && test -f entrypoint.py; then
+          echo "scope=APPLICATION" >> "$GITHUB_OUTPUT"
+        elif test ! -e requirements.txt && test ! -e entrypoint.py; then
+          echo "scope=CONTROL_PLANE_ONLY" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::Partial application source"
+          exit 1
+        fi
+    - name: Setup locked source regression Python
+      if: steps.scope.outputs.scope == 'APPLICATION'
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: 3.12.16
+    - name: Observe exact legacy product collection/failures in isolated hosted runner (HOLD)
+      if: steps.scope.outputs.scope == 'APPLICATION'
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        umask 077
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+        test "$(python -c 'import platform; print(platform.python_version())')" = 3.12.16
+        repo="$(pwd -P)"
+        sha="$(git rev-parse HEAD)"
+        tree="$(git rev-parse 'HEAD^{tree}')"
+        test "$sha" = "$EXPECTED_CANDIDATE_SHA"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        # Source-only product tests require exact replay objects, not all refs.
+        custody_pins=(dd22a1b0761cc4f231813edb6b502d1dd21bb8de 5116bd6a51f06c34d5d238bc8ab5fae019e026ee 22937d5d15ad3b5c02784cc2e286f34785234cf1)
+        case "$(git remote get-url origin)" in
+          https://github.com/mbalbo2023/Porota-trading|https://github.com/mbalbo2023/Porota-trading.git) ;;
+          *) exit 2 ;;
+        esac
+        if timeout --kill-after=15s 180s git fetch --no-tags --depth=1 -- origin "${custody_pins[@]}"; then
+          :
+        else
+          rc=$?
+          printf '::error::SOURCE_GIT_CUSTODY_FETCH_FAILED|exit=%s\n' "$rc"
+          exit "$rc"
+        fi
+        for pin in "${custody_pins[@]}"; do
+          test "$(git cat-file -t "$pin")" = commit
+          git update-ref "refs/rc6-custody/$pin" "$pin"
+        done
+        test "$(git rev-parse HEAD)" = "$sha"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        # Match the production UID/GID contract on actual test files, not the
+        # hosted runner account (whose numeric identity is not contractual).
+        uid=1000; gid=1000
+        scratch="$(mktemp -d /var/tmp/r6.XXXXXX)"
+        [[ "$scratch" =~ ^/var/tmp/r6\.[A-Za-z0-9]{6}$ ]]
+        test "$(realpath -e -- "$scratch")" = "$scratch"
+        scratch_identity="$(stat -c '%d:%i' -- "$scratch")"
+        overlay=/run/rc6-archive-sdk
+        overlay_created=false
+        cleanup() {
+          rc=$?
+          trap - EXIT
+          if "$overlay_created"; then
+            sudo rm -rf --one-file-system -- "$overlay" || rc=1
+          fi
+          if [[ "$scratch" =~ ^/var/tmp/r6\.[A-Za-z0-9]{6}$ ]] && ! test -L "$scratch" &&
+             test "$(sudo stat -c '%d:%i' -- "$scratch")" = "$scratch_identity"; then
+            sudo rm -rf --one-file-system -- "$scratch" || rc=1
+          else
+            rc=1
+          fi
+          exit "$rc"
+        }
+        trap cleanup EXIT
+        test "$(findmnt -n -o FSTYPE -T "$scratch")" = ext4
+        test "$(df -PB1 "$scratch" | awk 'END {print $4}')" -ge 4697620480
+        mkdir -m 700 "$scratch/home" "$scratch/home/cache" "$scratch/home/config" "$scratch/home/runtime"
+        # Re-create tracked bytes and local Git objects without copying the
+        # original checkout's ignored files, config, remotes or hardlinks.
+        # All Git commands here execute as the original non-root runner.
+        copy_candidate() {
+          local original="$1" target="$2" expected_sha="$3" expected_tree="$4" links actual pin
+          shift 4
+          local -A seen_pins=()
+          test ! -e "$target"
+          test ! -L "$target"
+          local -a git_clean=(/usr/bin/env -i PATH=/usr/bin:/bin
+            HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+            /usr/bin/git -c core.hooksPath=/dev/null)
+          "${git_clean[@]}" clone --local --no-hardlinks --no-checkout --no-tags --template= --no-recurse-submodules -- "$original" "$target"
+          # A shallow clone may omit disconnected commits despite --local.
+          for pin in "$@"; do
+            [[ "$pin" =~ ^[a-f0-9]{40}$ ]] || return 2
+            test -z "${seen_pins[$pin]:-}" || return 2
+            seen_pins[$pin]=1
+            test "$("${git_clean[@]}" -C "$original" cat-file -t "$pin")" = commit || return 2
+            timeout --kill-after=5s 45s "${git_clean[@]}" -C "$target" fetch --no-tags --depth=1 -- "$original" "$pin" || return 2
+            "${git_clean[@]}" -C "$target" update-ref "refs/rc6-custody/$pin" "$pin" || return 2
+            test "$("${git_clean[@]}" -C "$target" rev-parse "refs/rc6-custody/$pin")" = "$pin" || return 2
+            test "$("${git_clean[@]}" -C "$target" cat-file -t "$pin")" = commit || return 2
+          done
+          "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"
+          "${git_clean[@]}" -C "$target" remote remove origin
+          actual="$("${git_clean[@]}" -C "$target" rev-parse HEAD)"
+          test "$actual" = "$expected_sha"
+          actual="$("${git_clean[@]}" -C "$target" rev-parse 'HEAD^{tree}')"
+          test "$actual" = "$expected_tree"
+          actual="$("${git_clean[@]}" -C "$target" status --porcelain --untracked-files=all)"
+          test -z "$actual"
+          actual="$("${git_clean[@]}" -C "$target" remote)"
+          test -z "$actual"
+          # Only key names: never disclose the values of Git settings.
+          actual="$("${git_clean[@]}" -C "$target" config --local --name-only --list)"
+          if grep -Eiq '^(http\.|credential\.|url\.|core\.sshcommand$)' <<< "$actual"; then
+            return 1
+          fi
+          test -d "$target/.git"
+          test ! -L "$target/.git"
+          for name in alternates http-alternates; do
+            test ! -e "$target/.git/objects/info/$name"
+            test ! -L "$target/.git/objects/info/$name"
+          done
+          links="$(find -P "$target" -type f -links +1 -print -quit)"
+          test -z "$links"
+        }
+        copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"
+        copy_candidate "$repo" "$scratch/legacy" 22937d5d15ad3b5c02784cc2e286f34785234cf1 6b988a4ec59850754cb53e2b0df0d9aa0f50de2c "${custody_pins[@]}"
+        repo="$scratch/repo"
+        # Root must never execute the candidate. Transfer only this fresh,
+        # validated private scratch (never the original checkout).
+        sudo chown -hR -P "$uid:$gid" -- "$scratch"
+        py="$(command -v python)"
+        pybin="$(dirname "$py")"
+        # Root is used only to configure a transient runner namespace and
+        # drop privileges before invoking candidate Python/compilers.
+        launch() {
+          mode="$1"; shift
+          envargs=(HOME="$scratch/home" PATH="$pybin:/usr/bin:/bin"
+            RUNNER_TEMP="$scratch" TMPDIR="$scratch"
+            GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=mbalbo2023/Porota-trading
+            PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHASHSEED=0 TZ=UTC
+            LC_ALL=C.UTF-8 LANG=C.UTF-8
+            OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+            XDG_CACHE_HOME="$scratch/home/cache" XDG_CONFIG_HOME="$scratch/home/config"
+            XDG_RUNTIME_DIR="$scratch/home/runtime" MPLCONFIGDIR="$scratch/home/cache"
+            POROTA_MODE=PRODUCTION_PAPER POROTA_EXECUTION_MODE=SIMULATION)
+          drop=(/usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs
+            --bounding-set=-all --inh-caps=-all --ambient-caps=-all
+            /usr/bin/env -i --chdir="$repo" "${envargs[@]}")
+          if test "$mode" = offline; then
+            sudo unshare --net --fork /bin/bash -ceu 'ip link set lo up; exec "$@"' bash "${drop[@]}" "$@"
+          elif test "$mode" = download; then
+            sudo "${drop[@]}" "$@"
+          else
+            return 2
+          fi
+        }
+        actual_uid="$(launch offline /usr/bin/id -u)"
+        actual_gid="$(launch offline /usr/bin/id -g)"
+        test "$actual_uid" = 1000
+        test "$actual_gid" = 1000
+        printf 'SOURCE_PRODUCT_EXECUTION_IDENTITY|uid=%s|gid=%s\n' "$actual_uid" "$actual_gid"
+        # Only manifest-pinned input downloads may use the network.
+        launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile runtime --root "$scratch/runtime"
+        launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile archive --root "$scratch/archive"
+        launch offline "$py" -B scripts/porota_dependency_wheelhouse.py build --profile runtime --root "$scratch/runtime"
+        launch offline "$py" -B scripts/porota_dependency_wheelhouse.py build --profile archive --root "$scratch/archive"
+        launch offline "$py" -m venv "$scratch/venv"
+        vpy="$scratch/venv/bin/python"
+        launch offline "$vpy" -m pip uninstall --yes wheel setuptools
+        launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --no-cache-dir -r "$scratch/runtime/hashed.lock" -c requirements.lock.txt
+        launch offline "$vpy" -m pip check
+        launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile runtime
+        # Canonical archival overlay is unique to this disposable runner.
+        test ! -e "$overlay"
+        test ! -L "$overlay"
+        sudo install -d -m 0755 -o "$uid" -g "$gid" "$overlay"
+        overlay_created=true
+        launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --target "$overlay" -r "$scratch/archive/hashed.lock"
+        launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile archive --overlay "$overlay"
+        overlay_links="$(sudo find -P "$overlay" -type l -print -quit)"
+        test -z "$overlay_links"
+        sudo chown -hR -P root:root -- "$overlay"
+        sudo chmod -R a-w,a+rX "$overlay"
+        include="$(launch offline "$vpy" -c 'import sysconfig;print(sysconfig.get_path("include"))')"
+        launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so
+        repo="$scratch/legacy"
+        launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so
+        repo="$scratch/repo"
+        diagnostic="$RUNNER_TEMP/v3-route-product.json"
+        test ! -e "$diagnostic"; test ! -L "$diagnostic"
+        launch offline "$vpy" -B -m scripts.rc6_ancestor_boundary_route_diagnostic_v3 --profile product --immutable "$scratch/legacy" --source "$sha" --tree "$tree" --workflow-sha "$GITHUB_WORKFLOW_SHA" --event "$GITHUB_EVENT_NAME" --job "$GITHUB_JOB" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" > "$diagnostic"
+        test -s "$diagnostic"; test "$(stat -c %a "$diagnostic")" = 600
+        echo 'V3_PRODUCT_ROUTE_DIAGNOSTIC=OBSERVATION_ONLY|selector=HOLD|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
+    - name: Preserve sanitized route diagnostic (HOLD)
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      timeout-minutes: 3
+      with:
+        name: rc6-v3-route-product-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/v3-route-product.json
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: false
+    permissions:
+      contents: read
+  ancestor-boundary-v3-control-route-diagnostic:
+    name: Observe V3 legacy control routes only (HOLD)
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 && github.event.pull_request.head.sha == 'c5d37e95ca89a77c6171a21d4e50ea40492c9647' }}
+    runs-on: ubuntu-latest
+    needs: infrastructure
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+    - name: Checkout exact .rc6-v3-route-current
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
+        path: .rc6-v3-route-current
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Checkout exact .rc6-v3-route-v2
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: 22937d5d15ad3b5c02784cc2e286f34785234cf1
+        path: .rc6-v3-route-v2
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Checkout exact .rc6-v3-route-history
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: 5116bd6a51f06c34d5d238bc8ab5fae019e026ee
+        path: .rc6-v3-route-history
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Setup control-plane Python 3.11
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.11'
+        cache: pip
+        cache-dependency-path: .rc6-v3-route-current/.github/requirements-control-ci.txt
+    - name: Validate pinned control-plane dependencies
+      run: python -m scripts.rc6_main_ci_scope validate-control-deps
+      working-directory: .rc6-v3-route-current
+    - name: Install pinned control-plane test dependencies
+      run: python -m pip install --disable-pip-version-check -r .github/requirements-control-ci.txt
+      working-directory: .rc6-v3-route-current
+    - name: Compile control-plane code
+      run: python -m compileall -q scripts
+      working-directory: .rc6-v3-route-current
+    - name: Observe exact legacy control collection/failures (HOLD)
+      shell: bash
+      working-directory: .rc6-v3-route-current
+      timeout-minutes: 25
+      run: |
+        set -Eeuo pipefail
+        umask 077
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+        sha="$(git rev-parse HEAD)"; tree="$(git rev-parse 'HEAD^{tree}')"
+        test "$sha" = "$EXPECTED_CANDIDATE_SHA"
+        diagnostic="$RUNNER_TEMP/v3-route-control.json"
+        test ! -e "$diagnostic"; test ! -L "$diagnostic"
+        python -B -m scripts.rc6_ancestor_boundary_route_diagnostic_v3 --profile control --immutable "$GITHUB_WORKSPACE/.rc6-v3-route-v2" --historical-main "$GITHUB_WORKSPACE/.rc6-v3-route-history" --source "$sha" --tree "$tree" --workflow-sha "$GITHUB_WORKFLOW_SHA" --event "$GITHUB_EVENT_NAME" --job "$GITHUB_JOB" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" > "$diagnostic"
+        test -s "$diagnostic"; test "$(stat -c %a "$diagnostic")" = 600
+        echo 'V3_CONTROL_ROUTE_DIAGNOSTIC=OBSERVATION_ONLY|selector=HOLD|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
+    - name: Preserve sanitized route diagnostic (HOLD)
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      timeout-minutes: 3
+      with:
+        name: rc6-v3-route-control-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/v3-route-control.json
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: false
+
+  ancestor-boundary-v3-prior-route-receipt:
+    name: Authenticate prior exact V3 route diagnostics (HOLD)
+    needs: infrastructure
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+    - name: Checkout exact .rc6-v3-receipt-source
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: c5d37e95ca89a77c6171a21d4e50ea40492c9647
+        path: .rc6-v3-receipt-source
+        fetch-depth: 1
+        persist-credentials: false
+    - name: Checkout exact .rc6-v3-receipt-immutable
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: 22937d5d15ad3b5c02784cc2e286f34785234cf1
+        path: .rc6-v3-receipt-immutable
+        fetch-depth: 1
+        persist-credentials: false
+    - name: Checkout exact .rc6-v3-receipt-reviewed
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: 1ca0ae8a455fa8938b80c01925ec9571579da05f
+        path: .rc6-v3-receipt-reviewed
+        fetch-depth: 1
+        persist-credentials: false
+    - name: Select reviewed Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      timeout-minutes: 3
+      with:
+        python-version: 3.12.16
+    - name: Install exact prior control lock
+      shell: bash
+      working-directory: .rc6-v3-receipt-source
+      timeout-minutes: 4
+      run: |
+        set -Eeuo pipefail
+        python3 -B -m scripts.rc6_main_ci_scope validate-control-deps
+        python3 -m pip install --disable-pip-version-check -r .github/requirements-control-ci.txt
+    - name: Authenticate prior immutable run and diagnostic artifacts (HOLD)
+      shell: bash
+      working-directory: .rc6-v3-receipt-source
+      timeout-minutes: 10
+      env:
+        RC6_PRIOR_DIAGNOSTIC_TOKEN: ${{ github.token }}
+      run: |
+        set -Eeuo pipefail
+        umask 077
+        python3 -B - <<'RC6_PRIOR_RECEIPT_PY'
+        PRIOR={'repository': 'mbalbo2023/Porota-trading', 'repository_id': 1338680554, 'workflow': '.github/workflows/ci.yml', 'candidate_sha': 'c5d37e95ca89a77c6171a21d4e50ea40492c9647', 'candidate_tree': 'bd48333d2618fd89fe9316ec39a5503ac6bbf6f8', 'workflow_sha': 'fbccf04212b2ec89a21c0956197b1a412fdc8150', 'event': 'pull_request', 'head_branch': 'rc6/323-integracion-unica-fix-forward-20261231', 'pull_number': 1499, 'run_id': 52982247380, 'run_attempt': 1}
+        ARTIFACTS={'product': {'job_id': 164044125165, 'artifact_id': 18337406244, 'size': 176761, 'archive_sha256': '27e255b5677e659c05bec03f255d3aecc47b605a0c2c9accaff67bc63bd513ac', 'member_sha256': '1a41c776d5b57ca5f32d3f03dbddaea9436adf87e79383438ff5506579d5d655'}, 'control': {'job_id': 164044125233, 'artifact_id': 18335859433, 'size': 132038, 'archive_sha256': 'e2ac7f772130fa7294d250e82a6bc9e3055c6ae211cc84d869ec6a62ecc720d9', 'member_sha256': '367c20098fba4c2798439c183167014ea09e37e19cf0606aa60c6ddb409ffba9'}, 'selector': {'job_id': 164044125174, 'artifact_id': 18336843553, 'size': 14561, 'archive_sha256': '03ae62a20e67eeef1080c11f4914c6d37c74ddba997e094151bbb7ba305ed1f5', 'member_sha256': 'db18ed94386ab133581f9dbe1b63deb48438073fc1a0878905469a62c00acc95'}}
+        WORKFLOW_ID=339026861
+        IMMUTABLE='.rc6-v3-receipt-immutable'
+        SOURCE='.rc6-v3-receipt-source'
+        FILE='rc6-v3-prior-route-receipt.json'
+        TOKEN='RC6_PRIOR_DIAGNOSTIC_TOKEN'
+        JOB='ancestor-boundary-v3-prior-route-receipt'
+        REVIEWED='.rc6-v3-receipt-reviewed'
+        REVIEWED_SHA='1ca0ae8a455fa8938b80c01925ec9571579da05f'
+        REVIEWED_TREE='2d5f0ee9f4af5cd180ef2b785b48f87aa86a0ab8'
+        REVIEWED_MODULE='scripts/rc6_ancestor_boundary_diagnostic_receipt_v3.py'
+        REVIEWED_MODULE_SHA256='1b853a2eca01adfd6e8dd2afa617bef116140a4f2e135cd55a0ecd4f8ecee015'
+        PRIOR_BASE_SHA='22937d5d15ad3b5c02784cc2e286f34785234cf1'
+        PRIOR_PULL_ID=6162143013
+
+        import hashlib,json,os,sys,stat,types
+        from pathlib import Path
+        _INITIAL_TOKEN=os.environ.pop(TOKEN,"") if __name__=="__main__" else ""
+        from scripts import rc6_ancestor_boundary_ci_selector_v3 as selector
+        from scripts import rc6_ancestor_boundary_catalog_custody_v3 as catalog
+        from scripts import rc6_ancestor_boundary_diagnostic_receipt_v3 as diagnostic
+        from scripts import rc6_ancestor_boundary_ci_witness_receipt_v3 as witness
+        from scripts import rc6_workflow_authority_guard as guard
+        from scripts import rc6_r163_trusted_postrun_byte_audit as rest
+        from scripts import rc6_ancestor_boundary_contract_v3 as actor
+
+        def need(ok):
+            if not ok:raise ValueError("PRIOR_RECEIPT_UNVERIFIED")
+
+        class ReviewedHold(ValueError):
+            REASONS=frozenset({"CHECKOUT_IDENTITY","SOURCE_READ","SOURCE_DIGEST","RAW_DIGEST",
+                               "NAMESPACE","MODULE_EXEC","MODULE_ORIGIN","MODULE_CONTRACT"})
+            def __init__(self,reason):
+                self.reason=reason if reason in self.REASONS else "UNEXPECTED"
+                super().__init__("PRIOR_REVIEWED_UNVERIFIED")
+
+        def reviewed_check(reason,action):
+            try:
+                return action()
+            except Exception:
+                raise ReviewedHold(reason) from None
+
+        def reviewed_bytes(root):
+            reviewed_check("CHECKOUT_IDENTITY",lambda:need(selector.checkout_identity(root)==(REVIEWED_SHA,REVIEWED_TREE)))
+            raw=reviewed_check("SOURCE_READ",lambda:catalog._source_bytes(root,REVIEWED_MODULE,frozenset({REVIEWED_MODULE})))
+            reviewed_check("SOURCE_DIGEST",lambda:need(hashlib.sha256(raw).hexdigest()==REVIEWED_MODULE_SHA256))
+            return raw
+
+        def reviewed_module(raw,current):
+            reviewed_check("RAW_DIGEST",lambda:need(type(raw) is bytes and hashlib.sha256(raw).hexdigest()==REVIEWED_MODULE_SHA256))
+            # Duplicate occurrences of the same canonical historical directory do
+            # not add an import source; any foreign or empty namespace still blocks.
+            root=current/"scripts"
+            import scripts
+            reviewed_check("NAMESPACE",lambda:need({Path(x).resolve(strict=True) for x in scripts.__path__}=={root}))
+            module=types.ModuleType("_rc6_reviewed_prior_receipt")
+            module.__file__=REVIEWED_MODULE
+            reviewed_check("MODULE_EXEC",lambda:exec(compile(raw,REVIEWED_MODULE,"exec"),module.__dict__))
+            reviewed_check("MODULE_ORIGIN",lambda:need(module.selector is selector and module.catalog is catalog and module.transport is witness and module.rest is rest
+                 and all(Path(x.__file__).resolve(strict=True).is_relative_to(root) for x in
+                         (module.selector,module.catalog,module.transport,module.rest,module.quorum,module.routes,module.producer,module.jobs_contract))))
+            reviewed_check("MODULE_CONTRACT",lambda:need(module.PRIOR_BASE_SHA==PRIOR_BASE_SHA and module.PRIOR_PULL_ID==PRIOR_PULL_ID
+                 and module.FALSE==diagnostic.FALSE))
+            return module
+
+        def event_bytes():
+            runner=selector._exact_dir(os.environ["RUNNER_TEMP"])
+            relative="_github_workflow/event.json"
+            need(Path(os.environ["GITHUB_EVENT_PATH"])==runner/relative)
+            # Runner-owned descriptor-safe input, not a file in any source checkout.
+            target=runner/relative
+            st=target.lstat()
+            need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+                 and stat.S_IMODE(st.st_mode)&0o022==0)
+            raw=catalog._source_bytes(runner,relative,frozenset({relative}))
+            # Tie the independently checked owner/mode to the bounded descriptor
+            # read across this observation. This is not a continuous filesystem fence;
+            # only the trusted hosted runner executes here, no candidate code.
+            need(catalog._stamp(st)==catalog._stamp(target.lstat()))
+            return raw
+
+        def verify_role_pins(result,event_pair):
+            need(type(event_pair) is tuple and len(event_pair)==2 and all(selector.sha(v) for v in event_pair))
+            binding=result.get("prior_pull_binding")
+            need(type(binding) is dict and set(binding)=={"kind","pull_id","pull_number","historical_base_sha","event_head_sha","event_base_sha"}
+                 and binding["kind"] in ("HISTORICAL_PAIR","RUNNER_EVENT_PAIR")
+                 and witness.fields(binding,{"pull_id":PRIOR_PULL_ID,"pull_number":PRIOR["pull_number"],"historical_base_sha":PRIOR_BASE_SHA,
+                                             "event_head_sha":event_pair[0],"event_base_sha":event_pair[1]}))
+            need(result["state"]=="OFFICIAL_DIAGNOSTIC_EVIDENCE_MATCH_ONLY"
+                 and result["remote_authentication"]=="PINNED_GITHUB_READONLY_REST_TRANSPORT"
+                 and result["run_conclusion"]=="failure" and result["run_id"]==PRIOR["run_id"]
+                 and result["run_attempt"]==1 and result["candidate_sha"]==PRIOR["candidate_sha"]
+                 and result["candidate_tree"]==PRIOR["candidate_tree"] and result["workflow_sha"]==PRIOR["workflow_sha"]
+                 and all(result[k] is False for k in diagnostic.FALSE)
+                 and set(result["roles"])=={"product","control"})
+            for role,observed in result["roles"].items():
+                pinned=ARTIFACTS[role]
+                need(all(observed[k]==pinned[k] for k in ("job_id","artifact_id","archive_sha256","member_sha256"))
+                     and all(observed[k] is False for k in diagnostic.FALSE)
+                     and observed["same_full_node_set"] and not observed["current_missing_declarations"]
+                     and not observed["immutable_missing_declarations"] and not observed["immutable_failed_or_skipped"])
+            return result
+
+        def selector_observation(client,manifest,verification,sources):
+            # The ordinary selector admission verifier requires a green aggregate.
+            # For a RED prior run, inspect its already-green selector only as
+            # observation; never call the release/selector admission path.
+            root="/actions/runs/"+str(PRIOR["run_id"]);attempt=root+"/attempts/1"
+            records={}
+            def observe(path):
+                v=witness.record(client,path);records[path]=v;return v
+            workflow=observe("/actions/workflows/ci.yml")
+            need(witness.fields(workflow,{"id":WORKFLOW_ID,"state":"active","path":selector.WORKFLOW,"name":witness.WORKFLOW_NAME}))
+            run,first=observe(root),observe(attempt)
+            conclusion,run_window=diagnostic.verify_run(run,PRIOR,WORKFLOW_ID)
+            first_conclusion,window=diagnostic.verify_run(first,PRIOR,WORKFLOW_ID)
+            need(conclusion==first_conclusion=="failure" and run_window[0]<=window[0]<window[1]<=run_window[1])
+            jobs=witness.listing(observe(attempt+"/jobs?per_page=100"),"jobs")
+            expected_name=selector.workflow_job()["name"]
+            selected=[j for j in jobs if j.get("name")==expected_name]
+            need(len(selected)==1);job=selected[0]
+            status,job_window=diagnostic.verify_job(job,PRIOR,window,diagnostic=True)
+            fixed=ARTIFACTS["selector"];need(job["id"]==fixed["job_id"])
+            steps=job.get("steps");wanted=[s["name"] for s in selector.workflow_job()["steps"]]
+            need(type(steps) is list and len(steps)<=64 and all(type(s) is dict for s in steps))
+            matched=[s for s in steps if s.get("name") in wanted]
+            need([s["name"] for s in matched]==wanted and all(witness.fields(s,{"status":"completed","conclusion":"success"}) for s in matched))
+            upload=matched[-1];last=job_window[0]
+            for step in matched:
+                start,finish=witness.timestamp(step["started_at"]),witness.timestamp(step["completed_at"])
+                need(last<=start<=finish<=job_window[1]);last=finish
+            listing=observe(root+"/artifacts?per_page=100")
+            rows=witness.listing(listing,"artifacts")
+            need({r["id"] for r in rows}=={p["artifact_id"] for p in ARTIFACTS.values()})
+            for fixed_role in ARTIFACTS.values():
+                row=[r for r in rows if r["id"]==fixed_role["artifact_id"]][0]
+                need(row["size_in_bytes"]==fixed_role["size"] and row["digest"]=="sha256:"+fixed_role["archive_sha256"])
+            name="rc6-ancestor-boundary-v3-ci-witness-"+str(PRIOR["run_id"])+"-1"
+            listed=rest._select_attempt_artifact(listing,name)
+            need(listed["id"]==fixed["artifact_id"])
+            detail=observe("/actions/artifacts/"+str(listed["id"]))
+            aid,digest,size=rest._artifact_identity(listing,detail,name=name,sha=PRIOR["candidate_sha"],run_id=PRIOR["run_id"],attempt_window=window)
+            need((aid,digest,size)==(fixed["artifact_id"],fixed["archive_sha256"],fixed["size"])
+                 and witness.fields(detail.get("workflow_run"),{"repository_id":PRIOR["repository_id"],"head_repository_id":PRIOR["repository_id"]}))
+            created,updated=witness.timestamp(detail["created_at"]),witness.timestamp(detail["updated_at"])
+            need(job_window[0]<created<=updated<=job_window[1]
+                 and witness.timestamp(upload["started_at"])<=created<=updated<=witness.timestamp(upload["completed_at"]))
+            data=client.get_zip(aid);need(len(data)==size and hashlib.sha256(data).hexdigest()==digest)
+            payload,value=witness.artifact_member(data)
+            need(hashlib.sha256(payload).hexdigest()==fixed["member_sha256"])
+            observed=selector.verify_witness(value,expected={**PRIOR,"job":selector.JOB},manifest=manifest,verification=verification,sources=sources)
+            need(all(observed[k] is False for k in selector.FALSE_FIELDS))
+            for path,before in records.items():need(witness.record(client,path)==before)
+            return {**observed,"artifact_id":aid,"job_id":job["id"],"archive_sha256":digest,"member_sha256":fixed["member_sha256"],
+                    "historical_count":value["historical"]["executed"],"current_count":value["current"]["executed"],
+                    "state":"OFFICIAL_PRIOR_SELECTOR_OBSERVATION_ONLY"}
+
+        def main():
+            global _INITIAL_TOKEN
+            stage="CONTEXT"
+            try:
+                token=_INITIAL_TOKEN or os.environ.pop(TOKEN,"")
+                _INITIAL_TOKEN=""
+                need(token and not any(os.environ.get(k) for k in selector.HOST_ALIASES+("GH_TOKEN","GITHUB_TOKEN"))
+                     and os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+                     and os.environ.get("GITHUB_REPOSITORY")==PRIOR["repository"] and os.environ.get("GITHUB_EVENT_NAME")=="pull_request"
+                     and os.environ.get("GITHUB_REPOSITORY_ID")==str(PRIOR["repository_id"])
+                     and os.environ.get("GITHUB_JOB")==JOB and os.environ.get("GITHUB_HEAD_REF")==PRIOR["head_branch"]
+                     and os.environ.get("GITHUB_BASE_REF")=="main" and os.environ.get("GITHUB_REF")=="refs/pull/1499/merge"
+                     and os.environ.get("GITHUB_RUN_ATTEMPT")=="1" and os.environ.get("GITHUB_RUN_ID","").isascii()
+                     and os.environ.get("GITHUB_RUN_ID","").isdigit() and int(os.environ["GITHUB_RUN_ID"])>0
+                     and int(os.environ["GITHUB_RUN_ID"])!=PRIOR["run_id"])
+                stage="EXACT_CHECKOUTS"
+                workspace=selector._exact_dir(os.environ["GITHUB_WORKSPACE"])
+                current=selector._exact_dir(Path.cwd());old=selector._exact_dir(workspace/IMMUTABLE)
+                reviewed=selector._exact_dir(workspace/REVIEWED)
+                need(current==workspace/SOURCE and len({current,old,reviewed})==3
+                     and selector.checkout_identity(current)==(PRIOR["candidate_sha"],PRIOR["candidate_tree"])
+                     and selector.checkout_identity(old)==(actor.BASE_SOURCE,actor.BASE_TREE)
+                     and selector.checkout_identity(reviewed)==(REVIEWED_SHA,REVIEWED_TREE))
+                stage="SOURCE_CUSTODY"
+                manifest=json.loads((current/"ops/policy/retired-workflows.json").read_bytes())
+                verification=guard._ancestor_boundary_v3_validation(managed=True)
+                receipt=guard.verify(current);need(receipt.get("ancestor_boundary_v3_source_custody") is True
+                    and receipt.get("automatic_go") is False and receipt.get("release_admission") is False)
+                _,_,_,previous=catalog.validate_row(manifest,**verification)
+                pins=catalog.legacy_fixture_pins(previous)
+                sources={"current":selector.read_partition_sources(current,pins),"immutable":selector.read_partition_sources(old,pins)}
+                need(sources["current"]==sources["immutable"])
+                policy={"scope_raw":(current/".github/control-ci-scopes.json").read_bytes(),
+                    "plan_raw":(current/"ops/policy/rc6-dual-suite-plan-v1.json").read_bytes(),
+                    "sdk_raw":(current/"ops/policy/sdk-archive-tests.json").read_bytes()}
+                workflow_raw=(current/selector.WORKFLOW).read_bytes()
+                stage="REVIEWED_VERIFIER_PIN"
+                raw=reviewed_bytes(reviewed);verified=reviewed_module(raw,current)
+                stage="RUNNER_EVENT_CUSTODY"
+                event_raw=event_bytes();event=rest.load_unique_json(event_raw)
+                event_pair=verified.live_pull_pair(event,PRIOR)
+                stage="PRIOR_DIAGNOSTIC_REST"
+                result=verify_role_pins(verified.verify_official_readonly(token,expected=PRIOR,manifest=manifest,
+                    verification=verification,sources=sources,policy=policy,workflow_raw=workflow_raw,prior_live_event=event),event_pair)
+                stage="PRIOR_SELECTOR_REST"
+                partition=selector.exact_partition_pins(manifest,verification=verification)
+                selector_sources={"current":selector.read_partition_sources(current,partition["current"]),
+                                  "historical":selector.read_partition_sources(old,partition["historical"])}
+                client=rest.GitHubReadOnlyREST(token)
+                selection=selector_observation(client,manifest,verification,selector_sources)
+                del token,client
+                stage="FINAL_CUSTODY"
+                need(selector.checkout_identity(current)==(PRIOR["candidate_sha"],PRIOR["candidate_tree"])
+                     and selector.checkout_identity(old)==(actor.BASE_SOURCE,actor.BASE_TREE)
+                     and reviewed_bytes(reviewed)==raw and event_bytes()==event_raw
+                     and guard.verify(current)==receipt)
+                verdict={"schema":"rc6.v3-prior-official-receipt-observation.v1",
+                    "state":"OFFICIAL_PRIOR_DIAGNOSTICS_OBSERVATION_ONLY","prior":PRIOR,
+                    "observation_run_id":int(os.environ["GITHUB_RUN_ID"]),"observation_attempt":1,
+                    "reviewed_verifier":{"source":REVIEWED_SHA,"tree":REVIEWED_TREE,"module_sha256":REVIEWED_MODULE_SHA256},
+                    "diagnostics":result,"selector":selection,"runtime":"NO_VERIFICADO",**diagnostic.FALSE}
+                output=selector.canonical(verdict)+b"\n";need(0<len(output)<=2*1024*1024)
+                target=selector._exact_dir(os.environ["RUNNER_TEMP"])/FILE
+                fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC|os.O_NOFOLLOW,0o600)
+                with os.fdopen(fd,"wb") as stream:stream.write(output)
+                need(stat.S_IMODE(target.stat().st_mode)==0o600)
+                print("V3_PRIOR_OFFICIAL_RECEIPT=OBSERVATION_ONLY|automatic_go=NO|runtime=NO_VERIFICADO")
+            except ReviewedHold as exc:
+                print("V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage="+stage+"|reason="+exc.reason,file=sys.stderr)
+                return 2
+            except Exception:
+                print("V3_PRIOR_OFFICIAL_RECEIPT=HOLD|stage="+stage,file=sys.stderr)
+                return 2
+            return 0
+
+        if __name__=="__main__":raise SystemExit(main())
+
+        RC6_PRIOR_RECEIPT_PY
+    - name: Preserve prior authenticated diagnostic observation (HOLD)
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      timeout-minutes: 3
+      with:
+        name: rc6-v3-prior-official-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/rc6-v3-prior-route-receipt.json
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: false
+
+  a14-provisioner-history:
+    name: Observe supplemental provisioner history only (HOLD)
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 && github.event.pull_request.head.sha == '897f0ca063ce0384973bc192510256cbe8e65ada' }}
+    runs-on: ubuntu-24.04
+    needs: infrastructure
+    timeout-minutes: 80
+    env:
+      EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+    - name: Checkout exact candidate source
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Identify exact application source scope
+      id: scope
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+        test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        echo "source_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+        if test -f requirements.txt && test -f entrypoint.py; then
+          echo "scope=APPLICATION" >> "$GITHUB_OUTPUT"
+        elif test ! -e requirements.txt && test ! -e entrypoint.py; then
+          echo "scope=CONTROL_PLANE_ONLY" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::Partial application source"
+          exit 1
+        fi
+    - name: Setup locked source regression Python
+      if: steps.scope.outputs.scope == 'APPLICATION'
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: 3.12.16
+    - name: Execute exact immutable provisioner phase observation
+      if: steps.scope.outputs.scope == 'APPLICATION'
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        umask 077
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+        test "$(python -c 'import platform; print(platform.python_version())')" = 3.12.16
+        repo="$(pwd -P)"
+        sha="$(git rev-parse HEAD)"
+        tree="$(git rev-parse 'HEAD^{tree}')"
+        test "$sha" = "$EXPECTED_CANDIDATE_SHA"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        # Source-only product tests require exact replay objects, not all refs.
+        custody_pins=(dd22a1b0761cc4f231813edb6b502d1dd21bb8de 5116bd6a51f06c34d5d238bc8ab5fae019e026ee 22937d5d15ad3b5c02784cc2e286f34785234cf1)
+        case "$(git remote get-url origin)" in
+          https://github.com/mbalbo2023/Porota-trading|https://github.com/mbalbo2023/Porota-trading.git) ;;
+          *) exit 2 ;;
+        esac
+        if timeout --kill-after=15s 180s git fetch --no-tags --depth=1 -- origin "${custody_pins[@]}"; then
+          :
+        else
+          rc=$?
+          printf '::error::SOURCE_GIT_CUSTODY_FETCH_FAILED|exit=%s\n' "$rc"
+          exit "$rc"
+        fi
+        for pin in "${custody_pins[@]}"; do
+          test "$(git cat-file -t "$pin")" = commit
+          git update-ref "refs/rc6-custody/$pin" "$pin"
+        done
+        test "$(git rev-parse HEAD)" = "$sha"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        # Match the production UID/GID contract on actual test files, not the
+        # hosted runner account (whose numeric identity is not contractual).
+        uid=1000; gid=1000
+        scratch="$(mktemp -d /var/tmp/r6.XXXXXX)"
+        [[ "$scratch" =~ ^/var/tmp/r6\.[A-Za-z0-9]{6}$ ]]
+        test "$(realpath -e -- "$scratch")" = "$scratch"
+        scratch_identity="$(stat -c '%d:%i' -- "$scratch")"
+        overlay=/run/rc6-archive-sdk
+        overlay_created=false
+        cleanup() {
+          rc=$?
+          trap - EXIT
+          if "$overlay_created"; then
+            sudo rm -rf --one-file-system -- "$overlay" || rc=1
+          fi
+          if [[ "$scratch" =~ ^/var/tmp/r6\.[A-Za-z0-9]{6}$ ]] && ! test -L "$scratch" &&
+             test "$(sudo stat -c '%d:%i' -- "$scratch")" = "$scratch_identity"; then
+            sudo rm -rf --one-file-system -- "$scratch" || rc=1
+          else
+            rc=1
+          fi
+          exit "$rc"
+        }
+        trap cleanup EXIT
+        test "$(findmnt -n -o FSTYPE -T "$scratch")" = ext4
+        test "$(df -PB1 "$scratch" | awk 'END {print $4}')" -ge 4697620480
+        mkdir -m 700 "$scratch/home" "$scratch/home/cache" "$scratch/home/config" "$scratch/home/runtime"
+        # Re-create tracked bytes and local Git objects without copying the
+        # original checkout's ignored files, config, remotes or hardlinks.
+        # All Git commands here execute as the original non-root runner.
+        copy_candidate() {
+          local original="$1" target="$2" expected_sha="$3" expected_tree="$4" links actual pin
+          shift 4
+          local -A seen_pins=()
+          test ! -e "$target"
+          test ! -L "$target"
+          local -a git_clean=(/usr/bin/env -i PATH=/usr/bin:/bin
+            HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+            /usr/bin/git -c core.hooksPath=/dev/null)
+          "${git_clean[@]}" clone --local --no-hardlinks --no-checkout --no-tags --template= --no-recurse-submodules -- "$original" "$target"
+          # A shallow clone may omit disconnected commits despite --local.
+          for pin in "$@"; do
+            [[ "$pin" =~ ^[a-f0-9]{40}$ ]] || return 2
+            test -z "${seen_pins[$pin]:-}" || return 2
+            seen_pins[$pin]=1
+            test "$("${git_clean[@]}" -C "$original" cat-file -t "$pin")" = commit || return 2
+            timeout --kill-after=5s 45s "${git_clean[@]}" -C "$target" fetch --no-tags --depth=1 -- "$original" "$pin" || return 2
+            "${git_clean[@]}" -C "$target" update-ref "refs/rc6-custody/$pin" "$pin" || return 2
+            test "$("${git_clean[@]}" -C "$target" rev-parse "refs/rc6-custody/$pin")" = "$pin" || return 2
+            test "$("${git_clean[@]}" -C "$target" cat-file -t "$pin")" = commit || return 2
+          done
+          "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"
+          "${git_clean[@]}" -C "$target" remote remove origin
+          actual="$("${git_clean[@]}" -C "$target" rev-parse HEAD)"
+          test "$actual" = "$expected_sha"
+          actual="$("${git_clean[@]}" -C "$target" rev-parse 'HEAD^{tree}')"
+          test "$actual" = "$expected_tree"
+          actual="$("${git_clean[@]}" -C "$target" status --porcelain --untracked-files=all)"
+          test -z "$actual"
+          actual="$("${git_clean[@]}" -C "$target" remote)"
+          test -z "$actual"
+          # Only key names: never disclose the values of Git settings.
+          actual="$("${git_clean[@]}" -C "$target" config --local --name-only --list)"
+          if grep -Eiq '^(http\.|credential\.|url\.|core\.sshcommand$)' <<< "$actual"; then
+            return 1
+          fi
+          test -d "$target/.git"
+          test ! -L "$target/.git"
+          for name in alternates http-alternates; do
+            test ! -e "$target/.git/objects/info/$name"
+            test ! -L "$target/.git/objects/info/$name"
+          done
+          links="$(find -P "$target" -type f -links +1 -print -quit)"
+          test -z "$links"
+        }
+        copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"
+        copy_candidate "$repo" "$scratch/legacy" 22937d5d15ad3b5c02784cc2e286f34785234cf1 6b988a4ec59850754cb53e2b0df0d9aa0f50de2c "${custody_pins[@]}"
+        repo="$scratch/repo"
+        # Root must never execute the candidate. Transfer only this fresh,
+        # validated private scratch (never the original checkout).
+        sudo chown -hR -P "$uid:$gid" -- "$scratch"
+        py="$(command -v python)"
+        pybin="$(dirname "$py")"
+        # Root is used only to configure a transient runner namespace and
+        # drop privileges before invoking candidate Python/compilers.
+        launch() {
+          mode="$1"; shift
+          envargs=(HOME="$scratch/home" PATH="$pybin:/usr/bin:/bin"
+            RUNNER_TEMP="$scratch" TMPDIR="$scratch"
+            GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=mbalbo2023/Porota-trading
+            PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHASHSEED=0 TZ=UTC
+            LC_ALL=C.UTF-8 LANG=C.UTF-8
+            OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+            XDG_CACHE_HOME="$scratch/home/cache" XDG_CONFIG_HOME="$scratch/home/config"
+            XDG_RUNTIME_DIR="$scratch/home/runtime" MPLCONFIGDIR="$scratch/home/cache"
+            POROTA_MODE=PRODUCTION_PAPER POROTA_EXECUTION_MODE=SIMULATION)
+          drop=(/usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs
+            --bounding-set=-all --inh-caps=-all --ambient-caps=-all
+            /usr/bin/env -i --chdir="$repo" "${envargs[@]}")
+          if test "$mode" = offline; then
+            sudo unshare --net --fork /bin/bash -ceu 'ip link set lo up; exec "$@"' bash "${drop[@]}" "$@"
+          elif test "$mode" = download; then
+            sudo "${drop[@]}" "$@"
+          else
+            return 2
+          fi
+        }
+        actual_uid="$(launch offline /usr/bin/id -u)"
+        actual_gid="$(launch offline /usr/bin/id -g)"
+        test "$actual_uid" = 1000
+        test "$actual_gid" = 1000
+        printf 'SOURCE_PRODUCT_EXECUTION_IDENTITY|uid=%s|gid=%s\n' "$actual_uid" "$actual_gid"
+        # Only manifest-pinned input downloads may use the network.
+        launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile runtime --root "$scratch/runtime"
+        launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile archive --root "$scratch/archive"
+        launch offline "$py" -B scripts/porota_dependency_wheelhouse.py build --profile runtime --root "$scratch/runtime"
+        launch offline "$py" -B scripts/porota_dependency_wheelhouse.py build --profile archive --root "$scratch/archive"
+        launch offline "$py" -m venv "$scratch/venv"
+        vpy="$scratch/venv/bin/python"
+        launch offline "$vpy" -m pip uninstall --yes wheel setuptools
+        launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --no-cache-dir -r "$scratch/runtime/hashed.lock" -c requirements.lock.txt
+        launch offline "$vpy" -m pip check
+        launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile runtime
+        # Canonical archival overlay is unique to this disposable runner.
+        test ! -e "$overlay"
+        test ! -L "$overlay"
+        sudo install -d -m 0755 -o "$uid" -g "$gid" "$overlay"
+        overlay_created=true
+        launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --target "$overlay" -r "$scratch/archive/hashed.lock"
+        launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile archive --overlay "$overlay"
+        overlay_links="$(sudo find -P "$overlay" -type l -print -quit)"
+        test -z "$overlay_links"
+        sudo chown -hR -P root:root -- "$overlay"
+        sudo chmod -R a-w,a+rX "$overlay"
+        include="$(launch offline "$vpy" -c 'import sysconfig;print(sysconfig.get_path("include"))')"
+        launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so
+        # Unlike the old diagnostic, the historic checkout must stay byte-clean.
+        test -z "$(launch offline /usr/bin/git -C "$scratch/legacy" status --porcelain --untracked-files=all)"
+        test "$(launch offline /usr/bin/sha256sum "$repo/scripts/rc6_a14_provisioner_supplement.py" | cut -d' ' -f1)" = "067e50c0738607bbd96b4a2ef9c03a5b40af1b460a22947bcb37d5ad0dd983c7"
+        test "$(launch offline /usr/bin/sha256sum "$repo/scripts/rc6_a14_phase_capture_plugin.py" | cut -d' ' -f1)" = "2ac11af9c30b1fc269d9fe874193647e64fff02bdad1f2bfa178fc1680ffbbf2"
+        diagnostic="$RUNNER_TEMP/rc6-a14-provisioner-supplement.json"
+        test ! -e "$diagnostic"; test ! -L "$diagnostic"
+        launch offline "$vpy" -B -m scripts.rc6_a14_provisioner_supplement --source "$sha" --tree "$tree" --workflow-sha "$GITHUB_WORKFLOW_SHA" --event "$GITHUB_EVENT_NAME" --job "$GITHUB_JOB" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" > "$diagnostic"
+        test -s "$diagnostic"; test "$(stat -c %a "$diagnostic")" = 600
+        echo 'A14_PROVISIONER_SUPPLEMENT=OBSERVATION_ONLY|selector=HOLD|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
+    - name: Preserve supplemental provisioner observation (HOLD)
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      timeout-minutes: 3
+      with:
+        name: rc6-a14-provisioner-supplement-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/rc6-a14-provisioner-supplement.json
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: false
+    permissions:
+      contents: read
   application:
     name: Repository tests / application when present
     runs-on: ubuntu-latest
-    needs: [infrastructure, product-source, control-source]
+    needs: [infrastructure, product-source, control-source, ancestor-boundary-v3-selector]
     if: ${{ always() }}
     timeout-minutes: 5
     steps:
@@ -594,6 +1545,12 @@ jobs:
           CONTROL_SHA: ${{ needs['control-source'].outputs.source_sha }}
           PRODUCT_TREE: ${{ needs['product-source'].outputs.source_tree }}
           CONTROL_TREE: ${{ needs['control-source'].outputs.source_tree }}
+          V3_SELECTOR_RESULT: ${{ needs['ancestor-boundary-v3-selector'].result }}
+          V3_SELECTOR_SHA: ${{ needs['ancestor-boundary-v3-selector'].outputs.source_sha }}
+          V3_SELECTOR_TREE: ${{ needs['ancestor-boundary-v3-selector'].outputs.source_tree }}
+          V3_SELECTOR_WITNESS_SHA256: ${{ needs['ancestor-boundary-v3-selector'].outputs.witness_sha256 }}
+          V3_SELECTOR_ARTIFACT_ID: ${{ needs['ancestor-boundary-v3-selector'].outputs.artifact_id }}
+          V3_SELECTOR_ARTIFACT_DIGEST: ${{ needs['ancestor-boundary-v3-selector'].outputs.artifact_digest }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -607,4 +1564,10 @@ jobs:
           test "$PRODUCT_SHA" = "$EXPECTED_SHA"
           test "$CONTROL_SHA" = "$EXPECTED_SHA"
           test "$CONTROL_TREE" = "$PRODUCT_TREE"
+          test "$V3_SELECTOR_RESULT" = success
+          test "$V3_SELECTOR_SHA" = "$EXPECTED_SHA"
+          test "$V3_SELECTOR_TREE" = "$PRODUCT_TREE"
+          [[ "$V3_SELECTOR_WITNESS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$V3_SELECTOR_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$V3_SELECTOR_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           echo 'SOURCE_REGRESSION_QUORUM=GREEN|release=NO_VERIFICADO|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"

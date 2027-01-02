@@ -14,14 +14,17 @@ import zlib
 from co_market_sessions_hf6 import byma_paper_spot_open, TZ
 from rc6_dynamic_universe.common import digest, stamp
 
-DIRECTORY = "paper-operational-selection"
-FILENAME = "operational-selection.json.gz"
-SCHEMA = "rc6.paper-operational-selection.v1"
-REPORT_SCHEMA = "rc6.paper-operational-selection.report.v1"
-PUBLISHER = "PAPER_OPERATIONAL_SELECTOR"
+import rc6_paper_selection_contract as _contract
+
+# Retain the reader's existing names; publication coordinates the schema.
+DIRECTORY = _contract.DIRECTORY
+FILENAME = _contract.FILE
+SCHEMA = _contract.SCHEMA
+REPORT_SCHEMA = _contract.REPORT_SCHEMA
+PUBLISHER = _contract.PUBLISHER
 STATE = "PAPER_OPERATIONAL_SELECTION"
-from rc6_paper_selection_contract import CAPACITY_READY as CAPACITY_STATUS
-_MAX_BYTES = 4 * 1024**2
+CAPACITY_STATUS = _contract.CAPACITY_READY
+_MAX_BYTES = _contract.PAYLOAD_LIMIT
 _SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 _SHA64 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -88,18 +91,10 @@ def paper_selection_source_identity(database, connection):
 
 def report_authority(report):
     """Structural source authority; never validate a market signal or entry."""
-    return (isinstance(report, dict) and report.get("schema") == REPORT_SCHEMA
-            and report.get("mode") == "PRODUCTION_PAPER"
+    return (isinstance(report, dict)
             and isinstance(report.get("source_identity"), str)
             and _SHA64.fullmatch(report["source_identity"]) is not None
-            and report.get("selection_authority") == "OBSERVATION_PRIORITY_ONLY"
-            and report.get("entry_authority") is False
-            and report.get("source_database_effect") == "READ_ONLY"
-            and report.get("factual_execution") == "NOT_CALLED"
-            and report.get("real_routes") == "NOT_CALLED"
-            and type(report.get("real_orders_sent")) is int and report["real_orders_sent"] == 0
-            and type(report.get("provider_requests")) is int and report["provider_requests"] == 0
-            and report.get("production_limits_modified") is False)
+            and _contract.publication_safety(report))
 
 
 def read_paper_operational_selection(root, *, as_of, expected_source_identity=None, include_schedule=False):
@@ -136,7 +131,7 @@ def read_paper_operational_selection(root, *, as_of, expected_source_identity=No
         if cut > now:
             return unavailable("PAPER_SELECTION_FUTURE_CLOCK")
         observed = {"last_attempt_at": report["as_of"], "last_success_at": report["as_of"]}
-        if report.get("status") != "PAPER_SELECTION_OBSERVED":
+        if report.get("status") != _contract.READY:
             return unavailable("PAPER_SELECTION_PLAN_UNAVAILABLE", last_attempt_at=report["as_of"])
         if (report.get("phase") != "OPEN" or not byma_paper_spot_open(now)
                 or not byma_paper_spot_open(cut)

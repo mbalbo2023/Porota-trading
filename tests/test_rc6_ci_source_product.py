@@ -187,7 +187,17 @@ def test_actual_ci_env_i_cpython_locale_does_not_inject_an_unlisted_key():
 def _actual_source_workflow():
     from scripts import rc6_workflow_authority_guard as workflow_guard
     repo = Path(__file__).resolve().parents[1]
-    doc = workflow_guard._yaml(repo / ".github/workflows/ci.yml")
+    source = repo / ".github/workflows/ci.yml"
+    doc = workflow_guard._yaml(source)
+    # Canonical product job is byte/semantic-preserved beneath the exact
+    # additive V3 workflow contract. Authenticate both views before testing
+    # the predecessor-specific compact-role guard; no arbitrary job removal.
+    from scripts import rc6_ancestor_boundary_ci_workflow_contract_v3 as contract
+    if workflow_guard.ANCESTOR_BOUNDARY_V3_CUSTODY_REVISION_SHA256 is not None:
+        previous=contract.project_previous_ci_bytes(source.read_bytes())
+        prior=workflow_guard._ancestor_boundary_v3_yaml_bytes(previous)
+        contract.verify_ci_extension(prior,doc)
+        doc=prior
     return doc, doc["jobs"]["product-source"]["steps"][3]["run"]
 
 
@@ -310,15 +320,37 @@ def _native_source_diagnostic():
     return repo, tree, error, base
 
 
+def _unit_a14_certificate(repo, directory):
+    # Private copies of exact sanitized official observations for a mocked
+    # child only. Neither committed test fixture substitutes for the hosted
+    # authenticating acquisition; production reads only its private output.
+    from scripts import rc6_a14_prior_acquisition as acquisition
+    from scripts import rc6_a14_provisioner_supplement as provisioner
+    path = directory/"unit-a14-prior.json"
+    path.write_bytes((repo/acquisition.CERT).read_bytes())
+    raw=(repo/"tests/fixtures/rc6_a14_provisioner_official_member_18441744004.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest()==provisioner.OFFICIAL["member_sha256"]
+    member=directory/provisioner.ACQUIRED_MEMBER_NAME
+    member.write_bytes(raw)
+    member.chmod(0o600)
+    return path
+
+
 def test_source_cli_and_wrapper_preserve_static_typed_red_without_raw_output(tmp_path, monkeypatch, capsys):
     import json
     repo, tree, error, base = _native_source_diagnostic()
+    certificate = _unit_a14_certificate(repo,tmp_path.parent)
     monkeypatch.setattr(guard.dual, "source_engineering_retired", lambda _: [])
     def red(*args, **kwargs):
         raise error
     monkeypatch.setattr(guard.parallel, "run", red)
     argv = ["--source-engineering", "--source-sha", SHA, "--source-tree-sha", tree,
             "--repo", str(repo), "--shards", "16", "--output-junit", str(tmp_path / "unused.xml")]
+    # Missing history remains fail-closed, even in the absence of real child.
+    assert guard.parallel.main(argv) == 2
+    missing = capsys.readouterr()
+    assert "SHARD_PYTEST_NONZERO" not in missing.err
+    argv += ["--a14-prior-evidence",str(certificate)]
     assert guard.parallel.main(argv) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -333,7 +365,7 @@ def test_source_cli_and_wrapper_preserve_static_typed_red_without_raw_output(tmp
     monkeypatch.setattr(guard, "quiet", lambda *args, **kwargs: SimpleNamespace(
         returncode=2, stdout="", stderr=captured.err))
     with pytest.raises(guard.SourceProductRed, match="SOURCE_PRODUCT_RUNNER_RED"):
-        guard.run(repo, SHA, tree)
+        guard.run(repo, SHA, tree,a14_archive=certificate)
     wrapper = capsys.readouterr()
     assert wrapper.out == ""
     assert guard.parallel.parse_source_red_diagnostic(wrapper.err, repo, SHA, tree) == value
@@ -356,6 +388,7 @@ def test_source_cli_and_wrapper_preserve_static_typed_red_without_raw_output(tmp
 def test_malformed_child_diagnostics_rejected_not_echoed(tmp_path, monkeypatch, capsys, mutation):
     import json
     repo, tree, error, _ = _native_source_diagnostic()
+    certificate = _unit_a14_certificate(repo,tmp_path.parent)
     value = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
     mutation(value)
     stderr = guard.parallel.SOURCE_RED_PREFIX + json.dumps(value)
@@ -363,7 +396,7 @@ def test_malformed_child_diagnostics_rejected_not_echoed(tmp_path, monkeypatch, 
     monkeypatch.setattr(guard, "quiet", lambda *args, **kwargs: SimpleNamespace(
         returncode=2, stdout="", stderr=stderr))
     with pytest.raises(guard.SourceProductRed, match="SOURCE_PRODUCT_RUNNER_RED"):
-        guard.run(repo, SHA, tree)
+        guard.run(repo, SHA, tree,a14_archive=certificate)
     assert capsys.readouterr().err == ""
     assert list(tmp_path.iterdir()) == []
 

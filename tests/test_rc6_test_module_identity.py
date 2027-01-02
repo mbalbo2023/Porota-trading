@@ -44,9 +44,12 @@ for name in sys.argv[1:]:
     runpy.run_path(name)
 root = Path.cwd()
 for name in ("rc6_source_retention_dryrun", "rc6_retention_batch_dryrun"):
-    assert Path(importlib.import_module(name).__file__).resolve() == root / (name + ".py")
-    assert Path(importlib.import_module("scripts." + name).__file__).resolve() == root / "scripts" / (name + ".py")
-assert str(root / "scripts") not in sys.path
+    if not (Path(importlib.import_module(name).__file__).resolve() == root / (name + ".py")):
+        raise AssertionError('RC6_CHILD_CHECK_FAILED: Path(importlib.import_module(name).__file__).resolve() == root / (name + ".py")')
+    if not (Path(importlib.import_module("scripts." + name).__file__).resolve() == root / "scripts" / (name + ".py")):
+        raise AssertionError('RC6_CHILD_CHECK_FAILED: Path(importlib.import_module("scripts." + name).__file__).resolve() == root / "scripts" / (name + ".py")')
+if not (str(root / "scripts") not in sys.path):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: str(root / "scripts") not in sys.path')
 """
     subprocess.run([sys.executable, "-B", "-c", script, *files], cwd=ROOT,
                    check=True, timeout=60)
@@ -58,14 +61,20 @@ import importlib
 from pathlib import Path
 import sys
 root = Path.cwd()
-assert str(root / "scripts") not in sys.path
+if not (str(root / "scripts") not in sys.path):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: str(root / "scripts") not in sys.path')
 watchdog = importlib.import_module("scripts.rc6_schedule_watchdog")
 calendar = importlib.import_module("scripts.rc6_market_watch_calendar")
-assert watchdog.observation_day is calendar.observation_day
-assert Path(calendar.__file__).resolve() == root / "scripts/rc6_market_watch_calendar.py"
-assert "rc6_market_watch_calendar" not in sys.modules
-assert "rc6_a669_ppi_day_slot_guard" not in sys.modules
-assert str(root / "scripts") not in sys.path
+if not (watchdog.observation_day is calendar.observation_day):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: watchdog.observation_day is calendar.observation_day')
+if not (Path(calendar.__file__).resolve() == root / "scripts/rc6_market_watch_calendar.py"):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: Path(calendar.__file__).resolve() == root / "scripts/rc6_market_watch_calendar.py"')
+if not ("rc6_market_watch_calendar" not in sys.modules):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: "rc6_market_watch_calendar" not in sys.modules')
+if not ("rc6_a669_ppi_day_slot_guard" not in sys.modules):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: "rc6_a669_ppi_day_slot_guard" not in sys.modules')
+if not (str(root / "scripts") not in sys.path):
+    raise AssertionError('RC6_CHILD_CHECK_FAILED: str(root / "scripts") not in sys.path')
 """
     subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT,
                    check=True, timeout=60)

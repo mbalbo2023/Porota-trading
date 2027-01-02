@@ -79,7 +79,9 @@ for name in ('rc6_trader_dashboard.projection','rc6_trader_dashboard.history',
         # expensive product catalog or opening a DB just to test a leaf.
         module = ROOT/"rc6_trader_dashboard/projection.py"
         tree = ast.parse(module.read_bytes())
-        names = {"UNKNOWN","TZ","JSON_LIMIT","decimal_amount","utc_clock","json_object","age","freshness"}
+        # The causal mark helper is also an exact leaf alias, not a second implementation.
+        names = {"UNKNOWN","TZ","JSON_LIMIT","decimal_amount","utc_clock","json_object","age","freshness",
+                 "mark_freshness"}
         nodes = [node for node in tree.body if isinstance(node, ast.ImportFrom)
                  and node.level == 1 and node.module == "primitives"]
         self.assertEqual(len(nodes), 1)

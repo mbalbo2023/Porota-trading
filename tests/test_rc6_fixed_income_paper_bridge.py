@@ -166,3 +166,56 @@ def test_receipt_unknown_at_cut_and_missing_settlement_proof_fail_closed(tmp_pat
             as_of="2026-10-27T14:40:00+00:00")
     with pytest.raises(ValueError, match="FIXED_INCOME_SETTLEMENT_PROOF_REQUIRED"):
         reconcile_closed_paper_store(store.path, seed, [coupon(source_kind="IOL_SCHEDULE")], as_of=AS_OF)
+
+
+@pytest.mark.parametrize("extra", [1, 10000])
+def test_invalid_closed_lot_fill_cardinality_has_bounded_materialization(tmp_path, monkeypatch, extra):
+    store, seed = position(tmp_path)
+    with sqlite3.connect(store.path) as db:
+        db.executemany("""INSERT INTO paper_fills
+          (paper_id,source,side,filled_at,quantity,price,costs,slippage)
+          VALUES(?,?,?,?,?,?,?,?)""",
+          [("PAPER-AL30", "PRODUCTION_PAPER", "SELL_SIMULATED", CLOSED,
+           "1", "105", "0.64", "0")] * extra)
+        assert db.execute("SELECT count(*) FROM paper_fills WHERE paper_id=?",
+                          (seed.paper_id,)).fetchone()[0] == extra + 2
+
+    # Count real SQLite row materializations, not the spelling of the query.
+    # The fourth row is never needed to distinguish invalid from valid cardinality.
+    actual_connect = sqlite3.connect
+    rows = []
+    progress = []
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            cursor = super().execute(sql, parameters)
+            if "FROM paper_fills" in sql:
+                def observed_row(cur, row):
+                    rows.append(1)
+                    return sqlite3.Row(cur, row)
+                cursor.row_factory = observed_row
+            return cursor
+
+    def observed_connect(*args, **kwargs):
+        con = actual_connect(*args, **kwargs, factory=ObservedConnection)
+        con.set_progress_handler(lambda: progress.append(1) or 0, 100)
+        return con
+
+    monkeypatch.setattr(sqlite3, "connect", observed_connect)
+    with pytest.raises(ValueError, match="FIXED_INCOME_ONE_BUY_ONE_SELL_REQUIRED"):
+        reconcile_closed_paper_store(store.path, seed, [coupon()], as_of=AS_OF)
+    assert len(rows) == 3
+    # Generous fixture-specific upper bound on VM work; not a wall-clock SLA.
+    assert len(progress) < 100
+
+
+def test_closed_lot_buy_sell_fill_order_is_not_authority(tmp_path):
+    store, seed = position(tmp_path)
+    before = reconcile_closed_paper_store(store.path, seed, [coupon()], as_of=AS_OF)
+    # IDs are physical append order; timestamps and the simulated side establish
+    # the economic pair. Swapping row IDs must not change reconciliation.
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE paper_fills SET id=3 WHERE id=1")
+        db.execute("UPDATE paper_fills SET id=1 WHERE id=2")
+        db.execute("UPDATE paper_fills SET id=2 WHERE id=3")
+    after = reconcile_closed_paper_store(store.path, seed, [coupon()], as_of=AS_OF)
+    assert before == after

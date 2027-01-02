@@ -12,6 +12,8 @@ READY_PAPER signal by itself.
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -77,8 +79,25 @@ class HistoryAttempt:
             raise ValueError("valid_rows + rejected_rows excede provider_rows")
 
 
+@contextmanager
+def _store_connection(store):
+    resource = store.connect()
+    if (isinstance(resource, sqlite3.Connection)
+            and type(resource).__exit__ is sqlite3.Connection.__exit__):
+        # A raw SQLite transaction context (also inherited by non-owning
+        # subclasses) commits/rolls back but leaves the handle open.
+        with closing(resource), resource as connection:
+            yield connection
+    else:
+        # A store-managed context may borrow an existing connection or own
+        # and close it itself. Enter it to obtain the actual DB connection;
+        # never close the wrapper or override its explicit lifetime contract.
+        with resource as connection:
+            yield connection
+
+
 def init_schema(store) -> None:
-    with store.connect() as c:
+    with _store_connection(store) as c:
         c.executescript(DDL)
 
 
@@ -93,7 +112,7 @@ def body_hash(payload: Any) -> str:
 def append_attempt(store, attempt: HistoryAttempt) -> int:
     """Append one immutable attempt record and return its generated id."""
     metadata=_canonical(attempt.metadata or {})
-    with store.connect() as c:
+    with _store_connection(store) as c:
         cur=c.execute("""INSERT INTO history_attempt_ledger_v2(
           symbol,instrument_type,settlement,source,requested_from,requested_to,
           attempted_at,completed_at,provider_rows,valid_rows,rejected_rows,state,
@@ -130,12 +149,14 @@ def migrate_legacy_latest(store, *, source="PPI_HISTORY", migrated_at=None) -> i
     migrated_at=migrated_at or datetime.now(timezone.utc).isoformat()
     init_schema(store)
     inserted=0
-    with store.connect() as c:
+    with _store_connection(store) as c:
+        # Serialize the duplicate probe and seed insert against other writers.
+        c.execute("BEGIN IMMEDIATE")
         exists=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='production_history_attempts'").fetchone()
         if not exists:
             return 0
         rows=c.execute("""SELECT symbol,instrument_type,settlement,attempted_at,
-          state,valid_rows,detail FROM production_history_attempts""").fetchall()
+          state,valid_rows,detail FROM production_history_attempts""")
         for row in rows:
             duplicate=c.execute("""SELECT 1 FROM history_attempt_ledger_v2
               WHERE symbol=? AND instrument_type=? AND settlement=?

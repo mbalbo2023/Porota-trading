@@ -175,10 +175,19 @@ def _lkg_section_state(prior, section, has_value, now):
 
 def _atomic(path:Path,value:dict):
     path.parent.mkdir(parents=True,exist_ok=True)
-    with NamedTemporaryFile("w",encoding="utf-8",dir=path.parent,prefix=".iol-family-",suffix=".tmp",delete=False) as h:
-        json.dump(value,h,ensure_ascii=False,sort_keys=True,separators=(",",":"))
-        h.write("\n");h.flush();os.fsync(h.fileno());tmp=Path(h.name)
-    os.chmod(tmp,0o644);os.replace(tmp,path)
+    tmp = None
+    try:
+        with NamedTemporaryFile("w",encoding="utf-8",dir=path.parent,prefix=".iol-family-",suffix=".tmp",delete=False) as h:
+            tmp = Path(h.name)
+            json.dump(value,h,ensure_ascii=False,sort_keys=True,separators=(",",":"))
+            h.write("\n");h.flush();os.fsync(h.fileno())
+        os.chmod(tmp,0o644);os.replace(tmp,path)
+        tmp = None
+    finally:
+        # Only the file created by this publication; never prune a sibling
+        # or discard the last successfully published snapshot.
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 def _load(path:Path):
     try:
@@ -188,17 +197,19 @@ def _load(path:Path):
 def _catalog(db:str):
     try:
         status_slots = ",".join("?" for _ in REFERENCE_READ_STATES)
-        c=sqlite3.connect(f"file:{db}?mode=ro",uri=True,timeout=5);c.row_factory=sqlite3.Row
-        c.execute("PRAGMA query_only=ON")
-        columns={str(r[1]) for r in c.execute("PRAGMA table_info(financial_instrument_catalog)")}
-        description="description" if "description" in columns else "'' AS description"
-        rows=[dict(r) for r in c.execute(f"""SELECT ticker,instrument_type,market,currency,settlement,status,{description}
-          FROM financial_instrument_catalog
-          WHERE upper(COALESCE(status,'')) IN ({status_slots})
-             OR (upper(instrument_type)='OPCIONES' AND upper(status)='PAUSED_EXPLICIT')
-          ORDER BY instrument_type,ticker""", REFERENCE_READ_STATES)]
-        c.close();return rows
-    except sqlite3.Error:return []
+        uri = Path(db).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as c:
+            c.row_factory=sqlite3.Row
+            c.execute("PRAGMA query_only=ON")
+            c.execute("BEGIN")
+            columns={str(r[1]) for r in c.execute("PRAGMA table_info(financial_instrument_catalog)")}
+            description="description" if "description" in columns else "'' AS description"
+            return [dict(r) for r in c.execute(f"""SELECT ticker,instrument_type,market,currency,settlement,status,{description}
+              FROM financial_instrument_catalog
+              WHERE upper(COALESCE(status,'')) IN ({status_slots})
+                 OR (upper(instrument_type)='OPCIONES' AND upper(status)='PAUSED_EXPLICIT')
+              ORDER BY instrument_type,ticker""", REFERENCE_READ_STATES)]
+    except (OSError, sqlite3.Error):return []
 
 
 def _fund_catalog(db):
@@ -227,10 +238,22 @@ def _fund_catalog(db):
         return []
 
 
+def _rotation_state(prior):
+    saved = prior.get("rotation")
+    return dict(saved) if isinstance(saved, dict) else {}
+
+
+def _rotation_index(state, key, size):
+    # These are bounded query cursors, never business/readiness evidence.
+    # Old/corrupt cache metadata cannot suppress the next normal read.
+    value = state.get(key, 0)
+    return (value if type(value) is int and value >= 0 else 0) % size
+
+
 def _rotate(values:list[str], state:dict, key:str):
     vals=sorted(set(values))
     if not vals:return None
-    idx=int(state.get(key,0))%len(vals)
+    idx=_rotation_index(state, key, len(vals))
     state[key]=(idx+1)%len(vals)
     return vals[idx]
 
@@ -265,13 +288,13 @@ def _fund_asset_candidate(catalog, inventory, state, *, due=None):
     pools = [(key, rows) for key, rows in (("broker", broker), ("catalog", local)) if rows]
     if not pools:
         return None, set()
-    source_index = int(state.get("fund_source_index", 0)) % len(pools)
+    source_index = _rotation_index(state, "fund_source_index", len(pools))
     for source_offset in range(len(pools)):
         index = (source_index + source_offset) % len(pools)
         key, candidates = pools[index]
         symbols = sorted(candidates)
         cursor_key = "fund_asset_index_" + key
-        cursor = int(state.get(cursor_key, 0)) % len(symbols)
+        cursor = _rotation_index(state, cursor_key, len(symbols))
         for offset in range(len(symbols)):
             position = (cursor + offset) % len(symbols)
             symbol = symbols[position]
@@ -541,7 +564,7 @@ def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
         reason = "FCI_PAPER_EXACT_VALUATION_DUE"
     elif not pending_only:
         seeds = inventory or _prior_fund_seeds(at)
-        symbol, _ = _fund_asset_candidate(_fund_catalog(db), seeds, dict(prior.get("rotation") or {}),
+        symbol, _ = _fund_asset_candidate(_fund_catalog(db), seeds, _rotation_state(prior),
             due=lambda symbol, variants: symbol not in reserved and _fund_due(prior, symbol, variants, at))
         reason = "FCI_NATIVE_IDENTITY_OR_VALUATION_DUE" if symbol else "FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING"
     else:
@@ -1179,7 +1202,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     if pending_only and obligation is None:
         return {"fci_collection": {"state": "NOT_DUE", "symbol": None}}
     prior_transport = prior.get("source", "IOL_MCP")
-    state=dict(prior.get("rotation") or {})
+    state=_rotation_state(prior)
     # A fund-only publication must not erase a different family's original
     # source proof. Its observation clock remains the one from that read.
     section_states=(dict(prior.get("section_states") or {})
@@ -1233,7 +1256,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         underlyings=["GGAL"]+[item for item in underlyings if item!="GGAL"]
     option_underlyings=[]
     if not funds_only:
-        start=int(state.get("option_underlying_index",0)) % max(1,len(underlyings))
+        start=_rotation_index(state, "option_underlying_index", max(1,len(underlyings)))
         option_underlyings=(underlyings[start:]+underlyings[:start])[:MAX_OPTION_UNDERLYINGS]
         state["option_underlying_index"]=(start+len(option_underlyings))%max(1,len(underlyings))
 
