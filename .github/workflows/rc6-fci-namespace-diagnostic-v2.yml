@@ -24,7 +24,7 @@ jobs:
       proof: ${{ steps.admit.outputs.proof }}
     steps:
     - name: Checkout exact protected diagnostic source
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       timeout-minutes: 5
       with:
         ref: ${{ github.sha }}
@@ -32,7 +32,7 @@ jobs:
         fetch-depth: 0
         persist-credentials: false
     - name: Checkout exact historical physical source
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       timeout-minutes: 5
       with:
         ref: c2c334897bb9579256586529d4fa72b6b91bc2ee
@@ -95,7 +95,7 @@ jobs:
     environment: production
     steps:
     - name: Checkout exact protected diagnostic source
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       timeout-minutes: 5
       with:
         ref: ${{ github.sha }}
@@ -103,7 +103,7 @@ jobs:
         fetch-depth: 0
         persist-credentials: false
     - name: Checkout exact historical physical source
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       timeout-minutes: 5
       with:
         ref: c2c334897bb9579256586529d4fa72b6b91bc2ee

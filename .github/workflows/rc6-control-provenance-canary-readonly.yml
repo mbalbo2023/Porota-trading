@@ -68,7 +68,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -91,7 +91,7 @@ jobs:
       fixture_sha256: ${{ steps.collect.outputs.fixture_sha256 }}
     steps:
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -114,7 +114,7 @@ jobs:
       wire_sha256: ${{ steps.issue.outputs.wire_sha256 }}
     steps:
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -149,7 +149,7 @@ jobs:
         if: ${{ !(github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.expected_sha == github.sha && needs.synthetic-historical.result == 'success' && needs.synthetic-current.result == 'success' && needs.synthetic-issuer.result == 'success') }}
         run: exit 79
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false

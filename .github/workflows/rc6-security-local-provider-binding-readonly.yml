@@ -23,7 +23,7 @@ jobs:
       metadata_json: ${{ steps.metadata.outputs.metadata_json }}
     steps:
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -47,7 +47,7 @@ jobs:
       binding_json: ${{ steps.binding.outputs.binding_json }}
     steps:
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -88,7 +88,7 @@ jobs:
         if: ${{ !(github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.event_name == 'workflow_dispatch' && github.ref_protected == true && github.repository_id == '1338680554' && github.actor_id == '151845499' && github.run_attempt == 1 && needs.metadata.result == 'success' && needs.local-provider-binding.result == 'success' && needs.local-provider-binding.outputs.binding_json != '') }}
         run: exit 79
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false

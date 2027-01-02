@@ -24,7 +24,7 @@ jobs:
       metadata_json: ${{ steps.metadata.outputs.metadata_json }}
     steps:
     - name: Checkout protected main exact run SHA
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: ${{ github.sha }}
         persist-credentials: false
@@ -50,7 +50,7 @@ jobs:
       probe_json: ${{ steps.probe.outputs.probe_json }}
     steps:
     - name: Checkout protected main exact run SHA
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: ${{ github.sha }}
         persist-credentials: false
@@ -92,7 +92,7 @@ jobs:
         == '151845499' && github.run_attempt == 1 && needs.metadata.result == 'success' && needs.metadata.outputs.metadata_json != '' && needs.new-key-probe.result == 'success' && needs.new-key-probe.outputs.probe_json != '') }}
       run: exit 79
     - name: Checkout protected main exact run SHA
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: ${{ github.sha }}
         persist-credentials: false
