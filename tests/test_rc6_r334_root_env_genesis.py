@@ -97,7 +97,7 @@ def test_drops_only_explicit_image_metadata():
     b'PPI_ORDERS=BLOCKED\nPPI_ORDERS=BLOCKED\n', b'A=1\r\n',
     b'\xff=x\n', b'A=x\x00\n', b'export A=x\n', b'# comment\n',
     b'\n', b'SERVER_TIMEZONE=x\vbad\n', 'SERVER_TIMEZONE=x\u2028bad\n'.encode(),
-    b'SERVER_TIMEZONE=' + b'x' * 1025 + b'\n', b'x' * 65537,
+    b'SERVER_TIMEZONE=' + b'x' * 1025 + b'\n', pytest.param(b'x' * 65537, id='oversized-source-65537-bytes'),
 ])
 def test_rejects_unsafe_unknown_conflicting_or_malformed_source(raw):
     with pytest.raises(module().GenesisHold) as error:

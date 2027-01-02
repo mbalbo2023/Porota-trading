@@ -25,6 +25,7 @@ class ExactExistingCI(unittest.TestCase):
         self.assertEqual(c.verify_ci_extension(base,actual)["state"],"ADDITIVE_CI_WITNESS_SOURCE_MATCH_ONLY")
         self.assertEqual(actual["jobs"]["application"],previous["jobs"]["application"])
         self.assertEqual(set(actual["jobs"]),set(previous["jobs"]))
+        self._assert_actual_source_plan_and_both_historical_inverses()
         for name in actual["jobs"]:
             if name not in ("control-source","product-source"):
                 self.assertEqual(actual["jobs"][name],previous["jobs"][name])
@@ -33,6 +34,28 @@ class ExactExistingCI(unittest.TestCase):
             for step in actual["jobs"][name]["steps"]:
                 if "run" in step:
                     self.assertEqual(subprocess.run(["bash","-n","-c",step["run"]],capture_output=True).returncode,0)
+
+    def _assert_actual_source_plan_and_both_historical_inverses(self):
+        from scripts import rc6_dual_suite_plan as dual
+        from scripts import rc6_a14_guard_transition as a14
+        from scripts import rc6_ancestor_boundary_catalog_custody_v3 as custody
+        from scripts import rc6_managed_inspect_authority as inspection
+        raw=(ROOT/dual.POLICY).read_bytes()
+        exact=dual.verify_source(ROOT)
+        self.assertEqual(exact["status"],"PROPOSAL_SOURCE_VERIFIED")
+        self.assertFalse(exact["application_exclusions_activated"])
+        self.assertEqual(dual.strict_json(raw),dual._source_bound_plan(ROOT))
+        previous_v3=a14.project_v3_plan(raw)
+        previous_route=a14.project_route_plan(raw)
+        self.assertEqual(custody.project_previous_dual_plan(previous_v3,(ROOT/custody.CURRENT_SCOPE_TEST).read_bytes()),
+                         inspection.project_plan(previous_route))
+        for prev,current in a14.FIX_FORWARD_PLAN_ROWS:
+            self.assertEqual(prev["declared_selector_count"],current["declared_selector_count"])
+            self.assertEqual(prev["classification"],current["classification"])
+            self.assertEqual(prev["historical_exact_nodes"],current["historical_exact_nodes"])
+        for bad in (raw+b" ",raw.replace(b"PRODUCT_APPLICATION_DISCOVERY_PRESERVED",b"CONTROL_ONLY_SOURCE_BOUND",1)):
+            with self.assertRaises(a14.Hold):a14.project_v3_plan(bad)
+            with self.assertRaises(a14.Hold):a14.project_route_plan(bad)
 
     def test_any_other_ci_mutation_is_denied(self):
         raw=(ROOT/CI).read_bytes()
