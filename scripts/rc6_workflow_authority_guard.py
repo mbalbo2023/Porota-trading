@@ -2039,11 +2039,19 @@ def _checkpoint_epoch_source_pins(root):
                 "CHECKPOINT_EPOCH_SOURCE_BYTES_DRIFT")
 
 
-ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256="e473538106aef33fe66644b896d681bb7117f4e7f59d871453953f2ceaf45aa4"
+# Exact reviewed account-stage source successor of e473538106aef33fe66644b896d681bb7117f4e7f59d871453953f2ceaf45aa4.
+ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256="76f74c8d075482649cd5d5fbaa80fbcb4042e1808ffdd411eab10a53c80d8307"
 ROOT_STORAGE_BOOTSTRAP_PATHS=("scripts/rc6_root_storage_bootstrap_authority.py",
     "scripts/rc6_managed_root_disk_audit.py","tests/test_rc6_managed_root_disk_audit.py")
 # Current synthetic catalogue covers the exact diagnostic successor. The
 # historical HOLD fixture removes these paths and projects prior workflow bytes.
+ROOT_STORAGE_BOOTSTRAP_PATHS=ROOT_STORAGE_BOOTSTRAP_PATHS+('scripts/rc6_account_stage_remote_envelope.py',
+ 'scripts/rc6_account_stage_runner.py',
+ 'scripts/rc6_account_stage_transport.py',
+ 'scripts/rc6_managed_account_stage_metadata.py',
+ 'tests/test_rc6_account_stage_main_transition.py',
+ 'tests/test_rc6_account_stage_transport.py',
+ 'tests/test_rc6_managed_account_stage_metadata.py')
 SOURCE_HOLD_FIXTURE_FILES=tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES) | set(ROOT_STORAGE_BOOTSTRAP_PATHS)))
 
 def _root_storage_bootstrap_module(root):

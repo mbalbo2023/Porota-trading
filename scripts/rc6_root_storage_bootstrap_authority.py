@@ -10,7 +10,49 @@ MODULE="scripts/rc6_root_storage_bootstrap_authority.py"
 ROOT_AUDIT="scripts/rc6_managed_root_disk_audit.py"
 ROOT_AUDIT_TEST="tests/test_rc6_managed_root_disk_audit.py"
 WORKFLOW_PREVIOUS_SHA256="eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d"
-WORKFLOW_CURRENT_SHA256="15823c8a02ffb6303d4d995c48d2cca34a61c9707882a0b8b66dbb7456666b17"
+WORKFLOW_MAIN_PREVIOUS_SHA256="15823c8a02ffb6303d4d995c48d2cca34a61c9707882a0b8b66dbb7456666b17"
+WORKFLOW_CURRENT_SHA256="c68041d04e8802a206234205cb3d96438d4e81e49b2ddc7fa6b12c069388bfc7"
+ACCOUNT_STAGE_PINS={'scripts/rc6_account_stage_remote_envelope.py': '163d79c9d4a2be4fccca1f7282552b98ab282c4b26afa319e099c650cc994ffb',
+ 'scripts/rc6_account_stage_runner.py': 'bb7db8106df8ba714dd57849540c769e6e0bd2df9f72cb4b89be62b138ea0331',
+ 'scripts/rc6_account_stage_transport.py': '5eb898eeb260d0c587897740ae73b096be7da03e319224ee3ef36fc6e7adfa1e',
+ 'scripts/rc6_droplet_identity_guard.py': 'b5be41ce88e21f9b11c2d130385a148159c90609ca8a58dd71b320926bfa0ccc',
+ 'scripts/rc6_managed_account_stage_metadata.py': '7e4ddc14249389884df93f7ca62603e46d8ebcbc5e7cd5016e240954e8d15830',
+ 'tests/test_rc6_account_stage_main_transition.py': '25463ced0423a95f379ed378d2e168d9b92fecdd79a627ea94d02c6ae72bb03b',
+ 'tests/test_rc6_account_stage_transport.py': '6848481606ad2fb759f14c887f167e4de97eae1a3c775c4eb55dab334668d991',
+ 'tests/test_rc6_managed_account_stage_metadata.py': '23174d3187f57f0582175c35f62af635c653489fd40b045eb7e31473bd4803bb'}
+EXPECTED_ACCOUNT_STAGE_JOB={'environment': 'production',
+ 'if': "${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == "
+       "'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor "
+       "== 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && "
+       "github.run_attempt == 1 && inputs.operation == 'inspect-account-stage-metadata' }}",
+ 'runs-on': 'ubuntu-24.04',
+ 'steps': [{'name': 'Checkout exact inspected source',
+            'timeout-minutes': 2,
+            'uses': 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683',
+            'with': {'fetch-depth': 1, 'persist-credentials': False, 'ref': '${{ github.sha }}'}},
+           {'name': 'Verify exact account diagnostic source before host credentials',
+            'run': 'set -Eeuo pipefail\n'
+                   'test "$RUNNER_ENVIRONMENT" = github-hosted\n'
+                   'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"\n'
+                   'python3 -B -m scripts.rc6_root_storage_bootstrap_authority --verify\n',
+            'shell': 'bash'},
+           {'env': {'DO_HOST': '${{ secrets.RC6_PRODUCTION_HOST }}',
+                    'DO_KNOWN_HOSTS': '${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}',
+                    'DO_SSH_KEY': '${{ secrets.RC6_PRODUCTION_SSH_KEY }}',
+                    'DO_USER': '${{ secrets.RC6_PRODUCTION_USER }}',
+                    'RC6_EXPECTED_DO_ID': '${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}',
+                    'RC6_EXPECTED_DO_REGION': '${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}'},
+            'name': 'Observe account stage metadata without sudo or mutation',
+            'run': 'set -Eeuo pipefail\npython3 -B -m scripts.rc6_account_stage_runner\n',
+            'shell': 'bash'},
+           {'if': 'always()',
+            'name': 'Preserve sanitized bounded account-stage receipt',
+            'uses': 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02',
+            'with': {'if-no-files-found': 'error',
+                     'name': 'porota-account-stage-metadata-${{ github.run_id }}-${{ github.run_attempt }}',
+                     'path': '${{ runner.temp }}/account-stage-metadata.json',
+                     'retention-days': 30}}],
+ 'timeout-minutes': 5}
 ROOT_AUDIT_SHA256="bfaffed624a3887aa7b9771cf5c5e1395dd2007bc88792cfd7ad745c1ec3acf1"
 ROOT_AUDIT_SIZE=50023
 ROOT_AUDIT_TEST_SHA256="7d813561cc89e26ab3f150a20a5c53491a893261aa02248ea1d17ff1e824e37e"
@@ -68,7 +110,7 @@ def sha(raw):return hashlib.sha256(raw).hexdigest()
 def canonical(v):return json.dumps(v,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False)
 
 def read(root,name):
-    need(name in {WORKFLOW,MODULE,ROOT_AUDIT,ROOT_AUDIT_TEST,*PIN_PAIRS},"PATH")
+    need(name in {WORKFLOW,MODULE,ROOT_AUDIT,ROOT_AUDIT_TEST,*PIN_PAIRS,*ACCOUNT_STAGE_PINS},"PATH")
     root=Path(root).absolute()
     need(not any(p.is_symlink() for p in (root,*root.parents)),"ROOT")
     dirs=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
@@ -89,8 +131,23 @@ def read(root,name):
             return raw
     except OSError:raise Hold("ROOT_STORAGE_BOOTSTRAP_IO") from None
 
+def project_account_stage_previous(raw):
+    # Exact inverse of choice addition and appended fixed account job. The
+    # previous held host and root-storage job remain byte-identical.
+    need(type(raw) is bytes and sha(raw)==WORKFLOW_CURRENT_SHA256,"ACCOUNT_STAGE_WORKFLOW")
+    marker=b"\n  account-stage-metadata:\n"
+    need(raw.count(marker)==1,"ACCOUNT_STAGE_BOUNDARY")
+    prior=raw.split(marker,1)[0]
+    current=b"options: [inspect, prepare, config_parent_repair, inspect-root-storage, inspect-account-stage-metadata]"
+    previous=b"options: [inspect, prepare, config_parent_repair, inspect-root-storage]"
+    need(prior.count(current)==1,"ACCOUNT_STAGE_OPERATION")
+    prior=prior.replace(current,previous,1)
+    need(sha(prior)==WORKFLOW_MAIN_PREVIOUS_SHA256,"ACCOUNT_STAGE_PREDECESSOR")
+    return prior
+
 def project_previous(raw):
-    need(type(raw) is bytes and sha(raw)==WORKFLOW_CURRENT_SHA256,"CURRENT_WORKFLOW")
+    raw=project_account_stage_previous(raw)
+    need(type(raw) is bytes and sha(raw)==WORKFLOW_MAIN_PREVIOUS_SHA256,"CURRENT_WORKFLOW")
     marker=b"\n  root-storage:\n"
     need(raw.count(marker)==1,"BOUNDARY")
     prior=raw.split(marker,1)[0]
@@ -107,8 +164,12 @@ def project_graph(doc,previous):
     expected=deepcopy(previous)
     expected["on"]["workflow_dispatch"]["inputs"]["operation"]["options"].append("inspect-root-storage")
     expected["jobs"]["root-storage"]=deepcopy(EXPECTED_ROOT_JOB)
+    expected["on"]["workflow_dispatch"]["inputs"]["operation"]["options"].append("inspect-account-stage-metadata")
+    expected["jobs"]["account-stage-metadata"]=deepcopy(EXPECTED_ACCOUNT_STAGE_JOB)
     need(canonical(doc)==canonical(expected),"SEMANTICS")
-    inverse=deepcopy(doc);del inverse["jobs"]["root-storage"]
+    inverse=deepcopy(doc);del inverse["jobs"]["account-stage-metadata"]
+    inverse["on"]["workflow_dispatch"]["inputs"]["operation"]["options"].remove("inspect-account-stage-metadata")
+    del inverse["jobs"]["root-storage"]
     inverse["on"]["workflow_dispatch"]["inputs"]["operation"]["options"].remove("inspect-root-storage")
     need(canonical(inverse)==canonical(previous),"INVERSE")
     return inverse
@@ -151,6 +212,7 @@ def verify_sources(root, *, expected_module_sha256=None):
     need(len(raw)==ROOT_AUDIT_SIZE and sha(raw)==ROOT_AUDIT_SHA256,"PAYLOAD")
     need(sha(read(root,ROOT_AUDIT_TEST))==ROOT_AUDIT_TEST_SHA256,"TEST")
     for name in PIN_PAIRS:project_source(name,read(root,name))
+    for name,pin in ACCOUNT_STAGE_PINS.items():need(sha(read(root,name))==pin,"ACCOUNT_STAGE_SOURCE_PIN")
     return project_previous(read(root,WORKFLOW))
 
 def main():
