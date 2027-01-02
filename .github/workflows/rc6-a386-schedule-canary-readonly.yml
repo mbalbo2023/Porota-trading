@@ -47,7 +47,7 @@ jobs:
           PY
       - name: Upload immutable sanitized native-event receipt
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rc6-a386-schedule-canary-${{ github.run_id }}
           path: evidence/a386_canary.json

@@ -61,7 +61,7 @@ jobs:
       id: admit
     - name: Preserve sanitized admission HOLD only
       if: failure()
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       timeout-minutes: 3
       with:
         name: rc6-ancestor-pre-repair-v2-admit-hold-${{ github.run_id }}-${{ github.run_attempt }}
@@ -137,7 +137,7 @@ jobs:
         '
     - name: Preserve sanitized proof receipt only
       if: always()
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       timeout-minutes: 3
       with:
         name: rc6-ancestor-pre-repair-v2-proof-${{ github.run_id }}-${{ github.run_attempt }}
