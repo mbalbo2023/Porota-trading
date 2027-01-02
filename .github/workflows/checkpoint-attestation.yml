@@ -40,7 +40,7 @@ jobs:
           test -z "$history_status"
       - name: Setup trusted-base control-plane Python 3.11
         if: github.event.pull_request.base.ref == 'main'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
