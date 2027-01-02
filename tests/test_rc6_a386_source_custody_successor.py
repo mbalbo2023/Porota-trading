@@ -72,10 +72,13 @@ class ExactA386SourceCustodyTests(unittest.TestCase):
         new_row, new_old, _, _ = guard.pre_repair_v2_custody.validate_row(
             read_full_manifest(), **guard._pre_repair_v2_custody_validation(managed=True))
         self.current_pins = guard.pre_repair_v2_custody.source_pins(new_row, new_old)
+        helper = guard._root_storage_bootstrap_module(ROOT)
+        helper.verify_sources(ROOT,expected_module_sha256=guard.ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256)
         for p in self.current_pins:
             dst = self.root/p
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT/p, dst)
+            raw=(ROOT/p).read_bytes()
+            dst.write_bytes(helper.project_source(p,raw) if p in helper.PIN_PAIRS else raw)
 
     def test_exact_current_source_and_predecessor_rows(self):
         row,old = successor.validate_row(self.manifest, **opts())

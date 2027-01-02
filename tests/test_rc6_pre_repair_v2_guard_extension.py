@@ -77,10 +77,13 @@ def test_exact_source_drift_denied(tmp_path):
     row, old, actor_m, _ = C.validate_row(m, **validation())
     actor_row = actor_m[A.REVISION]
     pins = {**C.source_pins(row, old), **actor_row["new_files_sha256"]}
+    helper = guard._root_storage_bootstrap_module(ROOT)
+    helper.verify_sources(ROOT,expected_module_sha256=guard.ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256)
     for path in pins:
         p = tmp_path / path
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes((ROOT / path).read_bytes())
+        raw=(ROOT/path).read_bytes()
+        p.write_bytes(helper.project_source(path,raw) if path in helper.PIN_PAIRS else raw)
     def check():
         C.catalog_extensions(tmp_path, m, yaml_load=guard._yaml, **validation())
         A.catalog_extension(tmp_path, actor_m,

@@ -1354,8 +1354,8 @@
       "declared_selector_sha256": "41f35a7623436156382b09b0ab0f6c16a0f3e9a385299faef0459441ffa68249",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "be417c6da76d42b18a9538291fd1733e8d27e1fd",
-      "source_sha256": "48cda6160a67ca901f71812c15d003c52d42a4c907e975cb41cd1c2c5093388d",
+      "source_blob": "efe1fcb477cddc2cfffaa5b6dfd599227a5c65fe",
+      "source_sha256": "c19471ef471f2f5ca4cb7b55201d87170506f452e5538121f5b74ae72082bf4c",
       "whole_historical": false
     },
     {

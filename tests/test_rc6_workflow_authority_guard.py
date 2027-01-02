@@ -63,7 +63,14 @@ def restore_exact_hold_fixture(destination):
     # than accidentally exercise a new active job on historical policy.
     from scripts import rc6_root_storage_bootstrap_authority as bootstrap
     workflow = destination / bootstrap.WORKFLOW
-    workflow.write_bytes(bootstrap.project_previous(workflow.read_bytes()))
+    # A partial attested-key fixture restores only _HOLD_FILES and has no
+    # host workflow. The full catalogue restores the pinned prior bytes.
+    if workflow.exists():
+        workflow.write_bytes(bootstrap.project_previous(workflow.read_bytes()))
+    # Bootstrap source paths are only in the current diagnostic catalogue.
+    # Neither full nor partial historical test fixtures carry this successor.
+    for path in guard.ROOT_STORAGE_BOOTSTRAP_PATHS:
+        (destination / path).unlink(missing_ok=True)
 
 
 @pytest.fixture

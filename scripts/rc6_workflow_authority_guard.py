@@ -2010,9 +2010,12 @@ def _checkpoint_scope_expansion_project(root, path, expected):
     return raw
 
 
-ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256="5884af78515eaf65a6e2a27c5909678bc2320b79048bc49b29a2eda123806050"
+ROOT_STORAGE_BOOTSTRAP_AUTHORITY_SHA256="e473538106aef33fe66644b896d681bb7117f4e7f59d871453953f2ceaf45aa4"
 ROOT_STORAGE_BOOTSTRAP_PATHS=("scripts/rc6_root_storage_bootstrap_authority.py",
     "scripts/rc6_managed_root_disk_audit.py","tests/test_rc6_managed_root_disk_audit.py")
+# Current synthetic catalogue covers the exact diagnostic successor. The
+# historical HOLD fixture removes these paths and projects prior workflow bytes.
+SOURCE_HOLD_FIXTURE_FILES=tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES) | set(ROOT_STORAGE_BOOTSTRAP_PATHS)))
 
 def _root_storage_bootstrap_module(root):
     # A candidate-side authority helper cannot authenticate its own import.
@@ -2477,7 +2480,10 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             pre_repair_names |= ancestor_pre_repair_authority_v2.catalog_extension(
                 root,pre_repair_v2_actor_manifest(manifest),
                 expected_revision_sha256=ANCESTOR_PRE_REPAIR_V2_REVISION_SHA256,
-                managed_stage=managed,yaml_load=_yaml,source_verify=fci_namespace_authority.verify_source)
+                managed_stage=managed,yaml_load=_yaml,
+                source_verify=lambda source_root,row: fci_namespace_authority.verify_source(
+                    source_root,{"files_sha256":_root_storage_effective(
+                        row["files_sha256"],bootstrap_transition,root=source_root)}))
         else:
             pre_repair_names=pre_repair_authority.catalog_extension(
                 root,manifest,expected_revision_sha256=PRE_REPAIR_AUTHORITY_REVISION_SHA256,
