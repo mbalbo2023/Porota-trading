@@ -91,8 +91,18 @@ def test_native_ports_and_owner_labels_preserve_verified_independence():
     assert {b for a,b in edges if a == quote} == {"bs_instrument_contracts.py", book, defaults}
     assert {b for a,b in edges if a == book} == {"bs_instrument_contracts.py", "rc6_a3_future_contract_policy.py"}
     assert not [edge for edge in edges if edge[0] == defaults]
+    costs = "rc6_performance/costs.py"
+    native_debt_cost = "rc6_iol_public_secondary_cost_model.py"
+    assert owners[costs] == "ANALYTICS"
+    assert owners[native_debt_cost] == "PROVIDER_ADAPTER"
     assert {b for a,b in edges if a == model} == {
-        scenario,quote,"bs_instrument_contracts.py","bq_exit_policy.py","rc6_performance/costs.py"}
+        scenario, quote, "bs_instrument_contracts.py", "bq_exit_policy.py",
+        costs, native_debt_cost}
+    # The reviewed native IOL fee path shares the already reachable exact
+    # fee policy helper. Its explicit edge must not widen model authority.
+    assert {(costs, native_debt_cost), (native_debt_cost, costs)} <= edges
+    assert closure(model, enhanced) == closure(
+        model, enhanced - {(model, native_debt_cost)})
     for start, permitted in ((model, {"bq_exit_policy.py", "rc6_etf_native_paper_model.py"}),
                              (quote,set()),(scenario,set())):
         reached = closure(start, enhanced)

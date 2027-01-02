@@ -126,15 +126,16 @@ def init_schema(store) -> None:
     initialize_history_schema(store,apply)
 
 
-def extract_rejected_close_evidence(payload, rejected_rows, *, symbol: str,
+def rejected_close_candidates(payload, rejected_rows, *, symbol: str,
                                     instrument_type: str, market: str,
                                     settlement: str, observed_at: str,
                                     as_of: datetime, date_from=None,
                                     date_to=None,currency=None) -> tuple[CloseEvidence, ...]:
-    """Extrae sólo close+fecha de filas ya rechazadas por FULL_OHLC.
+    """Validate each recoverable close before cohort-level day arbitration.
 
     No rescata filas con errores de fecha o close. Open/high/low y volumen se
     ignoran deliberadamente: no se reinterpretan y nunca se sintetizan.
+    These are candidates only: conflicting prices must not be persisted.
     """
     if not isinstance(payload,list):
         return ()
@@ -142,7 +143,6 @@ def extract_rejected_close_evidence(payload, rejected_rows, *, symbol: str,
     if not reject_by_index:
         return ()
     at=as_of if as_of.tzinfo else as_of.replace(tzinfo=TZ)
-    seen=set()
     out=[]
     for index in sorted(reject_by_index):
         if index < 0 or index >= len(payload):
@@ -168,12 +168,9 @@ def extract_rejected_close_evidence(payload, rejected_rows, *, symbol: str,
             if date_to is not None and source_day > date_to:
                 continue
             key=source_day.isoformat()
-            if key in seen:
-                continue
             close=_positive_close(row.get("price"))
         except (ValueError, TypeError, OverflowError):
             continue
-        seen.add(key)
         item=CloseEvidence(
             str(symbol or "").upper(),str(instrument_type or "").upper(),
             str(market or "").upper(),str(settlement or "").upper(),
@@ -187,6 +184,24 @@ def extract_rejected_close_evidence(payload, rejected_rows, *, symbol: str,
             continue
         out.append(item)
     return tuple(out)
+
+
+def extract_rejected_close_evidence(payload, rejected_rows, *, symbol: str,
+                                    instrument_type: str, market: str,
+                                    settlement: str, observed_at: str,
+                                    as_of: datetime, date_from=None,
+                                    date_to=None,currency=None) -> tuple[CloseEvidence, ...]:
+    """Recover a single unambiguous close per day, never the first conflict."""
+    candidates=rejected_close_candidates(
+        payload,rejected_rows,symbol=symbol,instrument_type=instrument_type,
+        market=market,settlement=settlement,observed_at=observed_at,as_of=as_of,
+        date_from=date_from,date_to=date_to,currency=currency,
+    )
+    days={}
+    for item in candidates:
+        days.setdefault(item.date,[]).append(item)
+    return tuple(items[0] for items in days.values()
+                 if len({item.close for item in items}) == 1)
 
 
 def append_close_evidence(store, item: CloseEvidence, *, connection=None) -> dict:

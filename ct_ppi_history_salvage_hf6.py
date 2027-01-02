@@ -152,19 +152,44 @@ def _validate_payload(payload, *, symbol, instrument_type, market, currency,
         except (ValueError, TypeError, OverflowError) as exc:
             reason = str(exc) if str(exc).startswith('HISTORY_') else 'HISTORY_ROW_INVALID'
             rejected.append(policy.RejectedRow(index, reason))
-    accepted = []
-    for day in sorted(days):
-        entries = days[day]
-        if len({entry[2] for entry in entries}) > 1:
-            rejected.extend(policy.RejectedRow(entry[0], 'HISTORY_DUPLICATE_DAY_CONFLICT')
-                            for entry in entries)
+    # Arbitrate complete and recoverable partial prices before either history
+    # transaction. A partial row cannot rescue a day whose valid evidence is
+    # contradictory, nor duplicate the same close in the parallel series.
+    partial_days = {}
+    for item in close_series.rejected_close_candidates(
+            payload, rejected, symbol=symbol, instrument_type=instrument_type,
+            market=market, currency=currency, settlement=settlement,
+            observed_at=attempted_iso, as_of=attempted_dt,
+            date_from=requested_from_date, date_to=requested_to_date):
+        partial_days.setdefault(item.date, []).append(item)
+
+    accepted, close_rows = [], []
+    conflict_indices = set()
+    for day in sorted(set(days) | set(partial_days)):
+        entries = days.get(day, ())
+        partial = partial_days.get(day, ())
+        signatures = {entry[2] for entry in entries}
+        prices = {signature[3] for signature in signatures} | {item.close for item in partial}
+        if len(signatures) > 1 or len(prices) > 1:
+            conflict_indices.update(entry[0] for entry in entries)
+            conflict_indices.update(item.row_index for item in partial)
             continue
-        accepted.append(entries[0][1])
-        rejected.extend(policy.RejectedRow(entry[0], 'HISTORY_DUPLICATE_DAY')
-                        for entry in entries[1:])
+        if entries:
+            accepted.append(entries[0][1])
+            rejected.extend(policy.RejectedRow(entry[0], 'HISTORY_DUPLICATE_DAY')
+                            for entry in entries[1:])
+            # Preserve the original partial rejection evidence, but write
+            # only the complete candle when its close agrees.
+        elif partial:
+            close_rows.append(partial[0])
+    if conflict_indices:
+        rejected = [item for item in rejected if item.index not in conflict_indices]
+        rejected.extend(policy.RejectedRow(index, 'HISTORY_DUPLICATE_DAY_CONFLICT')
+                        for index in conflict_indices)
     rejected.sort(key=lambda item: item.index)
-    return policy.ValidatedHistory(tuple(accepted), tuple(rejected), len(payload),
+    result = policy.ValidatedHistory(tuple(accepted), tuple(rejected), len(payload),
         accepted[0]['date'] if accepted else None, accepted[-1]['date'] if accepted else None)
+    return result, tuple(close_rows)
 
 
 def _ingest_ppi_payload(store, *, symbol: str, instrument_type: str,
@@ -187,7 +212,7 @@ def _ingest_ppi_payload(store, *, symbol: str, instrument_type: str,
     if not market or market == "UNKNOWN":
         raise ValueError("HISTORY_MARKET_UNVERIFIED")
 
-    result = _validate_payload(payload, symbol=symbol, instrument_type=instrument_type,
+    result, close_rows = _validate_payload(payload, symbol=symbol, instrument_type=instrument_type,
         market=market, currency=currency, settlement=settlement,
         contract_id=provider_contract_id, attempted_dt=attempted_dt,
         attempted_iso=attempted_iso, requested_from_date=requested_from_date,
@@ -211,19 +236,6 @@ def _ingest_ppi_payload(store, *, symbol: str, instrument_type: str,
     }
     _step(hstore,ingest_key,'FULL_COMMITTED',stored)
 
-    close_rows = close_series.extract_rejected_close_evidence(
-        payload,
-        result.rejected_rows,
-        symbol=symbol,
-        instrument_type=instrument_type,
-        market=market,
-        currency=currency,
-        settlement=settlement,
-        observed_at=attempted_iso,
-        as_of=attempted_dt,
-        date_from=requested_from_date,
-        date_to=requested_to_date,
-    )
     close_stored = close_series.append_many(hstore, close_rows) if close_rows else {
         "versions_appended":0,"canonical_updates":0
     }
