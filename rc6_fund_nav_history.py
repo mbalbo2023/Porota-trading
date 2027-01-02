@@ -494,6 +494,18 @@ def required_valuation_date(at):
     return business_date(day, -1)
 
 
+def _canonical_nav_date(key):
+    try:
+        day = date.fromisoformat(key)
+        if type(key) is str and key == day.isoformat():
+            return day
+    except (TypeError, ValueError):
+        pass
+    # Python's ISO parser also accepts week dates and YYYYMMDD. The ledger
+    # key/reference and the ordering contract both use YYYY-MM-DD only.
+    raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
+
+
 def latest_eligible_nav(marks, at, *, minimum_date=None):
     """Select one causal native NAV above the settlement model's age floor.
 
@@ -511,7 +523,7 @@ def latest_eligible_nav(marks, at, *, minimum_date=None):
     today = at.astimezone(TZ).date()
     eligible = []
     for key, mark in marks.items():
-        day = date.fromisoformat(key)
+        day = _canonical_nav_date(key)
         known, native = aware_datetime(mark["known_at"]), aware_datetime(mark["provider_bar_at"])
         if (mark["valuation_date"] != key or native.astimezone(TZ).date() != day or native > known):
             raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
@@ -539,6 +551,32 @@ def daily_read_due(history, now):
             (now - last).total_seconds() >= 3600)
 
 
+def _validate_fresh_capture(capture, read_at):
+    # A retained cache can legitimately contain older marks from earlier
+    # responses, including after a successful empty read. A fresh v2 gateway
+    # capture cannot: its marks must bind to this exact read and request.
+    if capture["schema"] != SCHEMA:
+        return  # Retain the historical v1 exact-class compatibility path.
+    try:
+        start = _canonical_nav_date(capture["requested_from"])
+        end = _canonical_nav_date(capture["requested_to"])
+        if (not 0 <= (end - start).days <= 14 or not valuation_complete(end, read_at)
+                or (end == read_at.astimezone(TZ).date() and start != end)
+                or capture["last_read_bar_count"] != len(capture["marks"])
+                or any(not start <= _canonical_nav_date(key) <= end for key in capture["marks"])):
+            raise ValueError("FCI_DAILY_HISTORY_WINDOW_OR_COUNT_INVALID")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise ValueError("FCI_DAILY_HISTORY_WINDOW_OR_COUNT_INVALID") from None
+    response = capture["last_response_sha256"]
+    if not isinstance(response, str):
+        raise ValueError("FCI_DAILY_HISTORY_CAPTURE_INVALID")
+    for key, mark in capture["marks"].items():
+        if (aware_datetime(mark["known_at"]) != read_at
+                or mark["reference"] != f'{response}:{capture["symbol"]}:{key}'
+                or "conflict_known_at" in mark or "conflicting_reference" in mark):
+            raise ValueError("FCI_DAILY_HISTORY_CAPTURE_INVALID")
+
+
 def merge_history(previous, capture):
     """Keep first knowledge per dated NAV. Expose a later conflicting close without picking either."""
     identity = ("source", "symbol", "market", "currency")
@@ -552,6 +590,7 @@ def merge_history(previous, capture):
     if previous and aware_datetime(previous["last_read_at"]) > current_at:
         raise ValueError("FCI_DAILY_HISTORY_CAPTURE_REWIND")
     observed_history(capture, capture["symbol"], capture["currency"], current_at)
+    _validate_fresh_capture(capture, current_at)
     if previous:
         observed_history(previous, capture["symbol"], capture["currency"], current_at)
     marks = dict(previous["marks"]) if previous else {}
@@ -622,7 +661,7 @@ def observed_history(history, symbol, currency, at):
             raise ValueError("FCI_DAILY_HISTORY_SELECTION_INVALID")
     output = {}
     for key, mark in marks.items():
-        day = date.fromisoformat(key)
+        day = _canonical_nav_date(key)
         known, native = aware_datetime(mark["known_at"]), aware_datetime(mark["provider_bar_at"])
         pieces = mark["reference"].split(":")
         if (pieces[1:] != [symbol, key] or not _SHA.fullmatch(pieces[0]) or mark["valuation_date"] != key
