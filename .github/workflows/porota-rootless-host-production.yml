@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout exact main policy before host credentials
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           path: .rc6-main-policy
@@ -45,7 +45,7 @@ jobs:
           echo "allowed=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout the exact admitted main source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -102,7 +102,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout exact inspected source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         timeout-minutes: 2
         with:
           ref: ${{ github.sha }}
@@ -150,7 +150,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout exact inspected source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         timeout-minutes: 2
         with:
           ref: ${{ github.sha }}

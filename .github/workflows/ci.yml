@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 12
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -95,7 +95,7 @@ jobs:
       source_tree: ${{ steps.scope.outputs.source_tree }}
     steps:
       - name: Checkout exact candidate source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         timeout-minutes: 5
         with:
           ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
@@ -311,7 +311,7 @@ jobs:
       source_tree: ${{ steps.scope.outputs.source_tree }}
     steps:
       - name: Checkout exact candidate source for control tests
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
           persist-credentials: false
@@ -336,7 +336,7 @@ jobs:
           fi
 
       - name: Checkout immutable historical control tests for application-tree transition
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: 5116bd6a51f06c34d5d238bc8ab5fae019e026ee
           path: tmp/rc6-control-history
@@ -384,7 +384,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -479,7 +479,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout protected main exact run SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false

@@ -14,14 +14,14 @@ jobs:
     steps:
       - name: Checkout immutable trusted base for validation
         if: github.event.pull_request.base.ref == 'main'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: trusted-base
           persist-credentials: false
       - name: Checkout immutable historical control fixtures
         if: github.event.pull_request.base.ref == 'main'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: 5116bd6a51f06c34d5d238bc8ab5fae019e026ee
           path: trusted-control-history

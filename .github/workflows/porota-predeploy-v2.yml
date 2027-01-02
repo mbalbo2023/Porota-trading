@@ -36,7 +36,7 @@ jobs:
       receipt: ${{ steps.control.outputs.receipt }}
     steps:
       - name: Checkout exact reviewed main
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         timeout-minutes: 5
         with:
           ref: ${{ github.sha }}
@@ -81,7 +81,7 @@ jobs:
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
       - name: Checkout exact candidate
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         timeout-minutes: 5
         with:
           ref: ${{ env.CANDIDATE_SHA }}
