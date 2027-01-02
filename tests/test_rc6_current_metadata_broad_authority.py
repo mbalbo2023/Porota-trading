@@ -59,8 +59,8 @@ def test_exact_broad_scope_both_unmerged_successors_preserve_prior_rows_and_18_c
     with pytest.raises(a.Hold):
         guard.ancestor_catalog_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
             **guard._ancestor_custody_validation(managed=True))
-    _,names=guard.pre_repair_v2_custody.catalog_extensions(ROOT,m,yaml_load=guard._yaml,
-        **guard._pre_repair_v2_custody_validation(managed=True))
+    _,names=guard._root_storage_pre_repair_catalog_extensions(ROOT,m,managed=True,
+        transition=guard._root_storage_bootstrap_transition(ROOT,managed=True))
     assert names=={a.FILENAME}
     result=guard.verify(ROOT)
     assert result["catalog_size"]==22 and result["release_admission"] is False and result["runtime"]=="NO_VERIFICADO"

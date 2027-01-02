@@ -6,7 +6,7 @@ on:
       operation:
         description: Rootless prerequisites and read-only physical inspection
         type: choice
-        options: [inspect, prepare, config_parent_repair]
+        options: [inspect, prepare, config_parent_repair, inspect-root-storage]
         default: inspect
         required: true
 
@@ -94,3 +94,51 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
               output.write('## Rootless host physical evidence\n\n```json\n' + json.dumps(receipt, indent=2) + '\n```\n')
           PY
+
+  root-storage:
+    environment: production
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.operation == 'inspect-root-storage' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout exact inspected source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact root audit source before host credentials
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(sha256sum scripts/rc6_managed_root_disk_audit.py | cut -d' ' -f1)" = "bfaffed624a3887aa7b9771cf5c5e1395dd2007bc88792cfd7ad745c1ec3acf1"
+
+          python3 -B -m scripts.rc6_root_storage_bootstrap_authority --verify
+
+      - name: Observe root storage through exact read-only authorization
+        env:
+          DO_HOST: ${{ secrets.RC6_PRODUCTION_HOST }}
+          DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
+          DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
+          RC6_EXPECTED_DO_ID: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}
+          RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -B -m scripts.rc6_managed_root_disk_audit --receipt "$RUNNER_TEMP/root-storage.json" --capacity-receipt "$RUNNER_TEMP/disk-capacity.json"
+
+      - name: Preserve diagnostic storage evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: porota-root-storage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/root-storage.json
+            ${{ runner.temp }}/disk-capacity.json
+          retention-days: 30
+          if-no-files-found: error
