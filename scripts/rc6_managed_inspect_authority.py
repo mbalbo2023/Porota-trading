@@ -1,0 +1,97 @@
+"""Exact managed inspect-only successor to the held rootless workflow.
+
+Immutable historical manifest and fixture retain old pins. No operation
+prepare, repair, release, mutation or admission is granted by static checks.
+"""
+from pathlib import Path
+from contextlib import ExitStack
+import hashlib,json,os,stat
+
+WORKFLOW=".github/workflows/porota-rootless-host-production.yml"
+FIXTURE="tests/fixtures/rc6_exact_rootless_hold_workflow_20270101.yml"
+INSPECTOR="scripts/rc6_managed_host_inspect.py"
+INSPECTOR_TEST="tests/test_rc6_managed_host_inspect.py"
+INSPECTOR_TEST_SHA256="cb6410063245bd562c7d783b60d212c12faf9184d9ac11288e13d3ec4409289c"
+MODULE="scripts/rc6_managed_inspect_authority.py"
+REGRESSION="tests/test_rc6_managed_inspect_authority.py"
+WORKFLOW_PREVIOUS_SHA256="eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d"
+WORKFLOW_CURRENT_SHA256="1a002542a18a33ad6b06a3403cd2db961bcd8a68d2c5c1bd5eca872a46b4512f"
+REGRESSION_SHA256="272e8d6f9ca53abfffdd7bbb5223973dd138565cc65e351e7676fd32714ec78b"
+PAIRS={'tests/test_rc6_main_transition_guard.py': ('89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed', 'a74b48800747ffb4559113ba262435a75f7ab9931bffd014bec8063391c38c1f'), 'tests/test_rc6_workflow_authority_guard.py': ('953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71', 'e1d4f07633c8667ef82d4d70eae90705b4c76403a1148bcc15212488a9c680ed'), 'ops/policy/rc6-dual-suite-plan-v1.json': ('5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf', '03d7496b55498b95bd667947f303f1b726a06f8f090e86cd5c46437e4ddf3459')}
+PLAN_ROWS=(({'classification': 'CONTROL_ONLY_SOURCE_BOUND', 'declared_selector_count': 51, 'declared_selector_sha256': '135f1c73a03b576b789b052c094cf49b6bad80284a4aaa77b8b4a4aab0eae4d9', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_main_transition_guard.py', 'source_blob': 'ff22765ec5ddcade4195ae9569e9048fd8ff8eb3', 'source_sha256': '89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed', 'whole_historical': False}, {'classification': 'CONTROL_ONLY_SOURCE_BOUND', 'declared_selector_count': 51, 'declared_selector_sha256': 'e27008365600fc2449026d4f3c13bbf4f4a4719af68a3ac11ba68b95adbd10c9', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_main_transition_guard.py', 'source_blob': 'c7147d39b5ab45ea4d9449c22f68b9b429440f34', 'source_sha256': 'a74b48800747ffb4559113ba262435a75f7ab9931bffd014bec8063391c38c1f', 'whole_historical': False}), ({'classification': 'PRODUCT_APPLICATION_DISCOVERY_PRESERVED', 'declared_selector_count': 98, 'declared_selector_sha256': '41f35a7623436156382b09b0ab0f6c16a0f3e9a385299faef0459441ffa68249', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_workflow_authority_guard.py', 'source_blob': '80dc04a3e22d699c8813b2f3d15ddeaa7ed2c97b', 'source_sha256': '953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71', 'whole_historical': False}, {'classification': 'PRODUCT_APPLICATION_DISCOVERY_PRESERVED', 'declared_selector_count': 98, 'declared_selector_sha256': '41f35a7623436156382b09b0ab0f6c16a0f3e9a385299faef0459441ffa68249', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_workflow_authority_guard.py', 'source_blob': 'fe9cbfbddbcd885f706a8a8efebcd31e592e2590', 'source_sha256': 'e1d4f07633c8667ef82d4d70eae90705b4c76403a1148bcc15212488a9c680ed', 'whole_historical': False}))
+EXPECTED={'name': 'Porota rootless host', 'on': {'workflow_dispatch': {'inputs': {'operation': {'description': 'Read-only rootless physical inspection', 'type': 'choice', 'options': ['inspect'], 'default': 'inspect', 'required': True}}}}, 'permissions': {'contents': 'read'}, 'concurrency': {'group': 'porota-inspect-${{ github.run_id }}', 'cancel-in-progress': False}, 'jobs': {'host': {'environment': 'production', 'if': "${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.operation == 'inspect' }}", 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, 'steps': [{'name': 'Checkout exact inspected source', 'uses': 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683', 'timeout-minutes': 2, 'with': {'ref': '${{ github.sha }}', 'fetch-depth': 1, 'persist-credentials': False}}, {'name': 'Verify source before host credentials', 'shell': 'bash', 'run': 'set -Eeuo pipefail\ntest "$RUNNER_ENVIRONMENT" = github-hosted\ntest "$(git rev-parse HEAD)" = "$GITHUB_SHA"\n'}, {'name': 'Observe rootless host without mutation', 'env': {'DO_HOST': '${{ secrets.RC6_PRODUCTION_HOST }}', 'DO_USER': '${{ secrets.RC6_PRODUCTION_USER }}', 'DO_SSH_KEY': '${{ secrets.RC6_PRODUCTION_SSH_KEY }}', 'DO_KNOWN_HOSTS': '${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}', 'RC6_EXPECTED_DO_ID': '${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}', 'RC6_EXPECTED_DO_REGION': '${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}'}, 'shell': 'bash', 'run': 'set -Eeuo pipefail\npython3 -B -m scripts.rc6_managed_host_inspect --receipt "$RUNNER_TEMP/rootless-host.json"\n'}, {'name': 'Preserve bounded inspection evidence', 'if': 'always()', 'uses': 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', 'with': {'name': 'porota-rootless-host-${{ github.run_id }}-${{ github.run_attempt }}', 'path': '${{ runner.temp }}/rootless-host.json', 'retention-days': 30, 'if-no-files-found': 'error'}}]}}}
+
+class Hold(ValueError):pass
+
+def need(ok,code):
+    if not ok:raise Hold("MANAGED_INSPECT_SOURCE_"+code)
+
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+def canonical(value):return json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode("ascii")
+
+def verify_document(doc):
+    # Exact expected graph, including types, actor/ref, operation choice,
+    # pinned action SHAs, four ordered steps, only six step-local aliases,
+    # exact inspect command, bounded receipt and independent per-run mutex.
+    need(type(doc) is dict and canonical(doc)==canonical(EXPECTED),"WORKFLOW_SEMANTICS")
+    return {"scope":"MANAGED_SOURCE_INSPECTION_ONLY","release_authority":False,
+            "mutation_authority":False,"artifact_admission":False,"automatic_go":False,
+            "runtime":"NO_VERIFICADO"}
+
+def read(root,name):
+    # Descriptor-relative, no symlink/alias or FIFO while verifying the
+    # exact active source bytes. Caller has no arbitrary paths.
+    allowed={WORKFLOW,FIXTURE,INSPECTOR,INSPECTOR_TEST,MODULE,REGRESSION,*PAIRS}
+    need(name in allowed,"PATH")
+    root=Path(root).absolute()
+    need(not any(p.is_symlink() for p in (root,*root.parents)),"ROOT")
+    dirs=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK
+    try:
+        with ExitStack() as stack:
+            fd=os.open(root,dirs);stack.callback(os.close,fd)
+            parts=name.split("/")
+            for part in parts[:-1]:
+                fd=os.open(part,dirs,dir_fd=fd);stack.callback(os.close,fd)
+            leaf=os.open(parts[-1],flags,dir_fd=fd);stack.callback(os.close,leaf)
+            st=os.fstat(leaf)
+            need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and 0<st.st_size<=2*1024*1024,"REGULAR")
+            with os.fdopen(leaf,"rb",closefd=False) as stream:raw=stream.read(2*1024*1024+1)
+            end=os.fstat(leaf)
+            need(len(raw)==st.st_size and (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)==(end.st_dev,end.st_ino,end.st_size,end.st_mtime_ns,end.st_ctime_ns),"SOURCE_DRIFT")
+            return raw
+    except OSError:raise Hold("MANAGED_INSPECT_SOURCE_IO") from None
+
+def effective(pins,transition):
+    if transition is None:return pins
+    need(type(pins) is dict and transition==PAIRS,"SCOPE")
+    paths=set(pins)&set(PAIRS)
+    need(all(pins[p]==PAIRS[p][0] for p in paths),"PREDECESSOR")
+    return {**pins,**{p:PAIRS[p][1] for p in paths}}
+
+def project_plan(raw):
+    path="ops/policy/rc6-dual-suite-plan-v1.json"
+    need(type(raw) is bytes and sha(raw)==PAIRS[path][1],"PLAN_CURRENT")
+    doc=json.loads(raw);rows=doc["source_inventory"]
+    for prior,current in PLAN_ROWS:
+        matched=[i for i,row in enumerate(rows) if row["path"]==current["path"]]
+        need(len(matched)==1 and rows[matched[0]]==current,"PLAN_ROW")
+        rows[matched[0]]=prior
+    old=(json.dumps(doc,sort_keys=True,indent=2,ensure_ascii=True)+"\n").encode("ascii")
+    need(sha(old)==PAIRS[path][0],"PLAN_PREDECESSOR")
+    return old
+
+def observe(root, *, managed, inspector_sha256, module_sha256, yaml_load):
+    root=Path(root)
+    path=root/INSPECTOR
+    if not path.exists() and not path.is_symlink():return None
+    need(managed is True,"STAGE")
+    pins={WORKFLOW:WORKFLOW_CURRENT_SHA256,FIXTURE:WORKFLOW_PREVIOUS_SHA256,
+          INSPECTOR:inspector_sha256,INSPECTOR_TEST:INSPECTOR_TEST_SHA256,MODULE:module_sha256,REGRESSION:REGRESSION_SHA256,
+          **{name:pair[1] for name,pair in PAIRS.items()}}
+    for name,pin in pins.items():
+        need(type(pin) is str and len(pin)==64 and all(c in "0123456789abcdef" for c in pin)
+             and sha(read(root,name))==pin,"PIN")
+    verify_document(yaml_load(root/WORKFLOW))
+    project_plan(read(root,"ops/policy/rc6-dual-suite-plan-v1.json"))
+    return dict(PAIRS)

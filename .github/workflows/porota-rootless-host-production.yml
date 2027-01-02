@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Rootless prerequisites and read-only physical inspection
+        description: Read-only rootless physical inspection
         type: choice
-        options: [inspect, prepare, config_parent_repair]
+        options: [inspect]
         default: inspect
         required: true
 
@@ -14,83 +14,49 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.operation == 'inspect' && format('porota-inspect-{0}', github.run_id) || 'rc6-unified-paper-deploy' }}
+  group: porota-inspect-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
   host:
     environment: production
-    if: false
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.operation == 'inspect' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 5
     steps:
-      - name: Checkout exact main policy before host credentials
+      - name: Checkout exact inspected source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 2
         with:
           ref: ${{ github.sha }}
-          path: .rc6-main-policy
+          fetch-depth: 1
           persist-credentials: false
 
-      - name: Hold all rootless host operations after source-only bridge
-        id: legacy_admission
-        shell: bash
-        env:
-          OPERATION: ${{ inputs.operation }}
-        run: |
-          set -Eeuo pipefail
-          python3 -B .rc6-main-policy/scripts/rc6_main_legacy_hold.py \
-            --root .rc6-main-policy --operation "$OPERATION" --ref "$GITHUB_REF" \
-            --actor "$GITHUB_ACTOR" --triggering-actor "$GITHUB_TRIGGERING_ACTOR" \
-            --expected-sha "$GITHUB_SHA"
-          echo "allowed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout the exact admitted main source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Verify fixed-account, no-sudo mode-only repair contract
-        if: inputs.operation == 'config_parent_repair'
+      - name: Verify source before host credentials
         shell: bash
         run: |
           set -Eeuo pipefail
-          python3 -m unittest tests.test_rc6_preopen_config_parent_repair tests.test_porota_actions_host -q
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - name: Execute the versioned host operation
-        id: host_operation
+      - name: Observe rootless host without mutation
         env:
           DO_HOST: ${{ secrets.RC6_PRODUCTION_HOST }}
           DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
           DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
-          OPERATION: ${{ inputs.operation }}
+          RC6_EXPECTED_DO_ID: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}
+          RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
         shell: bash
         run: |
           set -Eeuo pipefail
-          [[ "$OPERATION" == inspect || "$OPERATION" == prepare || "$OPERATION" == config_parent_repair ]]
-          python3 -B -m scripts.porota_actions_host "$OPERATION" \
-            --receipt "$RUNNER_TEMP/rootless-host.json"
+          python3 -B -m scripts.rc6_managed_host_inspect --receipt "$RUNNER_TEMP/rootless-host.json"
 
-      - name: Preserve the observed host result
+      - name: Preserve bounded inspection evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: porota-rootless-host-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/rootless-host.json
+          path: ${{ runner.temp }}/rootless-host.json
           retention-days: 30
-          if-no-files-found: warn
-
-      - name: Report physical evidence without certifying an unobserved outcome
-        if: always()
-        shell: bash
-        run: |
-          python3 -B - <<'PY'
-          import json, os
-          from pathlib import Path
-          path = Path(os.environ['RUNNER_TEMP']) / 'rootless-host.json'
-          receipt = json.loads(path.read_text()) if path.is_file() else {'state': 'NO_VERIFICADO'}
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-              output.write('## Rootless host physical evidence\n\n```json\n' + json.dumps(receipt, indent=2) + '\n```\n')
-          PY
+          if-no-files-found: error

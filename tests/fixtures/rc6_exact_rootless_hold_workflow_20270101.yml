@@ -1,0 +1,96 @@
+name: Porota rootless host
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Rootless prerequisites and read-only physical inspection
+        type: choice
+        options: [inspect, prepare, config_parent_repair]
+        default: inspect
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.operation == 'inspect' && format('porota-inspect-{0}', github.run_id) || 'rc6-unified-paper-deploy' }}
+  cancel-in-progress: false
+
+jobs:
+  host:
+    environment: production
+    if: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact main policy before host credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: .rc6-main-policy
+          persist-credentials: false
+
+      - name: Hold all rootless host operations after source-only bridge
+        id: legacy_admission
+        shell: bash
+        env:
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -Eeuo pipefail
+          python3 -B .rc6-main-policy/scripts/rc6_main_legacy_hold.py \
+            --root .rc6-main-policy --operation "$OPERATION" --ref "$GITHUB_REF" \
+            --actor "$GITHUB_ACTOR" --triggering-actor "$GITHUB_TRIGGERING_ACTOR" \
+            --expected-sha "$GITHUB_SHA"
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the exact admitted main source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify fixed-account, no-sudo mode-only repair contract
+        if: inputs.operation == 'config_parent_repair'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m unittest tests.test_rc6_preopen_config_parent_repair tests.test_porota_actions_host -q
+
+      - name: Execute the versioned host operation
+        id: host_operation
+        env:
+          DO_HOST: ${{ secrets.RC6_PRODUCTION_HOST }}
+          DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
+          DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
+          OPERATION: ${{ inputs.operation }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$OPERATION" == inspect || "$OPERATION" == prepare || "$OPERATION" == config_parent_repair ]]
+          python3 -B -m scripts.porota_actions_host "$OPERATION" \
+            --receipt "$RUNNER_TEMP/rootless-host.json"
+
+      - name: Preserve the observed host result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: porota-rootless-host-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/rootless-host.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Report physical evidence without certifying an unobserved outcome
+        if: always()
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ['RUNNER_TEMP']) / 'rootless-host.json'
+          receipt = json.loads(path.read_text()) if path.is_file() else {'state': 'NO_VERIFICADO'}
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+              output.write('## Rootless host physical evidence\n\n```json\n' + json.dumps(receipt, indent=2) + '\n```\n')
+          PY

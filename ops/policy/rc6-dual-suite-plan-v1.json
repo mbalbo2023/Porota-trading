@@ -1030,11 +1030,11 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 51,
-      "declared_selector_sha256": "135f1c73a03b576b789b052c094cf49b6bad80284a4aaa77b8b4a4aab0eae4d9",
+      "declared_selector_sha256": "e27008365600fc2449026d4f3c13bbf4f4a4719af68a3ac11ba68b95adbd10c9",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "ff22765ec5ddcade4195ae9569e9048fd8ff8eb3",
-      "source_sha256": "89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed",
+      "source_blob": "c7147d39b5ab45ea4d9449c22f68b9b429440f34",
+      "source_sha256": "a74b48800747ffb4559113ba262435a75f7ab9931bffd014bec8063391c38c1f",
       "whole_historical": false
     },
     {
@@ -1354,8 +1354,8 @@
       "declared_selector_sha256": "41f35a7623436156382b09b0ab0f6c16a0f3e9a385299faef0459441ffa68249",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "80dc04a3e22d699c8813b2f3d15ddeaa7ed2c97b",
-      "source_sha256": "953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71",
+      "source_blob": "fe9cbfbddbcd885f706a8a8efebcd31e592e2590",
+      "source_sha256": "e1d4f07633c8667ef82d4d70eae90705b4c76403a1148bcc15212488a9c680ed",
       "whole_historical": false
     },
     {
