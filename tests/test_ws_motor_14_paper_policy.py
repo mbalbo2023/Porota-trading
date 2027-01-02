@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -198,7 +198,15 @@ def test_empty_family_responses_preserve_nonempty_last_known_good(tmp_path):
     assert any("EMPTY_UNEXPECTED" in item for item in result["errors"])
 
 
-def test_future_without_broker_margin_uses_full_notional_paper_reserve():
+def test_future_without_broker_margin_uses_full_notional_paper_reserve(monkeypatch):
+    # Replay at the same evidence cut used by bridge.normalize_group.
+    # The real expiry/capacity check still runs, not the wall clock of CI.
+    class ReplayDate(date):
+        @classmethod
+        def today(cls):
+            return NOW.date()
+
+    monkeypatch.setattr(derivatives, "date", ReplayDate)
     payload = {
         "currency": "ARS", "cash_multiplier": "1000", "quantity_min": "1",
         "quantity_step": "1", "underlying": "USDARS",
@@ -218,16 +226,28 @@ def test_future_without_broker_margin_uses_full_notional_paper_reserve():
     assert contract.paper_margin_policy == "CONSERVATIVE_NOTIONAL_RATE"
     assert contract.cash_required("1400", "1") == Decimal("1400000")
     assert contract.margin_deficit("1200000", "1", price="1400") == Decimal("200000")
-    spec = derivatives.describe_future("DLR/DIC26", {
+    future_payload = {
         "contractMultiplier": 1000,
         "paperMarginPolicy": "CONSERVATIVE_NOTIONAL_RATE",
         "paperMarginRate": 1,
         "expirationDate": "2026-12-31",
-    })
+    }
+    spec = derivatives.describe_future("DLR/DIC26", future_payload)
     assert spec.capable is True
     assert derivatives.size_future(
         10_000_000, spec, entry_price=1400, stop_price=1390,
         risk_pct=1, free_margin_ars=1_500_000) == 1
+    assert derivatives.size_future(
+        10_000_000, spec, entry_price=1400, stop_price=1390,
+        risk_pct=1, free_margin_ars=1_399_999) == 0
+    expired = derivatives.describe_future("DLR/DIC26", {
+        **future_payload, "expirationDate": "2026-09-28",
+    })
+    assert expired.capable is False
+    assert expired.blocking_code == "CAPACIDAD_VENCIMIENTO_EXPIRADO"
+    assert derivatives.size_future(
+        10_000_000, expired, entry_price=1400, stop_price=1390,
+        risk_pct=1, free_margin_ars=1_500_000) == 0
 
 
 def test_paper_only_route_invariants():

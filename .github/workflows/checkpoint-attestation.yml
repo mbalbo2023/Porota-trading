@@ -61,6 +61,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s tests -p 'test_rc6_main_pr_governance.py'
+          # The governance-only adoption PR runs the exact old trusted base.
+          # Every subsequent trusted base must carry and execute the new test.
+          if test "$(git rev-parse HEAD)" != '22937d5d15ad3b5c02784cc2e286f34785234cf1'; then
+            test -f tests/test_rc6_main_pr_scope_expansion.py
+            python3 -m unittest discover -s tests -p 'test_rc6_main_pr_scope_expansion.py'
+          fi
           if test -f scripts/rc6_main_transition_guard.py; then
             test -f tests/test_rc6_main_transition_guard.py
             python3 -m unittest discover -s tests -p 'test_rc6_main_transition_guard.py'
@@ -109,6 +115,14 @@ jobs:
           RECOVERY_WORKSTREAM = "RC6_323_RECOVERY_27E0E284_20261227"
           RECOVERY_PR_NUMBER = 1456
           RECOVERY_BRANCH = "ops/rc6-main-architecture-ci-20261227"
+          # Reviewed source-only enlargement for the one unified integration PR.
+          # This does not change ownership, authority, base/head or deploy rules.
+          # Keep the previously proven 1000-file bound; no generic allowance.
+          UNIFIED_MAX_FILES = 1000
+          UNIFIED_PR_NUMBER = 1499
+          UNIFIED_BRANCH = "rc6/323-integracion-unica-fix-forward-20261231"
+          UNIFIED_WORKSTREAM = "RC6_323_STAGEZP_UNIFIED_FIX_FORWARD_20270101"
+          UNIFIED_REPOSITORY_ID = 1338680554
           PAGE_SIZE = 100
 
 
@@ -123,6 +137,20 @@ jobs:
               return value
 
 
+          def unified_scope(pr):
+              if (type(pr.get("number")) is not int or pr["number"] != UNIFIED_PR_NUMBER
+                      or pr["base"]["ref"] != "main"
+                      or pr["head"]["ref"] != UNIFIED_BRANCH):
+                  return False
+              for side in ("base", "head"):
+                  repo = pr[side].get("repo")
+                  if (type(repo) is not dict or repo.get("full_name") != REPO
+                          or type(repo.get("id")) is not int
+                          or repo["id"] != UNIFIED_REPOSITORY_ID):
+                      return False
+              return field(pr.get("body") or "", "Workstream ID") == UNIFIED_WORKSTREAM
+
+
           def changed_paths(event, fetch_page):
               pr = event["pull_request"]
               total = pr.get("changed_files")
@@ -133,6 +161,9 @@ jobs:
                       and pr["head"]["ref"] == RECOVERY_BRANCH
                       and field(pr.get("body") or "", "Workstream ID") == RECOVERY_WORKSTREAM):
                   budget = RECOVERY_MAX_FILES
+              unified = unified_scope(pr)
+              if unified:
+                  budget = UNIFIED_MAX_FILES
               if type(total) is not int or not 1 <= total <= budget:
                   raise ValueError("MAIN_PR_FILES_BUDGET_OR_COUNT_INVALID")
               seen = set()
@@ -157,6 +188,12 @@ jobs:
                           changed.add(previous)
                   count += len(batch)
                   if count == total:
+                      # Prove terminal absence for the new expanded scope.
+                      # This is bounded by eleven pages at the 1000-file cap.
+                      if unified:
+                          terminal = fetch_page(page + 1)
+                          if type(terminal) is not list or terminal:
+                              raise ValueError("MAIN_PR_FILES_PAGINATION_MISMATCH")
                       return changed
                   if count > total or len(batch) != PAGE_SIZE:
                       raise ValueError("MAIN_PR_FILES_PAGINATION_MISMATCH")
@@ -291,6 +328,20 @@ jobs:
                       raise ValueError("MAIN_PR_OVERLAPPING_ACTIVE_LEASE")
 
 
+          def verify_current_snapshot(event, current):
+              pr = event["pull_request"]
+              if any(current[side]["sha"] != pr[side]["sha"] for side in ("base", "head")):
+                  raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")
+              # PR metadata/roster may change without advancing either Git SHA.
+              # The expanded scope requires an unchanged authenticated snapshot.
+              if unified_scope(pr) and (
+                      not unified_scope(current)
+                      or type(current.get("changed_files")) is not int
+                      or any(current.get(key) != pr.get(key)
+                             for key in ("number", "changed_files", "body"))):
+                  raise ValueError("MAIN_PR_UNIFIED_METADATA_DRIFT")
+
+
           def main():
               with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as handle:
                   event = json.load(handle)
@@ -329,8 +380,7 @@ jobs:
               current = fetch_json(api + "/pulls/" + str(number), token, 1024 * 1024)
               if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
                   bridge.verify_current_refs(event, current, lambda path: fetch_json(api + path, token, 1024 * 1024))
-              if any(current[side]["sha"] != event["pull_request"][side]["sha"] for side in ("base", "head")):
-                  raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")
+              verify_current_snapshot(event, current)
               if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
                   print("RC6_MAIN_BRIDGE=GREEN|scope=SOURCE_ONLY|deploy_authorized=false|runtime=NO_VERIFICADO")
               print("MAIN_PR_OWNERSHIP_METADATA=GREEN|workstream=" + workstream)
