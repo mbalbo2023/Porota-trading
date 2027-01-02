@@ -123,7 +123,7 @@ jobs:
 
       - name: Setup locked source regression Python
         if: steps.scope.outputs.scope == 'APPLICATION'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12.16'
 
@@ -343,7 +343,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup control-plane Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
