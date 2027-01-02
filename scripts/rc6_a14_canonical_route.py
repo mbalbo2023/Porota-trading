@@ -19,10 +19,10 @@ from scripts import rc6_a14_phase_capture_plugin as phase
 HISTORY = "22937d5d15ad3b5c02784cc2e286f34785234cf1"
 TREE = "6b988a4ec59850754cb53e2b0df0d9aa0f50de2c"
 PLAN = "ops/policy/rc6-a14-historical-current-route-intent.json"
-PLAN_SHA256 = "33b1d72114d428addfffe744a1c996a18408efba9a0ec8dd64e06ab41f3b695f"
+PLAN_SHA256 = "c91bab406887509f2c902487f806c9e2197fc56be7deaafc59d995028e2161b7"
 CENSUSES = {"control": (503, "6721f6767320f2f0d3e161ef897ab794d1055d6d75d152b42ec04a7a226e281c"),
             "product": (659, "522ace782cb6038503e241dbb80977e9e19ceede252893b8f3edd777cc8a8956")}
-COUNTS = {"control": 258, "product": 351}
+COUNTS = {"control": 258, "product": 353}
 P1_REQUIRED = frozenset(('tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_actual_deploy_orders_both_inode_gates_around_load_before_mapping', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_actual_host_binds_policy_before_any_host_mutation', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_actual_marker_publication_keeps_release_manifest_and_paper_guards', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_policy_is_the_source_and_guard_uses_available_not_total_free', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_release_policy_must_match_manifest_exact_bytes_and_size', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_rootless_guard_measures_actual_filesystem_and_fails_closed', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_stage_accepts_exact_floor_preserving_byte_gate', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_stage_blocks_low_available_inodes_despite_ample_bytes_and_ffree', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_stage_only_mode_checks_actual_staging_not_store', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_stage_unknown_inodes_unusable', 'tests/test_rc6_canonical_inode_reserve.py::CanonicalInodeReserveTest::test_unrelated_checkout_cannot_choose_policy_or_connect'))
 ROOT = Path(__file__).resolve().parents[1]
 class Hold(ValueError): pass
@@ -51,10 +51,10 @@ def parse_plan(raw):
                  phase.digest(old) == row["old_node_sha256"], "MAP")
             result[r][old] = current
         c,p=result["control"],result["product"]
-        need({r:len(x) for r,x in result.items()} == COUNTS and len(set(c)|set(p)) == 352 and
+        need({r:len(x) for r,x in result.items()} == COUNTS and len(set(c)|set(p)) == 354 and
              len(set(c)&set(p)) == 257 and all(c[n]==p[n] for n in set(c)&set(p)), "ROLE_GEOMETRY")
         all_map={**c,**p}
-        need(len(set(all_map.values()))==352 and not set(all_map)&set(all_map.values()), "ONE_TO_ONE")
+        need(len(set(all_map.values()))==354 and not set(all_map)&set(all_map.values()), "ONE_TO_ONE")
         return result
     except Hold: raise
     except (ValueError,KeyError,TypeError,AttributeError): raise Hold("A14_ROUTE_PLAN") from None

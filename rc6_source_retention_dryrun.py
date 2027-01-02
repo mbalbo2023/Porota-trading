@@ -276,11 +276,18 @@ def retention_dryrun(manifest: Mapping, *, as_of, checkpoint: Mapping | None = N
             blocking.add("RETENTION_IN_WINDOW")
         if linked:
             blocking.add("RETENTION_PINNED_BY_CONSUMER")
-        if (day is not None and day < cutoff
-                and retained_object_users.get(row.get("raw_sha256"), set()) - {version_id}):
-            blocking.add("RETENTION_RAW_OBJECT_SHARED_WITH_RETAINED")
-        if row.get("raw_sha256") in exported_objects:
-            blocking.add("RETENTION_RAW_OBJECT_PINNED_BY_EXPORT")
+        raw = row.get("raw_sha256")
+        # Invalid raw lineage has already been classified as HOLD; avoid
+        # hashing malformed JSON lists/objects as dictionary or set keys.
+        if isinstance(raw, str) and HEX64.fullmatch(raw):
+            users = retained_object_users.get(raw)
+            # Equivalent to users - {version_id}, without allocating a
+            # potentially large copy per expired version of a shared object.
+            if (day is not None and day < cutoff and users
+                    and (len(users) > 1 or version_id not in users)):
+                blocking.add("RETENTION_RAW_OBJECT_SHARED_WITH_RETAINED")
+            if raw in exported_objects:
+                blocking.add("RETENTION_RAW_OBJECT_PINNED_BY_EXPORT")
         if not complete or missing_scopes or missing_reference_ids:
             blocking.add("RETENTION_INVENTORY_OR_PIN_COVERAGE_UNVERIFIED")
         state = ("RETAIN_IN_WINDOW" if day is not None and day >= cutoff

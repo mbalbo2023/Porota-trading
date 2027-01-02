@@ -40,22 +40,33 @@ MAX_EXTRACTED = 16 * 1024**3
 ADMIT = 'Managed protected-main CI admission'
 PRODUCT = 'Isolated source product regression (no release artifact)'
 CONTROL = 'Independent current and historical control regression'
+SELECTOR = 'V3 exact immutable V2 and current selector witness (source only)'
 ARTIFACT_GATE = 'Exact artifact predeploy gate'
 UPLOAD = 'Upload one validated artifact'
 CI_REQUIRED = {
     'Infrastructure preflight': ('Checkout', 'Validate repository safety', 'Verify exact tracked source credential policy'),
     PRODUCT: ('Checkout exact candidate source', 'Identify exact application source scope',
-              'Setup locked source regression Python', 'Execute exact source product quorum in isolated hosted runner'),
+              'Setup locked source regression Python', 'Acquire exact authenticated historical product source evidence',
+              'Execute exact source product quorum in isolated hosted runner'),
     CONTROL: ('Checkout exact candidate source for control tests', 'Identify exact application source scope',
               'Checkout immutable historical control tests for application-tree transition',
-              'Setup control-plane Python 3.11', 'Validate pinned control-plane dependencies',
+              'Setup control-plane Python 3.11', 'Acquire exact authenticated historical control source evidence',
+              'Validate pinned control-plane dependencies',
               'Install pinned control-plane test dependencies', 'Compile control-plane code',
               'Validate the held workflow catalogue and documentation authority', 'Run discovered control-plane tests',
               'Record scope of this result'),
+    SELECTOR: ('Checkout exact .rc6-v3-current-control', 'Checkout exact .rc6-v3-immutable-v2',
+               'Select reviewed Python', 'Install pinned control dependencies',
+               'Run both exact source fixture partitions', 'Preserve sanitized non-authorizing selector witness'),
     'Repository tests / application when present': ('Require independent source regression quorum',),
 }
 CI_OBSERVATIONS = frozenset(('Observe control dependency bytes only (HOLD)',
                              'Observe stock Ubuntu 26.04 runner capabilities only (HOLD)'))
+# These observations are constrained to the exact draft pull_request by their
+# reviewed job predicates. They must never run on the protected-main push
+# whose completed CI result authorizes managed release admission.
+CI_PUSH_SKIPPED_OBSERVATIONS = frozenset(('Observe V3 legacy product routes only (HOLD)',
+    'Observe V3 legacy control routes only (HOLD)', 'Authenticate prior exact V3 route diagnostics (HOLD)'))
 PREDEPLOY_REQUIRED = {
     ADMIT: ('Verify exact protected-main CI quorum',),
     ARTIFACT_GATE: ('Build candidate exactly once', 'Test code and actual PAPER HTTP behavior on the same image',
@@ -215,10 +226,12 @@ def _steps(job, required, began, ended):
     return windows
 
 
-def _jobs(capture, run_id, source, required, observations, window):
+def _jobs(capture, run_id, source, required, observations, window, *, skipped_observations=()):
     result = capture.get(f'/actions/runs/{run_id}/attempts/1/jobs?per_page=100')
     rows = result.get('jobs')
-    names = set(required) | set(observations)
+    require(not (set(required) & set(observations) or set(required) & set(skipped_observations)
+                 or set(observations) & set(skipped_observations)), 'JOB_POLICY')
+    names = set(required) | set(observations) | set(skipped_observations)
     require(type(rows) is list and type(result.get('total_count')) is int and
             len(rows) == result['total_count'] == len(names), 'JOB_SET')
     jobs, step_windows = {}, {}
@@ -230,6 +243,9 @@ def _jobs(capture, run_id, source, required, observations, window):
                 row.get('head_sha') == source and row.get('status') == 'completed', 'JOB_IDENTITY')
         name = row['name']
         jobs[name] = row
+        if name in skipped_observations:
+            require(row.get('conclusion') == 'skipped', 'OBSERVATION_JOB_RESULT')
+            continue
         if name in observations:
             require(row.get('conclusion') in ('success', 'skipped'), 'OBSERVATION_JOB_RESULT')
             continue
@@ -253,8 +269,9 @@ def _control(capture, repository, source, ci_run_id, predeploy_run_id, *, comple
     pd_window = _run(capture, run_id=predeploy_run_id, workflow_id=pd_id, source=source,
                      path=PREDEPLOY_PATH, name=PREDEPLOY_NAME, event='workflow_dispatch', completed=completed)
     require(ci_window[1] <= pd_window[0], 'CI_BEFORE_PREDEPLOY')
-    jobs, _ = _jobs(capture, ci_run_id, source, CI_REQUIRED, CI_OBSERVATIONS, ci_window)
-    # Observations have no authority. The required summary follows all three
+    jobs, _ = _jobs(capture, ci_run_id, source, CI_REQUIRED, CI_OBSERVATIONS, ci_window,
+                    skipped_observations=CI_PUSH_SKIPPED_OBSERVATIONS)
+    # Observations have no authority. The required summary follows all four
     # primary independent jobs, whose own exact steps succeeded.
     summary = jobs['Repository tests / application when present']
     require(all(_timestamp(jobs[name]['completed_at']) <= _timestamp(summary['started_at'])

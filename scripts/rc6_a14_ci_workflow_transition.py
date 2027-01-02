@@ -1,6 +1,6 @@
-"""Exact inverse for the two existing source CI jobs, source-only.
-No new workflow, role, release or admission privilege. Old V3 workflow
-semantics and bytes must be recovered exactly, never repinned in history.
+"""Exact inverse for source-only CI and one non-authorizing observation job.
+No new workflow, release or admission privilege. Recover previous route and
+old V3 workflow semantics and bytes exactly, never repin historical evidence.
 """
 from copy import deepcopy
 import hashlib,json
@@ -14,9 +14,13 @@ def digest(raw):return hashlib.sha256(raw).hexdigest()
 def semantic(value):return digest(json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode("ascii"))
 
 OLD_RAW="832537daead07ffbbf8c8fd084ad86181474bd8738a24d6608625ba203d6eb18"
-NEW_RAW="c74dc9437fdd32e44eb4f22a580fab5e01852a0e10ea68f5b8608369f4aec864"
+SOURCE_ROUTE_RAW="c74dc9437fdd32e44eb4f22a580fab5e01852a0e10ea68f5b8608369f4aec864"
+NEW_RAW="7186d8b661a2b872339ad5ed78cad6539bcb4fd21e2fb114849f7659b72989bc"
+SUPPLEMENT_JOB="a14-provisioner-history"
+SUPPLEMENT_RAW="b27aec82a1188f509482cb20273722d307c5e8255166e074555f555d2ef14c2c"
 OLD_SEM="6966438fbba98ae478b41e3b2548872c241da2a31a20d79fd6950e5741ddcd87"
-NEW_SEM="f6dd978cdf9a11030727e0e13011bdbc64f1d4da91a5f2020bdfd2c78d6a591a"
+SOURCE_ROUTE_SEM="f6dd978cdf9a11030727e0e13011bdbc64f1d4da91a5f2020bdfd2c78d6a591a"
+NEW_SEM="148ffbe0f53ef663bd917da470f61d8efcc5cbabf46ee5e51bc3e47337644c7f"
 
 # Exact line offsets and byte spans in the fixed current source, reviewed
 # against StageZI. Old V3 source bytes are preserved by inverse.
@@ -24,6 +28,13 @@ HUNKS=((89, 92, b'    permissions:\n      contents: read\n      actions: read\n'
 
 def project_raw(raw):
     need(type(raw) is bytes and digest(raw)==NEW_RAW,"CURRENT_RAW")
+    first=b"  "+SUPPLEMENT_JOB.encode("ascii")+b":\n"
+    last=b"  application:\n"
+    need(raw.count(first)==raw.count(last)==1 and raw.index(first)<raw.index(last),"SUPPLEMENT_JOB")
+    left=raw.index(first); right=raw.index(last)
+    need(digest(raw[left:right])==SUPPLEMENT_RAW,"SUPPLEMENT_RAW")
+    raw=raw[:left]+raw[right:]
+    need(digest(raw)==SOURCE_ROUTE_RAW,"SOURCE_ROUTE_PREDECESSOR")
     lines=raw.splitlines(keepends=True)
     for start,end,after,before in reversed(HUNKS):
         need(b"".join(lines[start:end])==after,"HUNK")
@@ -36,6 +47,9 @@ def project_semantic(value):
     need(type(value) is dict and semantic(value)==NEW_SEM,"CURRENT_SEMANTIC")
     old=deepcopy(value)
     jobs=old["jobs"]
+    need(SUPPLEMENT_JOB in jobs and SUPPLEMENT_JOB not in jobs["application"]["needs"],"SUPPLEMENT_NON_AUTHORIZING")
+    del jobs[SUPPLEMENT_JOB]
+    need(semantic(old)==SOURCE_ROUTE_SEM,"SOURCE_ROUTE_PREDECESSOR")
     for role in ("product","control"):
         job=jobs[role+"-source"]
         need(job.pop("permissions")=={"contents":"read","actions":"read"},"PERMISSIONS")

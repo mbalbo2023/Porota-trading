@@ -1285,6 +1285,234 @@ jobs:
         retention-days: 7
         overwrite: false
 
+  a14-provisioner-history:
+    name: Observe supplemental provisioner history only (HOLD)
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    needs: infrastructure
+    timeout-minutes: 80
+    env:
+      EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+    - name: Checkout exact candidate source
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      timeout-minutes: 5
+      with:
+        ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Identify exact application source scope
+      id: scope
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+        test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        echo "source_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+        if test -f requirements.txt && test -f entrypoint.py; then
+          echo "scope=APPLICATION" >> "$GITHUB_OUTPUT"
+        elif test ! -e requirements.txt && test ! -e entrypoint.py; then
+          echo "scope=CONTROL_PLANE_ONLY" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::Partial application source"
+          exit 1
+        fi
+    - name: Setup locked source regression Python
+      if: steps.scope.outputs.scope == 'APPLICATION'
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: 3.12.16
+    - name: Execute exact immutable provisioner phase observation
+      if: steps.scope.outputs.scope == 'APPLICATION'
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        umask 077
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+        test "$(python -c 'import platform; print(platform.python_version())')" = 3.12.16
+        repo="$(pwd -P)"
+        sha="$(git rev-parse HEAD)"
+        tree="$(git rev-parse 'HEAD^{tree}')"
+        test "$sha" = "$EXPECTED_CANDIDATE_SHA"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        # Source-only product tests require exact replay objects, not all refs.
+        custody_pins=(dd22a1b0761cc4f231813edb6b502d1dd21bb8de 5116bd6a51f06c34d5d238bc8ab5fae019e026ee 22937d5d15ad3b5c02784cc2e286f34785234cf1)
+        case "$(git remote get-url origin)" in
+          https://github.com/mbalbo2023/Porota-trading|https://github.com/mbalbo2023/Porota-trading.git) ;;
+          *) exit 2 ;;
+        esac
+        if timeout --kill-after=15s 180s git fetch --no-tags --depth=1 -- origin "${custody_pins[@]}"; then
+          :
+        else
+          rc=$?
+          printf '::error::SOURCE_GIT_CUSTODY_FETCH_FAILED|exit=%s\n' "$rc"
+          exit "$rc"
+        fi
+        for pin in "${custody_pins[@]}"; do
+          test "$(git cat-file -t "$pin")" = commit
+          git update-ref "refs/rc6-custody/$pin" "$pin"
+        done
+        test "$(git rev-parse HEAD)" = "$sha"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+        test -z "$(git status --porcelain --untracked-files=all)"
+        # Match the production UID/GID contract on actual test files, not the
+        # hosted runner account (whose numeric identity is not contractual).
+        uid=1000; gid=1000
+        scratch="$(mktemp -d /var/tmp/r6.XXXXXX)"
+        [[ "$scratch" =~ ^/var/tmp/r6\.[A-Za-z0-9]{6}$ ]]
+        test "$(realpath -e -- "$scratch")" = "$scratch"
+        scratch_identity="$(stat -c '%d:%i' -- "$scratch")"
+        overlay=/run/rc6-archive-sdk
+        overlay_created=false
+        cleanup() {
+          rc=$?
+          trap - EXIT
+          if "$overlay_created"; then
+            sudo rm -rf --one-file-system -- "$overlay" || rc=1
+          fi
+          if [[ "$scratch" =~ ^/var/tmp/r6\.[A-Za-z0-9]{6}$ ]] && ! test -L "$scratch" &&
+             test "$(sudo stat -c '%d:%i' -- "$scratch")" = "$scratch_identity"; then
+            sudo rm -rf --one-file-system -- "$scratch" || rc=1
+          else
+            rc=1
+          fi
+          exit "$rc"
+        }
+        trap cleanup EXIT
+        test "$(findmnt -n -o FSTYPE -T "$scratch")" = ext4
+        test "$(df -PB1 "$scratch" | awk 'END {print $4}')" -ge 4697620480
+        mkdir -m 700 "$scratch/home" "$scratch/home/cache" "$scratch/home/config" "$scratch/home/runtime"
+        # Re-create tracked bytes and local Git objects without copying the
+        # original checkout's ignored files, config, remotes or hardlinks.
+        # All Git commands here execute as the original non-root runner.
+        copy_candidate() {
+          local original="$1" target="$2" expected_sha="$3" expected_tree="$4" links actual pin
+          shift 4
+          local -A seen_pins=()
+          test ! -e "$target"
+          test ! -L "$target"
+          local -a git_clean=(/usr/bin/env -i PATH=/usr/bin:/bin
+            HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+            /usr/bin/git -c core.hooksPath=/dev/null)
+          "${git_clean[@]}" clone --local --no-hardlinks --no-checkout --no-tags --template= --no-recurse-submodules -- "$original" "$target"
+          # A shallow clone may omit disconnected commits despite --local.
+          for pin in "$@"; do
+            [[ "$pin" =~ ^[a-f0-9]{40}$ ]] || return 2
+            test -z "${seen_pins[$pin]:-}" || return 2
+            seen_pins[$pin]=1
+            test "$("${git_clean[@]}" -C "$original" cat-file -t "$pin")" = commit || return 2
+            timeout --kill-after=5s 45s "${git_clean[@]}" -C "$target" fetch --no-tags --depth=1 -- "$original" "$pin" || return 2
+            "${git_clean[@]}" -C "$target" update-ref "refs/rc6-custody/$pin" "$pin" || return 2
+            test "$("${git_clean[@]}" -C "$target" rev-parse "refs/rc6-custody/$pin")" = "$pin" || return 2
+            test "$("${git_clean[@]}" -C "$target" cat-file -t "$pin")" = commit || return 2
+          done
+          "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"
+          "${git_clean[@]}" -C "$target" remote remove origin
+          actual="$("${git_clean[@]}" -C "$target" rev-parse HEAD)"
+          test "$actual" = "$expected_sha"
+          actual="$("${git_clean[@]}" -C "$target" rev-parse 'HEAD^{tree}')"
+          test "$actual" = "$expected_tree"
+          actual="$("${git_clean[@]}" -C "$target" status --porcelain --untracked-files=all)"
+          test -z "$actual"
+          actual="$("${git_clean[@]}" -C "$target" remote)"
+          test -z "$actual"
+          # Only key names: never disclose the values of Git settings.
+          actual="$("${git_clean[@]}" -C "$target" config --local --name-only --list)"
+          if grep -Eiq '^(http\.|credential\.|url\.|core\.sshcommand$)' <<< "$actual"; then
+            return 1
+          fi
+          test -d "$target/.git"
+          test ! -L "$target/.git"
+          for name in alternates http-alternates; do
+            test ! -e "$target/.git/objects/info/$name"
+            test ! -L "$target/.git/objects/info/$name"
+          done
+          links="$(find -P "$target" -type f -links +1 -print -quit)"
+          test -z "$links"
+        }
+        copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"
+        copy_candidate "$repo" "$scratch/legacy" 22937d5d15ad3b5c02784cc2e286f34785234cf1 6b988a4ec59850754cb53e2b0df0d9aa0f50de2c "${custody_pins[@]}"
+        repo="$scratch/repo"
+        # Root must never execute the candidate. Transfer only this fresh,
+        # validated private scratch (never the original checkout).
+        sudo chown -hR -P "$uid:$gid" -- "$scratch"
+        py="$(command -v python)"
+        pybin="$(dirname "$py")"
+        # Root is used only to configure a transient runner namespace and
+        # drop privileges before invoking candidate Python/compilers.
+        launch() {
+          mode="$1"; shift
+          envargs=(HOME="$scratch/home" PATH="$pybin:/usr/bin:/bin"
+            RUNNER_TEMP="$scratch" TMPDIR="$scratch"
+            GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=mbalbo2023/Porota-trading
+            PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHASHSEED=0 TZ=UTC
+            LC_ALL=C.UTF-8 LANG=C.UTF-8
+            OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+            XDG_CACHE_HOME="$scratch/home/cache" XDG_CONFIG_HOME="$scratch/home/config"
+            XDG_RUNTIME_DIR="$scratch/home/runtime" MPLCONFIGDIR="$scratch/home/cache"
+            POROTA_MODE=PRODUCTION_PAPER POROTA_EXECUTION_MODE=SIMULATION)
+          drop=(/usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs
+            --bounding-set=-all --inh-caps=-all --ambient-caps=-all
+            /usr/bin/env -i --chdir="$repo" "${envargs[@]}")
+          if test "$mode" = offline; then
+            sudo unshare --net --fork /bin/bash -ceu 'ip link set lo up; exec "$@"' bash "${drop[@]}" "$@"
+          elif test "$mode" = download; then
+            sudo "${drop[@]}" "$@"
+          else
+            return 2
+          fi
+        }
+        actual_uid="$(launch offline /usr/bin/id -u)"
+        actual_gid="$(launch offline /usr/bin/id -g)"
+        test "$actual_uid" = 1000
+        test "$actual_gid" = 1000
+        printf 'SOURCE_PRODUCT_EXECUTION_IDENTITY|uid=%s|gid=%s\n' "$actual_uid" "$actual_gid"
+        # Only manifest-pinned input downloads may use the network.
+        launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile runtime --root "$scratch/runtime"
+        launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile archive --root "$scratch/archive"
+        launch offline "$py" -B scripts/porota_dependency_wheelhouse.py build --profile runtime --root "$scratch/runtime"
+        launch offline "$py" -B scripts/porota_dependency_wheelhouse.py build --profile archive --root "$scratch/archive"
+        launch offline "$py" -m venv "$scratch/venv"
+        vpy="$scratch/venv/bin/python"
+        launch offline "$vpy" -m pip uninstall --yes wheel setuptools
+        launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --no-cache-dir -r "$scratch/runtime/hashed.lock" -c requirements.lock.txt
+        launch offline "$vpy" -m pip check
+        launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile runtime
+        # Canonical archival overlay is unique to this disposable runner.
+        test ! -e "$overlay"
+        test ! -L "$overlay"
+        sudo install -d -m 0755 -o "$uid" -g "$gid" "$overlay"
+        overlay_created=true
+        launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --target "$overlay" -r "$scratch/archive/hashed.lock"
+        launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile archive --overlay "$overlay"
+        overlay_links="$(sudo find -P "$overlay" -type l -print -quit)"
+        test -z "$overlay_links"
+        sudo chown -hR -P root:root -- "$overlay"
+        sudo chmod -R a-w,a+rX "$overlay"
+        include="$(launch offline "$vpy" -c 'import sysconfig;print(sysconfig.get_path("include"))')"
+        launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so
+        # Unlike the old diagnostic, the historic checkout must stay byte-clean.
+        test -z "$(launch offline /usr/bin/git -C "$scratch/legacy" status --porcelain --untracked-files=all)"
+        test "$(sha256sum "$repo/scripts/rc6_a14_provisioner_supplement.py" | cut -d' ' -f1)" = "067e50c0738607bbd96b4a2ef9c03a5b40af1b460a22947bcb37d5ad0dd983c7"
+        test "$(sha256sum "$repo/scripts/rc6_a14_phase_capture_plugin.py" | cut -d' ' -f1)" = "2ac11af9c30b1fc269d9fe874193647e64fff02bdad1f2bfa178fc1680ffbbf2"
+        diagnostic="$RUNNER_TEMP/rc6-a14-provisioner-supplement.json"
+        test ! -e "$diagnostic"; test ! -L "$diagnostic"
+        launch offline "$vpy" -B -m scripts.rc6_a14_provisioner_supplement --source "$sha" --tree "$tree" --workflow-sha "$GITHUB_WORKFLOW_SHA" --event "$GITHUB_EVENT_NAME" --job "$GITHUB_JOB" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" > "$diagnostic"
+        test -s "$diagnostic"; test "$(stat -c %a "$diagnostic")" = 600
+        echo 'A14_PROVISIONER_SUPPLEMENT=OBSERVATION_ONLY|selector=HOLD|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
+    - name: Preserve supplemental provisioner observation (HOLD)
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      timeout-minutes: 3
+      with:
+        name: rc6-a14-provisioner-supplement-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/rc6-a14-provisioner-supplement.json
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: false
+    permissions:
+      contents: read
   application:
     name: Repository tests / application when present
     runs-on: ubuntu-latest

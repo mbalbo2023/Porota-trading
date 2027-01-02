@@ -485,8 +485,17 @@ class SampleMaterializer:
 
 def archive_raw(c,*,origin,row_key,payload,recorded_at,quality='UNVERIFIED'):
     body=canonical(payload)
-    return c.execute('INSERT OR IGNORE INTO historical_raw_archive VALUES(NULL,?,?,?,?,?,?)',
-        (origin,row_key,fingerprint(payload),stamp(recorded_at),quality,body)).rowcount==1
+    digest=fingerprint(payload)
+    # The existing exact-key uniqueness is also the idempotence boundary.
+    # SQLite AUTOINCREMENT advances its sequence on INSERT OR IGNORE even
+    # when the duplicate row is discarded. Filter that same key inside the
+    # atomic insert so replay leaves both the archive and its sequence alone.
+    return c.execute('''INSERT OR IGNORE INTO historical_raw_archive
+        SELECT NULL,?,?,?,?,?,? WHERE NOT EXISTS (
+            SELECT 1 FROM historical_raw_archive
+            WHERE origin=? AND row_key=? AND body_hash=?)''',
+        (origin,row_key,digest,stamp(recorded_at),quality,body,
+         origin,row_key,digest)).rowcount==1
 
 
 def record_guarded_current_sample(store, identity, capture, *, priority, as_of,

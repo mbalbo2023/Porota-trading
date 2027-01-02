@@ -164,7 +164,8 @@ def _market_clock(key, row, now):
         if (not all((observed,trade,book,received)) or not trade <= received <= observed <= now
                 or book > observed or event.get("identity") != list(key)
                 or _clock(event.get("trade_at")) != trade
-                or not re.fullmatch(r"[0-9a-f]{64}", str(event.get("gateway_generation")))):
+                or not isinstance(event.get("gateway_generation"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", event["gateway_generation"])):
             return MISSING
     except (ValueError,TypeError,RecursionError):
         return MISSING

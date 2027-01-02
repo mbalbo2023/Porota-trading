@@ -164,3 +164,20 @@ def test_advanced_catalog_origin_cannot_inherit_prior_positive_candidate(db):
     assert result["families"]["FCI"]["catalog_eligible"] == 1
     assert result["runtime_entry_authority"] is False
     assert audit.acceptable_family_readiness(result)
+
+
+@pytest.mark.parametrize("generation", [int("1"*64), "1"*64])
+def test_market_clock_requires_native_generation_string(db, generation):
+    key = ["PRIVATE_FIXTURE", "ACCIONES", "BYMA", "ARS", "INMEDIATA"]
+    witness = {"identity": key, "trade_at": STAMP, "received_at": STAMP,
+               "gateway_generation": generation}
+    db.execute("UPDATE market_snapshots SET iol_trade_evidence=? WHERE asset_class='ACCIONES'",
+               (json.dumps(witness),))
+    proof = observe(db)
+    family = proof["families"]["ACCIONES"]
+    assert proof["state"] == "OBSERVED"  # census does not claim market authority
+    assert proof["runtime_entry_authority"] is False
+    expected = "FRESH" if isinstance(generation, str) else "NO_VERIFICADO"
+    assert family["iol_market_clocks"][expected] == 1
+    assert family["eligible_with_fresh_iol_market_clocks"] == int(expected == "FRESH")
+    assert audit.acceptable_family_readiness(proof)

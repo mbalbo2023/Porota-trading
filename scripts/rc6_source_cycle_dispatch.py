@@ -508,10 +508,18 @@ def _iol_effects(marker: str, *, funds: bool = False) -> dict:
     else:
         names.update(BATCH="batch_symbols", BATCH_READY="batch_ready", BATCH_FRESH="batch_provider_fresh")
     counts = {name: "NO_VERIFICADO" for name in names.values()}
+    seen = set()
     for field in marker.split():
         key, _, value = field.partition("=")
-        if key in names and 0 < len(value) <= 12 and value.isascii() and value.isdecimal():
+        if key not in names:
+            continue
+        if key in seen:
+            # A repeated field cannot be an independent per-run receipt.
+            # Never let a later value replace the first, even if identical.
+            counts[names[key]] = "NO_VERIFICADO"
+        elif 0 < len(value) <= 12 and value.isascii() and value.isdecimal():
             counts[names[key]] = int(value)
+        seen.add(key)
     total, oauth = counts["wire_calls"], counts["oauth_calls"]
     counts["market_calls"] = total - oauth if type(total) is int and type(oauth) is int and oauth <= total else "NO_VERIFICADO"
     return counts
@@ -553,10 +561,11 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
                         "stages": {"fci": "EXECUTION_UNVERIFIED"}, "real_orders_sent": 0}
             markers = [line for line in (child.stdout or "").splitlines()
                        if line.startswith("IOL_FUND_COLLECTION=")]
-            marker = markers[0] if len(markers) == 1 else ""
-            effects = _iol_effects(marker if child.returncode == 0 else "", funds=True)
-            prefix, separator, _ = marker.partition(" ")
-            collection = prefix.removeprefix("IOL_FUND_COLLECTION=") if separator else ""
+            marker = markers[0] if len(markers) == 1 and len(markers[0]) <= 2048 else ""
+            # Use the same unique-field receipt rule and size bound as the
+            # ordinary IOL dispatcher and the existing FCI release parser.
+            collection = _marker_field(marker, "IOL_FUND_COLLECTION") if " " in marker else None
+            effects = _iol_effects(marker if child.returncode == 0 and collection is not None else "", funds=True)
             after = _published_file_identity(output)
             if child.returncode == 0 and collection in {"UPDATED", "DEFERRED"}:
                 if after is None or after == before:
@@ -570,9 +579,9 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
                         state = "SOURCE_EFFECT_UNVERIFIED"
                     else:
                         state = "OBSERVED_NO_NAV" if effects["nav_values"] == 0 else "OK"
-            elif child.returncode == 0 and marker.startswith("IOL_FUND_COLLECTION=NOT_DUE "):
+            elif child.returncode == 0 and collection == "NOT_DUE":
                 state = "NOT_DUE" if after == before else "UNEXPECTED_PUBLICATION"
-            elif child.returncode == 0 and marker.startswith("IOL_FUND_COLLECTION=UNAVAILABLE "):
+            elif child.returncode == 0 and collection == "UNAVAILABLE":
                 state = "SOURCE_UNAVAILABLE"
             else:
                 state = "COLLECTOR_NOT_COMPLETED"

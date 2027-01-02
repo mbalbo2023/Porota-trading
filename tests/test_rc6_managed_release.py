@@ -7,7 +7,9 @@ from scripts import rc6_managed_release as managed
 def test_managed_contract_exports_exact_primary_jobs_and_receipt():
     assert set(managed.CI_REQUIRED) == {
         'Infrastructure preflight', 'Isolated source product regression (no release artifact)',
-        'Independent current and historical control regression', 'Repository tests / application when present'}
+        'Independent current and historical control regression',
+        'V3 exact immutable V2 and current selector witness (source only)',
+        'Repository tests / application when present'}
     assert set(managed.PREDEPLOY_REQUIRED) == {
         'Managed protected-main CI admission', 'Exact artifact predeploy gate',
         'RC6 required release evidence (offhost)'}
@@ -95,10 +97,12 @@ def fixture():
         rows[f'/actions/runs/{run}/attempts/1'] = copy.deepcopy(row)
     ci_jobs=[]
     for i,(name,steps) in enumerate(managed.CI_REQUIRED.items()):
-        start,end = [(1,6),(7,15),(7,22),(23,26)][i]
+        start,end = [(1,6),(7,15),(7,22),(7,18),(23,26)][i]
         ci_jobs.append(make_job(name,steps,CI,source,start,end,800+i))
     for i,name in enumerate(sorted(managed.CI_OBSERVATIONS)):
         ci_jobs.append(make_job(name,(),CI,source,1,28,810+i,conclusion='skipped' if i else 'success'))
+    for i,name in enumerate(sorted(managed.CI_PUSH_SKIPPED_OBSERVATIONS)):
+        ci_jobs.append(make_job(name,(),CI,source,1,28,820+i,conclusion='skipped'))
     rows[f'/actions/runs/{CI}/attempts/1/jobs?per_page=100']=dict(total_count=len(ci_jobs),jobs=ci_jobs)
     pd_jobs=[]
     for i,(name,steps) in enumerate(managed.PREDEPLOY_REQUIRED.items()):
@@ -274,11 +278,11 @@ def test_control_fails_closed(fixture,defect):
     elif defect=='workflow_id': ci['workflow_id']=99
     elif defect=='workflow_bytes': rows['/contents/'+managed.CI_PATH+'?ref='+kwargs['candidate_sha']]['content']='AAAA'
     elif defect=='dispatch_actor': pd['actor']={'login':'other','id':2}
-    elif defect=='ci_summary': jobs[3]['started_at']=stamp(3)
+    elif defect=='ci_summary': jobs[4]['started_at']=stamp(3)
     elif defect=='job_duplicate': jobs[1]['id']=jobs[0]['id']
     elif defect=='step_skipped': jobs[2]['steps'][-1]['conclusion']='skipped'
     elif defect=='step_missing': jobs[1]['steps'].pop()
-    elif defect=='observer_failed': jobs[-1]['conclusion']='failure'
+    elif defect=='observer_failed': next(j for j in jobs if j['name'] in managed.CI_OBSERVATIONS)['conclusion']='failure'
     elif defect=='drift': client.drift='/branches/main'
     with pytest.raises(managed.ManagedHold): managed.control(**kwargs)
     assert not client.downloads
@@ -345,3 +349,63 @@ def test_cli_context_requires_exact_main_actor_job_and_attempt():
         managed._context({**env,'GITHUB_JOB':job,'GITHUB_WORKFLOW_REF':managed.REPO+'/'+managed.PROMOTION_PATH+'@refs/heads/main'},
                          candidate='a'*40,operation='acquire')
     with pytest.raises(managed.ManagedHold): managed._context(env,candidate='a'*40,operation='acquire')
+
+
+def test_managed_ci_job_policy_covers_exact_reviewed_workflow():
+    import yaml
+    doc = yaml.safe_load((Path(__file__).resolve().parents[1]/managed.CI_PATH).read_bytes())
+    names = {j['name']: j for j in doc['jobs'].values()}
+    assert set(names) == set(managed.CI_REQUIRED) | managed.CI_OBSERVATIONS | managed.CI_PUSH_SKIPPED_OBSERVATIONS
+    assert set(managed.CI_PUSH_SKIPPED_OBSERVATIONS) == {
+        'Observe V3 legacy product routes only (HOLD)',
+        'Observe V3 legacy control routes only (HOLD)',
+        'Authenticate prior exact V3 route diagnostics (HOLD)'}
+    for name in managed.CI_PUSH_SKIPPED_OBSERVATIONS:
+        predicate = names[name]['if']
+        assert "github.event_name == 'pull_request'" in predicate
+        assert 'github.event.pull_request.draft == true' in predicate
+    for name, steps in managed.CI_REQUIRED.items():
+        declared = [step.get('name') for step in names[name]['steps']]
+        assert tuple(step for step in declared if step in steps) == steps
+    assert tuple(step['name'] for step in names[managed.SELECTOR]['steps']) == managed.CI_REQUIRED[managed.SELECTOR]
+    summary = doc['jobs']['application']
+    assert {doc['jobs'][job]['name'] for job in summary['needs']} == set(managed.CI_REQUIRED) - {summary['name']}
+
+
+@pytest.mark.parametrize('defect,reason', [
+    ('missing_selector', 'JOB_SET'), ('selector_skipped', 'JOB_RESULT'),
+    ('selector_failed', 'JOB_RESULT'), ('selector_bad_step', 'STEP_RESULT'),
+    ('selector_missing_step', 'STEP_SET'), ('selector_wrong_sha', 'JOB_IDENTITY'),
+    ('selector_late', 'CI_SUMMARY_ORDER'), ('product_acquisition_skipped', 'STEP_RESULT'),
+    ('control_acquisition_skipped', 'STEP_RESULT'), ('missing_draft_job', 'JOB_SET'),
+    ('draft_job_succeeded', 'OBSERVATION_JOB_RESULT'), ('draft_job_failed', 'OBSERVATION_JOB_RESULT'),
+    ('unknown_job', 'JOB_IDENTITY'), ('duplicate_draft_job', 'JOB_IDENTITY'),
+])
+def test_control_denies_inexact_current_ci_roster_and_selector(fixture, defect, reason):
+    kwargs = common(fixture, in_progress=True)
+    client = kwargs['client']
+    rows = client.rows[f'/actions/runs/{CI}/attempts/1/jobs?per_page=100']
+    jobs = rows['jobs']
+    selector = next(j for j in jobs if j['name'] == managed.SELECTOR)
+    draft = next(j for j in jobs if j['name'] in managed.CI_PUSH_SKIPPED_OBSERVATIONS)
+    if defect == 'missing_selector': jobs.remove(selector); rows['total_count'] -= 1
+    elif defect == 'selector_skipped': selector['conclusion'] = 'skipped'
+    elif defect == 'selector_failed': selector['conclusion'] = 'failure'
+    elif defect == 'selector_bad_step': selector['steps'][-1]['conclusion'] = 'skipped'
+    elif defect == 'selector_missing_step': selector['steps'].pop()
+    elif defect == 'selector_wrong_sha': selector['head_sha'] = 'b'*40
+    elif defect == 'selector_late': selector['completed_at'] = stamp(25)
+    elif defect in ('product_acquisition_skipped', 'control_acquisition_skipped'):
+        role = 'product' if defect.startswith('product') else 'control'
+        job = next(j for j in jobs if j['name'] == (managed.PRODUCT if role == 'product' else managed.CONTROL))
+        step = next(s for s in job['steps'] if s['name'] == f'Acquire exact authenticated historical {role} source evidence')
+        step['conclusion'] = 'skipped'
+    elif defect == 'missing_draft_job': jobs.remove(draft); rows['total_count'] -= 1
+    elif defect == 'draft_job_succeeded': draft['conclusion'] = 'success'
+    elif defect == 'draft_job_failed': draft['conclusion'] = 'failure'
+    elif defect == 'unknown_job': draft['name'] = 'Unreviewed observation'
+    elif defect == 'duplicate_draft_job': draft['name'] = next(
+        j['name'] for j in jobs if j is not draft and j['name'] in managed.CI_PUSH_SKIPPED_OBSERVATIONS)
+    with pytest.raises(managed.ManagedHold, match='MANAGED_RELEASE_'+reason):
+        managed.control(**kwargs)
+    assert not client.downloads

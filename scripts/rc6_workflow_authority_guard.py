@@ -390,6 +390,22 @@ SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOS
     *NEW_KEY_PROBE_FILES, *DIRECT_NAMESPACE_FILES, *ATTESTED_KEY_FILES, *PROVIDER_ELF_FILES,
     *BOUNDED_POSTFLIGHT_FILES, *MANAGED_SAME_DOCUMENT_FILES,
     *MANAGED_SUSPENDED_RUNTIME_TRANSITION_FILES, *ACCESS_RETIREMENT_FILES}))
+# Exact source-only scope successor. The retained historical checkpoint pin
+# and every earlier manifest row remain immutable. This projective guard
+# recognizes only the reviewed raw postimage, not arbitrary metadata or cap changes.
+CHECKPOINT_SCOPE_EXPANSION_TEST_PATH = 'tests/test_rc6_main_pr_scope_expansion.py'
+CHECKPOINT_SCOPE_EXPANSION_TEST_SHA256 = '7a4e9fac3d80e9b57e25bd885787f4e06bf631be54849faedfc3ff91b8018e02'
+CHECKPOINT_SCOPE_EXPANSION_OLD_SHA256 = 'd74314f894b701348ce4051480102cfd01cace948da397ae9a2e516d4ddbde52'
+CHECKPOINT_SCOPE_EXPANSION_NEW_SHA256 = '955ed615e0aa4a3703f722f6768936140265a7db07d00c4126567da876d89f82'
+CHECKPOINT_SCOPE_EXPANSION_HUNKS = (
+    (b"          python3 -m unittest discover -s tests -p 'test_rc6_main_pr_governance.py'\n", b'          python3 -m unittest discover -s tests -p \'test_rc6_main_pr_governance.py\'\n          # The governance-only adoption PR runs the exact old trusted base.\n          # Every subsequent trusted base must carry and execute the new test.\n          if test "$(git rev-parse HEAD)" != \'22937d5d15ad3b5c02784cc2e286f34785234cf1\'; then\n            test -f tests/test_rc6_main_pr_scope_expansion.py\n            python3 -m unittest discover -s tests -p \'test_rc6_main_pr_scope_expansion.py\'\n          fi\n'),
+    (b'          PAGE_SIZE = 100\n', b'          # Reviewed source-only enlargement for the one unified integration PR.\n          # This does not change ownership, authority, base/head or deploy rules.\n          # Keep the previously proven 1000-file bound; no generic allowance.\n          UNIFIED_MAX_FILES = 1000\n          UNIFIED_PR_NUMBER = 1499\n          UNIFIED_BRANCH = "rc6/323-integracion-unica-fix-forward-20261231"\n          UNIFIED_WORKSTREAM = "RC6_323_STAGEZP_UNIFIED_FIX_FORWARD_20270101"\n          UNIFIED_REPOSITORY_ID = 1338680554\n          PAGE_SIZE = 100\n'),
+    (b'          def changed_paths(event, fetch_page):\n', b'          def unified_scope(pr):\n              if (type(pr.get("number")) is not int or pr["number"] != UNIFIED_PR_NUMBER\n                      or pr["base"]["ref"] != "main"\n                      or pr["head"]["ref"] != UNIFIED_BRANCH):\n                  return False\n              for side in ("base", "head"):\n                  repo = pr[side].get("repo")\n                  if (type(repo) is not dict or repo.get("full_name") != REPO\n                          or type(repo.get("id")) is not int\n                          or repo["id"] != UNIFIED_REPOSITORY_ID):\n                      return False\n              return field(pr.get("body") or "", "Workstream ID") == UNIFIED_WORKSTREAM\n\n\n          def changed_paths(event, fetch_page):\n'),
+    (b'                  budget = RECOVERY_MAX_FILES\n              if type(total) is not int or not 1 <= total <= budget:', b'                  budget = RECOVERY_MAX_FILES\n              unified = unified_scope(pr)\n              if unified:\n                  budget = UNIFIED_MAX_FILES\n              if type(total) is not int or not 1 <= total <= budget:'),
+    (b'                  if count == total:\n                      return changed\n', b'                  if count == total:\n                      # Prove terminal absence for the new expanded scope.\n                      # This is bounded by eleven pages at the 1000-file cap.\n                      if unified:\n                          terminal = fetch_page(page + 1)\n                          if type(terminal) is not list or terminal:\n                              raise ValueError("MAIN_PR_FILES_PAGINATION_MISMATCH")\n                      return changed\n'),
+    (b'          def main():\n', b'          def verify_current_snapshot(event, current):\n              pr = event["pull_request"]\n              if any(current[side]["sha"] != pr[side]["sha"] for side in ("base", "head")):\n                  raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")\n              # PR metadata/roster may change without advancing either Git SHA.\n              # The expanded scope requires an unchanged authenticated snapshot.\n              if unified_scope(pr) and (\n                      not unified_scope(current)\n                      or type(current.get("changed_files")) is not int\n                      or any(current.get(key) != pr.get(key)\n                             for key in ("number", "changed_files", "body"))):\n                  raise ValueError("MAIN_PR_UNIFIED_METADATA_DRIFT")\n\n\n          def main():\n'),
+    (b'              if any(current[side]["sha"] != event["pull_request"][side]["sha"] for side in ("base", "head")):\n                  raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")\n', b'              verify_current_snapshot(event, current)\n'),
+)
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -499,7 +515,7 @@ SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(pre_repair_custody.NEW_PINS)
     | set(ancestor_pre_repair_authority_v2.NEW_PATHS)
     | set(pre_repair_v2_custody.NEW_PINS)
-    | {fci_namespace_authority_v2.PLAN}))
+    | {fci_namespace_authority_v2.PLAN, CHECKPOINT_SCOPE_EXPANSION_TEST_PATH}))
 
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
 MANAGED_MAIN_GATE = (
@@ -1642,7 +1658,7 @@ def _a14_route_transition(root, *, managed):
 
 MANAGED_INSPECT_AUTHORITY_SHA256="19945abb8f2c63abe49da001a51104f2f292720de27ef7f1e8721765480fa343"
 MANAGED_INSPECTOR_SHA256="26591a9fd1b86c8120223849f70b4c7235ba7778259968477fc27ce3a91f8ead"
-A14_ROUTE_TRANSITION_SHA256="157e8af82f7613b994d84ef3a9eec61407a9c040039ca03bfd2ac344bd65df48"
+A14_ROUTE_TRANSITION_SHA256="df628f2accda5cc4e36d914069c9347ca8f065e8e474eb22c0d9797299f21fde"
 
 def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
     # Authenticate the entire successor and exact pinned source before any
@@ -2071,6 +2087,30 @@ def _v3_pre_repair_v2_catalog_extensions(root, manifest, *, v3_plan_transition, 
                and legacy.FILENAME not in old["workflow_catalog"]
                and legacy.FILENAME not in old["operating_workflows"],"V1_WORKFLOW")
     return {prior.a386.first.FILENAME,prior.a386.v2.FILENAME},{prior.a386.broad.FILENAME}
+
+
+def _checkpoint_scope_expansion_project(root, path, expected):
+    """Return old checkpoint bytes after exact current source/fixture verification.
+
+    The checkpoint is a non-authorizing source role in both source catalogue
+    fixtures and protected-main. Do not repin the historical manifest or alter
+    any workflow role/permissions. The same exact postimage is required on both.
+    """
+    require(expected == CHECKPOINT_SCOPE_EXPANSION_OLD_SHA256,
+            "CHECKPOINT_SCOPE_PREDECESSOR_PIN")
+    fixture = Path(root) / CHECKPOINT_SCOPE_EXPANSION_TEST_PATH
+    require(path.is_file() and not path.is_symlink() and fixture.is_file()
+            and not fixture.is_symlink(), "CHECKPOINT_SCOPE_SOURCE")
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == CHECKPOINT_SCOPE_EXPANSION_NEW_SHA256,
+            "RETAINED_BYTES_DRIFT")
+    require(hashlib.sha256(fixture.read_bytes()).hexdigest() == CHECKPOINT_SCOPE_EXPANSION_TEST_SHA256,
+            "CHECKPOINT_SCOPE_TEST_BYTES_DRIFT")
+    for old, new in reversed(CHECKPOINT_SCOPE_EXPANSION_HUNKS):
+        require(raw.count(new) == 1, "CHECKPOINT_SCOPE_HUNK")
+        raw = raw.replace(new, old, 1)
+    require(hashlib.sha256(raw).hexdigest() == expected, "CHECKPOINT_SCOPE_PREDECESSOR_BYTES")
+    return raw
 
 
 def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False,
@@ -2728,7 +2768,9 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
             if role == "CI_OFFHOST":
                 _toolchain_measurement_contract(_yaml(path))
                 _control_custody_observation_contract(_yaml(path))
-            require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
+            verified_bytes = (_checkpoint_scope_expansion_project(root, path, expected)
+                              if role == "CHECKPOINT_ATTESTATION" else path.read_bytes())
+            require(hashlib.sha256(verified_bytes).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
     probe_pins = {**new_probe["files_sha256"], **post_probe["current_probe_sha256"],
                   BOUNDED_POSTFLIGHT_HOST: bounded_pins[BOUNDED_POSTFLIGHT_HOST]}
     require(all((root / path).is_file() and not (root / path).is_symlink()

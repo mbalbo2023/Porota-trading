@@ -24,10 +24,32 @@ class ExactExistingCI(unittest.TestCase):
         self.assertEqual(c.extend_ci_workflow(base),previous)
         self.assertEqual(c.verify_ci_extension(base,actual)["state"],"ADDITIVE_CI_WITNESS_SOURCE_MATCH_ONLY")
         self.assertEqual(actual["jobs"]["application"],previous["jobs"]["application"])
-        self.assertEqual(set(actual["jobs"]),set(previous["jobs"]))
+        self.assertEqual(set(actual["jobs"]),set(previous["jobs"])|{t.SUPPLEMENT_JOB})
+        observer=actual["jobs"][t.SUPPLEMENT_JOB]
+        self.assertEqual(observer["permissions"], {"contents":"read"})
+        self.assertEqual(observer["needs"],"infrastructure")
+        self.assertNotIn(t.SUPPLEMENT_JOB,actual["jobs"]["application"]["needs"])
+        self.assertNotIn("environment",observer)
+        self.assertNotIn("outputs",observer)
+        self.assertIn("github.event.pull_request.draft == true",observer["if"])
+        self.assertIn("github.event.pull_request.number == 1499",observer["if"])
+        self.assertIn("github.run_attempt == 1",observer["if"])
+        self.assertIn("github.event_name == 'pull_request'",observer["if"])
+        capture=next(x for x in observer["steps"] if x["name"]=="Execute exact immutable provisioner phase observation")
+        upload=next(x for x in observer["steps"] if x["name"]=="Preserve supplemental provisioner observation (HOLD)")
+        self.assertIn("launch offline",capture["run"])
+        self.assertIn("scripts.rc6_a14_provisioner_supplement",capture["run"])
+        self.assertIn("sudo unshare --net --fork",capture["run"])
+        self.assertNotIn('repo="$scratch/legacy"\n',capture["run"])
+        self.assertEqual(upload["with"]["name"],"rc6-a14-provisioner-supplement-${{ github.run_id }}-${{ github.run_attempt }}")
+        self.assertEqual(upload["with"]["path"],"${{ runner.temp }}/rc6-a14-provisioner-supplement.json")
+        self.assertIs(upload["with"]["overwrite"],False)
+        for step in observer["steps"]:
+            if "run" in step:
+                self.assertEqual(subprocess.run(["bash","-n","-c",step["run"]],capture_output=True).returncode,0)
         self._assert_actual_source_plan_and_both_historical_inverses()
         for name in actual["jobs"]:
-            if name not in ("control-source","product-source"):
+            if name not in ("control-source","product-source",t.SUPPLEMENT_JOB):
                 self.assertEqual(actual["jobs"][name],previous["jobs"][name])
         for name in ("control-source","product-source"):
             self.assertEqual(actual["jobs"][name]["permissions"],{"contents":"read","actions":"read"})
@@ -62,7 +84,9 @@ class ExactExistingCI(unittest.TestCase):
         actual=g._ancestor_boundary_v3_yaml_bytes(raw)
         for bad in (raw+b"\n",raw.replace(b"actions: read",b"actions: write",1),raw.replace(b'--a14-prior-evidence',b'--bypass-prior-archive',1)):
             with self.assertRaises(t.Hold):t.project_raw(bad)
-        for defect in ("permissions","aggregate","condition","token","archive","workflow"):
+        for defect in ("permissions","aggregate","condition","token","archive","workflow",
+                       "supplement_gate","supplement_authority","supplement_host","supplement_missing",
+                       "supplement_archive","supplement_skip"):
             changed=deepcopy(actual);job=changed["jobs"]["product-source"]
             step=next(s for s in job["steps"] if "Acquire exact authenticated" in s["name"])
             if defect=="permissions":job["permissions"]["actions"]="write"
@@ -71,6 +95,14 @@ class ExactExistingCI(unittest.TestCase):
             if defect=="token":step["env"]["GH_TOKEN"]="synthetic"
             if defect=="archive":step["run"]=step["run"].replace(" product"," control")
             if defect=="workflow":changed["on"]={}
+            if defect.startswith("supplement_"):
+                observer=changed["jobs"][t.SUPPLEMENT_JOB]
+                if defect=="supplement_gate": observer["if"]="true"
+                if defect=="supplement_authority": changed["jobs"]["application"]["needs"].append(t.SUPPLEMENT_JOB)
+                if defect=="supplement_host": observer["runs-on"]="self-hosted"
+                if defect=="supplement_missing": del changed["jobs"][t.SUPPLEMENT_JOB]
+                if defect=="supplement_archive": observer["steps"][-1]["with"]["overwrite"]=True
+                if defect=="supplement_skip": observer["steps"][-2]["continue-on-error"]=True
             with self.subTest(defect=defect),self.assertRaises(t.Hold):t.project_semantic(changed)
 
     def test_only_a14_exact_current_suite_gets_bounded_longer_timeout(self):

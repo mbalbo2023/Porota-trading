@@ -172,18 +172,12 @@ def test_observer_runtime_explicitly_enables_t1_policy(tmp_path, monkeypatch):
     assert observer["REAL_ORDER_CAPABILITY"] == "BLOCKED"
 
 
-def test_mep_catalog_funding_isolated_from_labor_day_policy(tmp_path, monkeypatch):
-    """Valida USD_MEP sin debilitar ni depender del bloqueo CEDEAR del 07/09.
-
-    El contrato de calendario se prueba por separado con una fecha US/BYMA normal.
-    Un solo reloj explícito mantiene fresco el book y el catálogo, sin
-    sustituir la comprobación real de admisión del motor PAPER.
-    """
+def _archived_mep_catalog_quote(monkeypatch, fixed_normal_day):
+    """Reloj US/BYMA explícito sin sustituir la admisión real PAPER."""
     import bf_production_paper_observer as observer
     import bu_instrument_catalog as catalog
 
     from am_us_equity_calendar_rc6 import cedear_opening_gate
-    fixed_normal_day = datetime.fromisoformat("2026-12-30T15:00:00-03:00")
     assert cedear_opening_gate("CEDEARS", fixed_normal_day)[0]
     real_terms = catalog.quote_terms
     real_block = catalog.rc6_underlying_opening_block
@@ -218,6 +212,17 @@ def test_mep_catalog_funding_isolated_from_labor_day_policy(tmp_path, monkeypatc
     q = paper_quote(attested)
     assert q.currency == "USD_MEP" and q.contract.currency == "USD_MEP"
     assert q.observed_at == q.book_at == q.trade_at == fresh_at
+    return q
+
+
+def test_mep_catalog_funding_isolated_from_labor_day_policy(tmp_path, monkeypatch):
+    """Valida USD_MEP sin debilitar ni depender del bloqueo CEDEAR del 07/09."""
+    from rc6_operational_market_profile import current_source_scope
+
+    # Replay PPI histórico únicamente, anterior al corte IOL de 26/12.
+    fixed_normal_day = datetime.fromisoformat("2026-12-23T15:00:00-03:00")
+    assert not current_source_scope(fixed_normal_day)
+    q = _archived_mep_catalog_quote(monkeypatch, fixed_normal_day)
     assert not q.opening_block_reason
     funded = PaperBroker(
         PaperStore(str(tmp_path / "funded-mep-fresh-book.db")),
@@ -231,3 +236,25 @@ def test_mep_catalog_funding_isolated_from_labor_day_policy(tmp_path, monkeypatc
     assert funded._cash(currency="USD_MEP", as_of=q.observed_at) < D("10000")
     assert funded._cash(currency="ARS", as_of=q.observed_at) == D("1000000")
     assert funded._cash(currency="USD", as_of=q.observed_at) == D("0")
+
+
+def test_mep_archived_catalog_after_cutover_cannot_open_even_with_funding(tmp_path, monkeypatch):
+    from rc6_operational_market_profile import current_source_scope
+
+    fixed_normal_day = datetime.fromisoformat("2026-12-30T15:00:00-03:00")
+    assert current_source_scope(fixed_normal_day)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    q = _archived_mep_catalog_quote(monkeypatch, fixed_normal_day)
+    assert q.opening_block_reason == "IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED"
+    assert q.metadata_source is None
+    store = PaperStore(str(tmp_path / "funded-current-mep.db"))
+    funded = PaperBroker(store, initial_cash_by_currency={"USD_MEP": "10000"},
+                         daily_loss_pct="100")
+    currencies = ("ARS", "USD", "USD_MEP", "USD_CCL")
+    before = {c: funded._cash(currency=c, as_of=q.observed_at) for c in currencies}
+    assert before == {"ARS": D("1000000"), "USD": D("0"),
+                      "USD_MEP": D("10000"), "USD_CCL": D("0")}
+    opened, reason, _ = funded._open(q, D("0.8"), {})
+    assert not opened and reason == q.opening_block_reason
+    assert not store.open_positions()
+    assert {c: funded._cash(currency=c, as_of=q.observed_at) for c in currencies} == before

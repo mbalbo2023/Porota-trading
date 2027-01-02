@@ -154,6 +154,8 @@ def reconcile_closed_paper_store(path, seed, events, *, as_of):
         root = db.execute("SELECT * FROM paper_positions WHERE paper_id=?", (seed.paper_id,)).fetchone()
         if not root:
             raise ValueError("FIXED_INCOME_PAPER_POSITION_NOT_FOUND")
+        # One BUY and one SELL are required. A third row is a sufficient
+        # invalid-cardinality witness; neither more rows nor ordering is needed.
         fills = [dict(row) for row in db.execute(
-            "SELECT * FROM paper_fills WHERE paper_id=? ORDER BY id", (seed.paper_id,))]
+            "SELECT * FROM paper_fills WHERE paper_id=? LIMIT 3", (seed.paper_id,))]
     return reconcile_closed_paper_lot(dict(root), fills, seed, tuple(events), as_of=as_of)

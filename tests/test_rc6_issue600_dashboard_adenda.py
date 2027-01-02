@@ -167,19 +167,32 @@ def test_analysis_alias_restores_annual_view_and_requires_full_monetary_identity
 
 
 def test_annual_report_reads_exact_currency_and_basis_without_legacy_io(client,tmp_path,monkeypatch):
-    from datetime import datetime,timezone
+    from datetime import datetime
     import rc6_annual_instrument_analysis as legacy
-    path=tmp_path/'annual.db';at=datetime.now(timezone.utc).isoformat()
-    year=datetime.now(timezone.utc).year
+    from rc6_trader_dashboard import projection
+    # One point-in-time clock for the fixture and actual HTTP projection.
+    # In January a synthetic January 5 row can still be in the future.
+    class ReplayDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(projection, "datetime", ReplayDateTime)
+    path=tmp_path/'annual.db';at=STAMP
+    past=(NOW-timedelta(days=3)).date().isoformat()
+    future=(NOW+timedelta(days=1)).date().isoformat()
     with sqlite3.connect(path) as c:
         c.execute('CREATE TABLE history_canonical_v2(symbol TEXT,instrument_type TEXT,market TEXT,currency TEXT,settlement TEXT,price_basis TEXT,adjustment_basis TEXT,date TEXT,open REAL,high REAL,low REAL,close REAL,volume REAL,source TEXT,adjusted INTEGER,observed_at TEXT,version_known_at TEXT)')
-        for currency,basis,price in [('ARS','RAW',123.45),('USD','RAW',99999),('ARS','ADJUSTED',88888)]:
+        for currency,basis,price,day in [('ARS','RAW',123.45,past),('USD','RAW',99999,past),
+                                         ('ARS','ADJUSTED',88888,past),('ARS','RAW',77777,future)]:
             c.execute('INSERT INTO history_canonical_v2 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                ('T000','ACCIONES','BYMA',currency,'INMEDIATA',basis,'RAW_NO_ADJUSTMENT',f'{year}-01-05',price,price,price,price,1,'fixture',0,at,at))
+                ('T000','ACCIONES','BYMA',currency,'INMEDIATA',basis,'RAW_NO_ADJUSTMENT',day,price,price,price,price,1,'fixture',0,at,at))
     monkeypatch.setenv('HIST_DB_PATH',str(path))
     monkeypatch.setattr(legacy,'render_page',lambda *a,**kw:pytest.fail('unbounded legacy I/O'))
     response=client.get('/analisis',params={'identity':'["T000","ACCIONES","BYMA","ARS","INMEDIATA"]',
                                           'price_basis':'RAW','adjustment_basis':'RAW_NO_ADJUSTMENT'})
     assert response.status_code==200 and 'Último cierre' in response.text
     assert '123,4500' in response.text and '99999' not in response.text and '88888' not in response.text
+    assert '77777' not in response.text and '77.777' not in response.text
+    assert 'Última rueda '+past in response.text and 'Última rueda '+future not in response.text
     assert 'Moneda ARS' in response.text and 'No habilita operatoria' in response.text

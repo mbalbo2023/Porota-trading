@@ -11,8 +11,8 @@ RAW = (ROOT / "ops/policy/rc6-a14-historical-current-route-intent.json").read_by
 class ExactRouteTests(unittest.TestCase):
     def test_real_609_geometry(self):
         plan = route.parse_plan(RAW)
-        self.assertEqual((len(plan["control"]), len(plan["product"])), (258, 351))
-        self.assertEqual(len(set(plan["control"]) | set(plan["product"])), 352)
+        self.assertEqual((len(plan["control"]), len(plan["product"])), (258, 353))
+        self.assertEqual(len(set(plan["control"]) | set(plan["product"])), 354)
         self.assertEqual(len(set(plan["control"]) & set(plan["product"])), 257)
     def test_changed_bytes_not_self_pinned(self):
         obj = json.loads(RAW)
@@ -69,6 +69,59 @@ class ExactRouteTests(unittest.TestCase):
             route.complete_current(proof,role="control",executed=505,prior_historical=94)
         with self.assertRaises(route.Hold):
             route.complete_current({**proof,"role":"product"},role="product",executed=505,prior_historical=95)
+
+    def test_broad_lease_exact_historical_pairs_and_current_neighbors(self):
+        from scripts import rc6_a14_prior_archive as prior
+        from scripts import rc6_a14_prior_acquisition as acquisition
+        from scripts import rc6_a14_phase_capture_plugin as phase
+        p = route.parse_plan(RAW)
+        old = "tests/test_rc6_current_metadata_broad_authority.py::test_broad_rest_lease_proof_roundtrip_to_real_host_context"
+        new = "tests/test_rc6_a14_broad_lease_current_successor.py::test_spent_broad_lease_cannot_reacquire_current_authority"
+        suffixes = (
+            "2026-12-30T15:00:00Z-2026-12-30T15:01:00Z-2026-12-30T15:00:00Z-2026-12-30T15:01:00Z",
+            "2026-12-30T15:00:00.1Z-2026-12-30T15:00:00.123456Z-2026-12-30T15:00:00.100000Z-2026-12-30T15:00:00.123456Z",
+        )
+        exact = {old + "[" + s + "]": new + "[" + s + "]" for s in suffixes}
+        self.assertEqual({n:v for n,v in p["product"].items() if n.startswith(old+"[")}, exact)
+        self.assertFalse(set(exact) & set(p["control"]))
+        certificate = (ROOT / "ops/policy/rc6-a14-historical-parent-phase-projection.json").read_bytes()
+        nodes, phases = acquisition.cert_role(certificate, "product")
+        self.assertEqual(len(nodes), 659)
+        self.assertEqual(len(acquisition.cert_role(certificate, "control")[0]), 503)
+        for node in exact:
+            fingerprints = [r for r in phases if r["node_sha256"] == phase.digest(node)]
+            self.assertEqual([(r["phase"],r["outcome"],r["xfail"]) for r in fingerprints],
+                             [("setup","passed",False),("call","passed",False),("teardown","passed",False)])
+        observed = prior.verify_projection("product", certificate, p["product"], route.CENSUSES["product"])
+        self.assertEqual(observed["node_census_sha256"], route.CENSUSES["product"][1])
+        self.assertFalse(observed.get("release_authority", False))
+        self.assertIsNone(observed["subtests_sha256"])
+        # No entire-function removal: untouched neighbor, exact two successor IDs.
+        full=list(p["product"])+list(p["product"].values())+[old+"[OTHER_CASE]"]
+        projected=route.project_current(full,p["product"])
+        self.assertIn(old+"[OTHER_CASE]",projected)
+        self.assertFalse(set(exact)&set(projected))
+        self.assertTrue(set(exact.values())<=set(projected))
+        with self.assertRaises(route.Hold):
+            route.project_current([n for n in full if n!=next(iter(exact.values()))],p["product"])
+        with self.assertRaises(prior.Hold):
+            prior.verify_projection("product",certificate,{**p["product"],old+"[FORGED_CASE]":new+"[FORGED_CASE]"},route.CENSUSES["product"])
+        forged=json.loads(RAW)
+        row=next(r for r in forged["rows"] if r["old_nodeid"] in exact)
+        row["current_successor"]=new+"[FORGED_CASE]"
+        with self.assertRaises(route.Hold):
+            route.parse_plan(json.dumps(forged,sort_keys=True,separators=(",",":")).encode()+b"\n")
+        with self.assertRaises(prior.Hold):
+            prior.verify_projection("product",certificate+b" ",p["product"],route.CENSUSES["product"])
+        proof={"schema":"rc6.a14.source-ci-route-observation.v1","role":"product",
+            "history_sha":route.HISTORY,"history_tree":route.TREE,
+            "route_plan_sha256":route.PLAN_SHA256,"routed":353,"historical_count":659,
+            "node_census_sha256":route.CENSUSES["product"][1],"current_selected":len(projected),
+            "current_execution_verified":False,"automatic_go":False,"release_authority":False}
+        done=route.complete_current(proof,role="product",executed=len(projected))
+        self.assertTrue(done["current_execution_verified"])
+        with self.assertRaises(route.Hold):
+            route.complete_current(proof,role="product",executed=len(projected)-1)
 
     def test_fake_report_or_exit_cannot_route(self):
         with self.assertRaises(route.Hold):
