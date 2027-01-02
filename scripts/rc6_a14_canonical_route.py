@@ -172,8 +172,6 @@ def replay_and_project(role, *, current_nodes, historical=None, prior_archive=No
     need(map_path.is_file() and not map_path.is_symlink(), "PLAN_PATH")
     mapping=parse_plan(map_path.read_bytes())[role]
     remaining=project_current(current_nodes,mapping)
-    if role=="product":
-        need(P1_REQUIRED<=set(remaining), "P1_ELEVEN_MISSING")
     if prior_archive is not None:
         from scripts import rc6_a14_prior_archive as prior
         try:
@@ -182,19 +180,39 @@ def replay_and_project(role, *, current_nodes, historical=None, prior_archive=No
             raise Hold("A14_ROUTE_PRIOR_ARCHIVE_UNVERIFIED") from None
     else:
         history=_replay_history(role,historical,mapping,scratch,env)
+    supplemental=None
+    if role=="product":
+        # The 353/258 parent route and archive projections remain immutable.
+        # The fourth-party supplemental acquisition is a distinct exact seal.
+        from scripts import rc6_a14_provisioner_supplement as provisioner
+        need(prior_archive is not None,"SUPPLEMENT_ACQUISITION_REQUIRED")
+        need(provisioner.OLD_NODE not in mapping and provisioner.NEW_NODE not in mapping.values(),
+             "SUPPLEMENT_ROUTE_OVERLAP")
+        remaining,supplemental=provisioner.project_one(
+            remaining,Path(prior_archive).with_name(provisioner.ACQUIRED_MEMBER_NAME))
+        need(P1_REQUIRED<=set(remaining), "P1_ELEVEN_MISSING")
     return remaining, {"schema":"rc6.a14.source-ci-route-observation.v1","role":role,
            "history_sha":HISTORY,"history_tree":TREE,"historical_count":CENSUSES[role][0],
-           **history,"routed":len(mapping),"full_current":len(current_nodes),
+           **history,**({"supplemental_provisioner":supplemental} if supplemental is not None else {}),
+           "routed":len(mapping)+(supplemental is not None),"full_current":len(current_nodes),
            "current_selected":len(remaining),"route_plan_sha256":PLAN_SHA256,
            "current_execution_verified":False,"release_authority":False,"automatic_go":False}
 
 
 def complete_current(proof, *, role, executed, prior_historical=0):
     """Mark current success only after the caller's actual exact JUnit quorum."""
+    # Legacy base completion remains independently testable, but the active
+    # source product receipt verifier requires the supplemental field below.
+    extra=0
+    if type(proof) is dict and "supplemental_provisioner" in proof:
+        from scripts import rc6_a14_provisioner_supplement as provisioner
+        need(role=="product" and phase.canonical(proof["supplemental_provisioner"])==
+             phase.canonical(provisioner.acquired_receipt_fields()),"SUPPLEMENT_RECEIPT")
+        extra=1
     need(type(proof) is dict and proof.get("schema")=="rc6.a14.source-ci-route-observation.v1"
          and proof.get("role")==role and role in COUNTS and
          proof.get("history_sha")==HISTORY and proof.get("history_tree")==TREE and
-         proof.get("route_plan_sha256")==PLAN_SHA256 and proof.get("routed")==COUNTS[role] and
+         proof.get("route_plan_sha256")==PLAN_SHA256 and proof.get("routed")==COUNTS[role]+extra and
          proof.get("historical_count")==CENSUSES[role][0] and
          proof.get("node_census_sha256")==CENSUSES[role][1] and
          proof.get("current_execution_verified") is False and
@@ -225,4 +243,7 @@ def reviewed_archive(root, role, *, acquired=None, replay_root=None):
     from scripts import rc6_a14_prior_acquisition as acquisition
     data=_read_private(archive,2*1024*1024)
     need(sha(data)==acquisition.CERT_SHA,"REVIEWED_HISTORY_ARCHIVE_PIN")
+    if role=="product":
+        from scripts import rc6_a14_provisioner_supplement as provisioner
+        provisioner.verify_acquired_member(archive.with_name(provisioner.ACQUIRED_MEMBER_NAME))
     return archive

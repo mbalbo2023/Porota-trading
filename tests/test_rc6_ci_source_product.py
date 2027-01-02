@@ -321,11 +321,18 @@ def _native_source_diagnostic():
 
 
 def _unit_a14_certificate(repo, directory):
-    # Private copy of exact committed sanitized projection for mocked child
-    # only; this fixture does not replace independently authenticated CI.
+    # Private copies of exact sanitized official observations for a mocked
+    # child only. Neither committed test fixture substitutes for the hosted
+    # authenticating acquisition; production reads only its private output.
     from scripts import rc6_a14_prior_acquisition as acquisition
+    from scripts import rc6_a14_provisioner_supplement as provisioner
     path = directory/"unit-a14-prior.json"
     path.write_bytes((repo/acquisition.CERT).read_bytes())
+    raw=(repo/"tests/fixtures/rc6_a14_provisioner_official_member_18441744004.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest()==provisioner.OFFICIAL["member_sha256"]
+    member=directory/provisioner.ACQUIRED_MEMBER_NAME
+    member.write_bytes(raw)
+    member.chmod(0o600)
     return path
 
 

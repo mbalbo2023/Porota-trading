@@ -438,8 +438,10 @@ def append_many(store,candles:Iterable[Candle],*,attempt_key=None,fill_missing_r
                             "already_present": already_present, "batch_semantics": "ATOMIC_BOUNDED"}
                 values = missing
                 key = sha256(_canonical_json([key, [_key(value) for value in values]]).encode()).hexdigest()
+            # The derived key is also a durable committed attempt identity.
+            # Replays must not remap an earlier receipt to a later ABA revision.
             prior=connection.execute('SELECT ordinal,version_id,payload_hash FROM history_batch_rows_v2 WHERE attempt_key=? ORDER BY ordinal',
-                                     (key,)).fetchall() if attempt_key is not None else []
+                                     (key,)).fetchall()
             if prior:
                 if len(prior)!=len(values):
                     raise ValueError('HISTORY_ATTEMPT_KEY_PAYLOAD_CONFLICT')

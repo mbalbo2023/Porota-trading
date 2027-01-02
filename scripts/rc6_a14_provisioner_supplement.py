@@ -2,8 +2,9 @@
 
 Producer: exact old checkout, actual native phase/subtest capture, isolated
 source job only. Consumer: exact future reviewed official archive seal and
-independently reobserved REST provenance. The current bootstrap is unsealed;
-it MUST NOT authorize any mapping, even when the JSON has perfect shape.
+independently reobserved REST provenance. The observer remains non-authorizing;
+only the separately authenticated exact sealed member can route one exact
+product test, never authorize a release or runtime.
 """
 from __future__ import annotations
 
@@ -87,7 +88,22 @@ MAX_ARCHIVE = 256 * 1024
 # This literal may be sealed ONLY after an independently reviewed official
 # acquisition run exists. No command argument, env, arbitrary JSON or candidate
 # supplied pin chooses it. The bootstrap deliberately never routes a test.
-OFFICIAL = None
+OFFICIAL = {'context': {'candidate_sha': '897f0ca063ce0384973bc192510256cbe8e65ada',
+             'candidate_tree': '9cba0d0cd4d3a8e8897fb867ab87d19f6064c2eb',
+             'workflow_sha': '59afb3b213485c8663cf302a89852eb35e9e4644',
+             'event': 'pull_request',
+             'producer_job': 'a14-provisioner-history',
+             'run_id': 53240979217,
+             'run_attempt': 1,
+             'pr': 1499},
+ 'job_id': 164876026386,
+ 'artifact_id': 18441744004,
+ 'archive_size': 2316,
+ 'archive_sha256': '34f49fd2c68828273e12f7d1dd82e4b5a3123ed740d68f4ceab19fcfee4ec617',
+ 'member_sha256': '9c541fd378fbb1eae1ff42ad701ec46bf870373563e91deef18ce785aa5f24e7',
+ 'run_conclusion': 'failure',
+ 'workflow_blob': '9e84e05d4498673bbeb1217e8604119b297d4c7d',
+ 'producer_blob': 'e7a4fea2fd0eb44e1aa2eadac72737615ed25dbd'}
 
 
 class Hold(ValueError):
@@ -361,6 +377,44 @@ def verify_sealed_archive(raw):
     """Requires reviewed static pin. Does not by itself authenticate REST."""
     return _parse_archive(raw, _official_seal())
 
+
+# The existing producer remains observation-only. This separate consumer can
+# route one old exact node only after the reviewed static official seal.
+ACQUIRED_MEMBER_NAME = "a14-provisioner-supplement.json"
+
+def acquired_receipt_fields():
+    seal = _official_seal()
+    expected = expected_proof()
+    return {"schema":"rc6.a14.provisioner-supplement-route.v1",
+            "historic_run_id":seal["context"]["run_id"],"historic_job_id":seal["job_id"],
+            "historic_artifact_id":seal["artifact_id"],"archive_sha256":seal["archive_sha256"],
+            "member_sha256":seal["member_sha256"],"old_node_sha256":OLD_NODE_SHA256,
+            "current_node_sha256":phase.digest(NEW_NODE),"parent_count":14,
+            "subtest_count":6,"phase_sha256":expected["phase_sha256"],
+            "subtests_sha256":expected["subtests_sha256"],
+            "release_authority":False,"automatic_go":False}
+
+def verify_acquired_member(path):
+    # Only the already authenticated, isolated-workflow copied private member
+    # is consumed, not candidate fixtures or arbitrary reported digests.
+    seal = _official_seal()
+    raw = _checked_private(Path(path), MAX_MEMBER)
+    need(sha(raw) == seal["member_sha256"], "ACQUIRED_MEMBER_PIN")
+    validate_observation(raw, seal["context"])
+    return acquired_receipt_fields()
+
+def _project_one(nodes):
+    # Pure geometry is not authorization, and never base-level retirement.
+    need(type(nodes) is list and len(nodes)==len(set(nodes)) and
+         nodes.count(OLD_NODE)==nodes.count(NEW_NODE)==1, "CURRENT_COVERAGE")
+    remaining = [node for node in nodes if node != OLD_NODE]
+    need(len(remaining)==len(nodes)-1 and NEW_NODE in remaining and
+         set(remaining)|{OLD_NODE}==set(nodes), "CURRENT_PROJECTION")
+    return remaining
+
+def project_one(nodes, member):
+    proof=verify_acquired_member(member)
+    return _project_one(nodes),proof
 
 def _timestamp(value):
     need(type(value) is str and value.endswith("Z"), "REST_TIME")

@@ -325,7 +325,10 @@ def verify_receipt(proof, sha, tree, junit, *, expected_workers=parallel.SOURCE_
             require(type(a14_expected_history) is dict and all(
                     a14_observed.get(k)==v for k,v in a14_expected_history.items()),
                     "SOURCE_PRODUCT_A14_ARCHIVE_MISMATCH")
-        routed = a14.COUNTS["product"]
+        from scripts import rc6_a14_provisioner_supplement as provisioner
+        require(a14_observed.get("supplemental_provisioner")==provisioner.acquired_receipt_fields(),
+                "SOURCE_PRODUCT_A14_SUPPLEMENT_REQUIRED")
+        routed = a14.COUNTS["product"] + 1
         require(a14_observed["full_current"] == proof["discovered"]+routed,
                 "SOURCE_PRODUCT_A14_ROUTE_INVALID")
     require(type(proof.get("retired_testcases")) is int and proof["retired_testcases"] >= 0

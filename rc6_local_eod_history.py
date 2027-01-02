@@ -107,6 +107,17 @@ def _runtime_block(read, at):
     return None
 
 
+def _cold_cursor_error(connection, source_id, cursor):
+    # The committed prefix can be resumed only from its own durable receipt.
+    # Apply the same condition to the idle hint and the locked writer.
+    if type(cursor) is not int or cursor < 0:
+        return 'LOCAL_EOD_COLD_CURSOR_INVALID'
+    if cursor and not connection.execute('''SELECT 1 FROM local_eod_receipts_v1
+            WHERE source_id=? AND version_id=?''', (source_id, cursor)).fetchone():
+        return 'LOCAL_EOD_COLD_CURSOR_RECEIPT_MISSING'
+    return None
+
+
 def _committed_ready_cursor(target, source_id):
     """Read a committed READY checkpoint without opening the COLD writer.
 
@@ -125,14 +136,10 @@ def _committed_ready_cursor(target, source_id):
             cold.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             checkpoint = cold.execute('''SELECT cursor,state FROM local_eod_cursor_v1
                 WHERE source_id=?''', (source_id,)).fetchone()
-            if (not checkpoint or checkpoint['state'] != 'LOCAL_EOD_READY' or
-                    type(checkpoint['cursor']) is not int or checkpoint['cursor'] < 0):
+            if not checkpoint or checkpoint['state'] != 'LOCAL_EOD_READY':
                 return None
             cursor = checkpoint['cursor']
-            # A READY pointer without its last durable receipt is not enough
-            # evidence to bypass the normal archive writer.
-            if cursor and not cold.execute('''SELECT 1 FROM local_eod_receipts_v1
-                    WHERE source_id=? AND version_id=?''', (source_id, cursor)).fetchone():
+            if _cold_cursor_error(cold, source_id, cursor):
                 return None
             return cursor if time.monotonic() <= deadline else None
     except sqlite3.Error:
@@ -248,6 +255,8 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
                 write.execute('BEGIN IMMEDIATE')
                 prior = write.execute('SELECT cursor FROM local_eod_cursor_v1 WHERE source_id=?',(source_id,)).fetchone()
                 cursor = prior[0] if prior else 0
+                if error := _cold_cursor_error(write, source_id, cursor):
+                    return base | {'state':'BLOCKED','reason':error}
                 if time.monotonic()>prepare_deadline:
                     raise ValueError('LOCAL_EOD_COLD_PREPARE_BUDGET')
                 deadline=time.monotonic()+2
@@ -257,6 +266,11 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
                 blocked = _runtime_block(read,at)
                 if blocked:
                     return base | {'state':'BLOCKED','reason':blocked}
+                # The same HOT high-water guard used by the idle path must
+                # hold in this snapshot before consuming a fallback cursor.
+                high_water = read.execute('SELECT COALESCE(MAX(id),0) FROM candle_versions').fetchone()[0]
+                if high_water < cursor:
+                    return base | {'state':'BLOCKED','reason':'LOCAL_EOD_HOT_CURSOR_REGRESSION'}
                 selected = read.execute('''SELECT v.*,s.identity_json FROM candle_versions v
                     JOIN candle_series s USING(series_id) WHERE v.id>? ORDER BY v.id LIMIT ?''',
                     (cursor,batch_size))
