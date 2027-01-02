@@ -389,8 +389,13 @@ class SourceBridgeControlTests(unittest.TestCase):
         with patch.object(hold.subprocess, "check_output", return_value="f" * 40 + "\n"):
             self.assertEqual(hold.authorize(root, "inspect", "refs/heads/main",
                                             g.OWNER, g.OWNER, base), "HOLD_LEGACY_CONTROL_SOURCE")
-        workflow = yaml.load((root / ".github/workflows/porota-rootless-host-production.yml").read_text(),
-                             Loader=yaml.BaseLoader)
+        # The legacy source-HOLD contract remains tested from its exact
+        # immutable workflow bytes. The current managed inspect-only route
+        # is independently checked by the current workflow authority guard.
+        import hashlib
+        held = (root / "tests/fixtures/rc6_exact_rootless_hold_workflow_20270101.yml").read_bytes()
+        self.assertEqual(hashlib.sha256(held).hexdigest(), "eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d")
+        workflow = yaml.load(held, Loader=yaml.BaseLoader)
         steps = workflow["jobs"]["host"]["steps"]
         admission = next(i for i, s in enumerate(steps) if s.get("id") == "legacy_admission")
         privileged = [i for i, s in enumerate(steps) if any(

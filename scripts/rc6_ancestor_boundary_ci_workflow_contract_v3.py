@@ -63,6 +63,9 @@ def extend_ci_workflow(base):
 def project_previous_ci_bytes(raw):
     """Reconstruct old raw workflow EXACTLY by removing only fixed additive spans."""
     need(type(raw) is bytes and 0<len(raw)<=2*1024*1024,"CI_RAW_BOUND")
+    from scripts import rc6_a14_ci_workflow_transition as a14
+    if a14.digest(raw)==a14.NEW_RAW:
+        raw=a14.project_raw(raw)
     try:
         text=raw.decode("utf-8","strict")
         start="  "+JOB+":\n"; end="  application:\n"
@@ -84,6 +87,9 @@ def project_previous_ci_bytes(raw):
 def project_previous_ci(proposed):
     """Only remove the exact witness role/additional aggregate clauses, bind full old digest."""
     need(type(proposed) is dict,"CI_EXTENSION_SHAPE")
+    from scripts import rc6_a14_ci_workflow_transition as a14
+    if a14.semantic(proposed)==a14.NEW_SEM:
+        proposed=a14.project_semantic(proposed)
     base=deepcopy(proposed)
     try:
         jobs=base["jobs"]; need(jobs.pop(JOB)==workflow_job(),"CI_JOB_DRIFT")
@@ -106,6 +112,9 @@ def project_previous_ci(proposed):
 
 
 def verify_ci_extension(base, proposed):
+    from scripts import rc6_a14_ci_workflow_transition as a14
+    if a14.semantic(proposed)==a14.NEW_SEM:
+        proposed=a14.project_semantic(proposed)
     need(canonical(proposed)==canonical(extend_ci_workflow(base)),"CI_EXTENSION_DRIFT")
     return {"state":"ADDITIVE_CI_WITNESS_SOURCE_MATCH_ONLY",**dict.fromkeys(FALSE_FIELDS,False)}
 

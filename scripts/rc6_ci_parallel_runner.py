@@ -955,7 +955,7 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         max_workers: int | None = None,
         retired_nodeids: list[str] | tuple[str, ...] = (),
         progress=None, sdk_profiles=False, diagnostic_progress=None, governed_concurrent=False,
-        schedule_diagnostic=None) -> dict:
+        schedule_diagnostic=None, a14_history=None, a14_archive=None) -> dict:
     """Discover globally, execute exact IDs concurrently, attest actual XML."""
     repo = Path(repo).resolve(strict=True)
     output_junit = Path(output_junit)
@@ -1049,6 +1049,19 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             selected = [item for item in parsed["nodeids"]
                         if item.split("[", 1)[0] not in retired_bases]
             retired_testcases = discovered_total - len(selected)
+            a14_proof = None
+            if a14_history is not None or a14_archive is not None:
+                # No retired-base widening. All 351 exact old nodes must have
+                # passed on immutable main before they move from this selection.
+                from scripts import rc6_a14_canonical_route as a14
+                if not sdk_profiles or not governed_concurrent:
+                    _red("COLLECTION_PARTITION_INVALID")
+                try:
+                    selected, a14_proof = a14.replay_and_project(
+                        "product", current_nodes=selected, historical=a14_history, prior_archive=a14_archive,
+                        scratch=disk_parent, reviewed_root=repo, env=env_base)
+                except (ValueError, OSError):
+                    _red("COLLECTION_PARTITION_INVALID")
             if not selected or retired_testcases < len(retired):
                 _red("COLLECTION_INVALID")
             if sdk_profiles:
@@ -1056,7 +1069,7 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                     active_ids, archive_ids, sdk_policy_sha = sdk.policy_partition(repo, parsed["nodeids"], selected)
                 except (ValueError, OSError):
                     _red("SDK_SCOPE_INVALID")
-            if retired:
+            if retired or a14_proof is not None:
                 parsed = shards.manifest(candidate_sha, source_tree_sha, selected)
             groups = shards.partition(parsed, shard_count)
         except ParallelRunnerRed:
@@ -1383,6 +1396,9 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         receipt["globally_discovered"] = discovered_total
         receipt["retired"] = sorted(retired)
         receipt["retired_testcases"] = retired_testcases
+        if a14_proof is not None:
+            from scripts import rc6_a14_canonical_route as a14
+            receipt["a14_route"] = a14.complete_current(a14_proof, role="product", executed=receipt["executed"])
         receipt["execution_workers"] = max_workers
         if governed_concurrent:
             receipt["worker_isolation"] = "PRIVATE_CHECKOUT_PER_WORKER"
@@ -1425,9 +1441,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="source-only exact product regression; never a release receipt")
     parser.add_argument("--source-workers", type=int, choices=SOURCE_ENGINEERING_WORKER_OPTIONS,
                         default=None, help="bounded source-only worker count")
+    parser.add_argument("--a14-history", type=Path, default=None)
+    parser.add_argument("--a14-prior-evidence", type=Path, default=None)
     parser.add_argument("--schedule-diagnostic", action="store_true",
                         help="opt-in offhost terminal timing on successful exact source quorum")
     args = parser.parse_args(argv)
+    if (args.a14_history is not None or args.a14_prior_evidence is not None) and not args.source_engineering:
+        parser.error("--a14-history requires --source-engineering")
     if args.source_workers is not None and not args.source_engineering:
         parser.error("--source-workers requires --source-engineering")
     if args.schedule_diagnostic and not args.source_engineering:
@@ -1440,10 +1460,14 @@ def main(argv: list[str] | None = None) -> int:
                 retired = dual.source_engineering_retired(args.repo)
             except (ValueError, OSError):
                 raise _red("TEST_POLICY_INVALID") from None
+            from scripts import rc6_a14_canonical_route as a14
+            archive=a14.reviewed_archive(args.repo,"product",acquired=args.a14_prior_evidence,replay_root=args.a14_history)
             proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
                         shard_count=args.shards, max_workers=args.source_workers or SOURCE_ENGINEERING_WORKERS,
                         output_junit=args.output_junit,
                         retired_nodeids=retired, sdk_profiles=True, governed_concurrent=True,
+                        **({"a14_history": args.a14_history} if args.a14_history is not None else {}),
+                        **({"a14_archive": archive} if archive is not None else {}),
                         **({"schedule_diagnostic": observations.append} if args.schedule_diagnostic else {}))
             proof["status"] = "SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN"
             proof["artifact_admission"] = False

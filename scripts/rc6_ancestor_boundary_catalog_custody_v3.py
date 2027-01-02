@@ -277,6 +277,10 @@ def verify_sources(root, manifest, *, yaml_load_bytes, **verification):
     pins = {**legacy_fixture_pins(historical), **historical[actor.PREVIOUS_REVISION]["new_files_sha256"], **actor.HISTORICAL_SOURCE_PINS,
             **actor_row["new_files_sha256"], **row["new_files_sha256"], **row["current_source_sha256"],
             **row["selector_scope"]["selector_identity_source_sha256"]}
+    from scripts import rc6_a14_guard_transition as a14
+    if (Path(root)/a14.MARKER).exists() or (Path(root)/a14.MARKER).is_symlink():
+        from scripts import rc6_workflow_authority_guard as guard
+        pins=a14.effective(pins,guard._a14_route_transition(root,managed=verification["managed_stage"]))
     allowed = frozenset(pins)
     workflow_raw = None
     ci_raw = None
@@ -293,6 +297,8 @@ def verify_sources(root, manifest, *, yaml_load_bytes, **verification):
             plan_raw = raw
         if path == CURRENT_SCOPE_TEST:
             test_raw = raw
+    if hashlib.sha256(plan_raw).hexdigest()==a14.COMBINED_PLAN_SHA:
+        plan_raw=a14.project_v3_plan(plan_raw)
     project_previous_dual_plan(plan_raw,test_raw)
     # Parse exact pinned bytes, never reopen a potentially changed path.
     try:

@@ -87,6 +87,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: infrastructure
     timeout-minutes: 80
+    permissions:
+      contents: read
+      actions: read
     env:
       EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     outputs:
@@ -126,6 +129,17 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12.16'
+
+      - name: Acquire exact authenticated historical product source evidence
+        shell: bash
+        timeout-minutes: 5
+        env:
+          RC6_A14_PRIOR_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(sha256sum scripts/rc6_a14_prior_acquisition.py | cut -d' ' -f1)" = "5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4"
+          python -I -S scripts/rc6_a14_prior_acquisition.py product
 
       - name: Execute exact source product quorum in isolated hosted runner
         if: steps.scope.outputs.scope == 'APPLICATION'
@@ -237,6 +251,9 @@ jobs:
           }
           copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"
           repo="$scratch/repo"
+          # Copy only the already authenticated sanitized projection before dropping privileges.
+          install -m 0600 "$RUNNER_TEMP/rc6-a14-prior-product.json" "$scratch/a14-prior-product.json"
+          rm -- "$RUNNER_TEMP/rc6-a14-prior-product.json"
           # Root must never execute the candidate. Transfer only this fresh,
           # validated private scratch (never the original checkout).
           sudo chown -hR -P "$uid:$gid" -- "$scratch"
@@ -295,14 +312,17 @@ jobs:
           sudo chmod -R a-w,a+rX "$overlay"
           include="$(launch offline "$vpy" -c 'import sysconfig;print(sysconfig.get_path("include"))')"
           launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so
-          launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree"
+          launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree" --a14-prior-evidence "$scratch/a14-prior-product.json"
           echo 'PRODUCT_SOURCE_TESTS=EXECUTED|image=NOT_BUILT|artifact=NOT_CREATED|native_FCI=NOT_EXECUTED|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
 
   control-source:
     name: Independent current and historical control regression
     runs-on: ubuntu-latest
     needs: infrastructure
-    timeout-minutes: 10
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     env:
       EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     outputs:
@@ -349,6 +369,17 @@ jobs:
           cache: pip
           cache-dependency-path: .github/requirements-control-ci.txt
 
+      - name: Acquire exact authenticated historical control source evidence
+        shell: bash
+        timeout-minutes: 5
+        env:
+          RC6_A14_PRIOR_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(sha256sum scripts/rc6_a14_prior_acquisition.py | cut -d' ' -f1)" = "5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4"
+          python -I -S scripts/rc6_a14_prior_acquisition.py control
+
       - name: Validate pinned control-plane dependencies
         run: python -m scripts.rc6_main_ci_scope validate-control-deps
 
@@ -366,6 +397,7 @@ jobs:
       - name: Run discovered control-plane tests
         env:
           RC6_CONTROL_HISTORICAL_ROOT: ${{ github.workspace }}/tmp/rc6-control-history
+          RC6_A14_PRIOR_EVIDENCE: ${{ runner.temp }}/rc6-a14-prior-control.json
         run: python -m scripts.rc6_main_ci_scope test-control
 
       - name: Record scope of this result

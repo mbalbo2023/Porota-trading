@@ -78,6 +78,11 @@ def repo(tmp_path):
     # still runs against exact predecessor HOLD bytes, not YAML regenerated
     # by flipping booleans or removing the current authority controls.
     restore_exact_hold_fixture(tmp_path)
+    # The historical HOLD copy cannot inherit the exact current managed
+    # inspection successor. Restore the independently pinned old workflow.
+    held_rootless = (ROOT / "tests/fixtures/rc6_exact_rootless_hold_workflow_20270101.yml").read_bytes()
+    assert hashlib.sha256(held_rootless).hexdigest() == "eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d"
+    (work / ROOTLESS).write_bytes(held_rootless)
     # Archived exact old Predeploy and manifest restored above. Only modern
     # managed fixture copies the successor source inventories: the prior HOLD
     # verifier does not bind these successor-only paths.

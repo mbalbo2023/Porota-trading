@@ -595,7 +595,7 @@ def pytest_collection_modifyitems(config, items):
 
 
 
-def _run_control_suite(root, paths, *, isolated=False, moved=()):
+def _run_control_suite(root, paths, *, isolated=False, moved=(), exact_nodes=None):
     root = Path(root)
     if not (root / "tests").is_dir():
         raise ScopeError("CI_CONTROL_TESTS_MISSING")
@@ -617,6 +617,22 @@ def _run_control_suite(root, paths, *, isolated=False, moved=()):
     # after skipping every test. Keep the XML in the runner's temp directory.
     with tempfile.TemporaryDirectory(prefix="rc6-main-ci-") as scratch:
         report = Path(scratch) / "control-tests.xml"
+        expected = None
+        if exact_nodes is not None:
+            # Only used by the A14 current successor route. The existing 95
+            # historical old-main nodes still run unchanged in their own role.
+            if not isolated or list(paths)!=list(exact_nodes):
+                raise ScopeError("CI_CONTROL_A14_CURRENT_SCOPE")
+            from scripts import rc6_ci_shard_quorum as q
+            source, tree = (_git_output(root,"rev-parse",part).strip()
+                            for part in ("HEAD","HEAD^{tree}"))
+            expected=q.manifest(source,tree,[n for n in exact_nodes if n not in set(moved)])
+            manifest=Path(scratch)/"executed.json"
+            extra += ["-p","scripts.rc6_ci_pytest_identity"]
+            env.update(RC6_CI_IDENTITY_PROOF="1",RC6_CI_SOURCE_SHA=source,
+                       RC6_CI_SOURCE_TREE_SHA=tree,RC6_CI_MANIFEST_PATH=str(manifest),
+                       PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+            env.pop("PYTEST_PLUGINS",None);env.pop("PYTEST_ADDOPTS",None)
         try:
             completed = subprocess.run(
                 [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
@@ -647,10 +663,48 @@ def _run_control_suite(root, paths, *, isolated=False, moved=()):
         if (completed.returncode != 0 or cases < 1 or count < cases or
                 failures or errors or skipped):
             raise ScopeError("CI_CONTROL_TESTS_INCOMPLETE_OR_FAILED")
+        if expected is not None:
+            from scripts.rc6_ci_junit_quorum import verify_junit
+            try:
+                actual=json.loads(manifest.read_bytes())
+                verified=verify_junit(expected,actual,report,completed.returncode)
+                if verified["executed"]!=len(expected["nodeids"]):
+                    raise ValueError
+            except (ValueError,OSError,KeyError,TypeError):
+                raise ScopeError("CI_CONTROL_A14_JUNIT_UNVERIFIED") from None
         return count
 
 
-def run_control_tests(root: Path, historical_root: Path | None = None) -> int:
+def _a14_parent_collection(root, paths, scratch):
+    from scripts import rc6_ci_shard_quorum as q
+    root=Path(root).resolve(strict=True)
+    source,tree=(_git_output(root,"rev-parse",part).strip()
+                 for part in ("HEAD","HEAD^{tree}"))
+    with tempfile.TemporaryDirectory(prefix="a14-parent-",dir=scratch) as folder:
+        manifest=Path(folder)/"parent.json"
+        env=dict(os.environ)
+        env.pop("PYTEST_ADDOPTS",None);env.pop("PYTEST_PLUGINS",None)
+        env.pop("RC6_CONTROL_HISTORICAL_NODEIDS",None)
+        env.update(RC6_CI_IDENTITY_PROOF="1",RC6_CI_SOURCE_SHA=source,
+                   RC6_CI_SOURCE_TREE_SHA=tree,RC6_CI_MANIFEST_PATH=str(manifest),
+                   PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+        run=subprocess.run([sys.executable,"-m","pytest","--collect-only","-q",
+                 "-p","no:cacheprovider","-p","scripts.rc6_ci_pytest_identity",
+                 "--rootdir",str(root),"-c",str(root/".github/control-ci-pytest.ini"),
+                 "--noconftest",*paths],cwd=root,env=env,stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL,timeout=120,check=False)
+        if run.returncode!=0 or not manifest.is_file() or manifest.is_symlink():
+            raise ScopeError("CI_CONTROL_A14_PARENT_COLLECTION")
+        try:
+            value=q._validate_manifest(json.loads(manifest.read_bytes()))
+            if (value["source_sha"],value["source_tree_sha"])!=(source,tree):
+                raise ValueError
+            return value["nodeids"]
+        except (ValueError,OSError,KeyError,TypeError):
+            raise ScopeError("CI_CONTROL_A14_PARENT_COLLECTION") from None
+
+
+def run_control_tests(root: Path, historical_root: Path | None = None, *, a14_history=None, a14_archive=None) -> int:
     root = Path(root)
     if classify(root) == "CONTROL_PLANE_ONLY":
         return _run_control_suite(root, ["tests"])
@@ -661,6 +715,31 @@ def run_control_tests(root: Path, historical_root: Path | None = None) -> int:
     if moved:
         print(f"HISTORICAL_WORKFLOW_CONTRACTS=ADMITTED|exact_nodes={len(moved)}|host=NO_VERIFICADO")
         historical = historical + list(moved)
+    a14_proof=None
+    from scripts import rc6_a14_canonical_route as a14
+    archive=a14.reviewed_archive(root,"control",acquired=a14_archive,replay_root=a14_history)
+    if archive is not None and a14_history is not None:
+        raise ScopeError("CI_CONTROL_A14_HISTORY_AMBIGUOUS")
+    if a14_history is not None or archive is not None:
+        # Existing exact 3 added modules and inventory guard remain intact.
+        # Two explicit successor modules are additive to this current role.
+        additional=["tests/test_rc6_workflow_authority_v3_successor.py",
+                    "tests/test_rc6_main_transition_catalog_successor.py",
+                    "tests/test_rc6_a14_canonical_route.py",
+                    "tests/test_rc6_a14_prior_acquisition.py",
+                    "tests/test_rc6_a14_ci_workflow_transition.py"]
+        if set(additional)&set(current) or any(not (root/p).is_file() or
+                                              (root/p).is_symlink() for p in additional):
+            raise ScopeError("CI_CONTROL_A14_SUCCESSOR_SCOPE")
+        scratch=Path(os.environ.get("RUNNER_TEMP",tempfile.gettempdir()))
+        current_nodes=_a14_parent_collection(root,current+additional,scratch)
+        try:
+            current,a14_proof=a14.replay_and_project("control",current_nodes=current_nodes,
+                                  historical=a14_history,prior_archive=archive,scratch=scratch,reviewed_root=root,env=os.environ)
+            if not set(moved)<=set(current):
+                raise ScopeError("CI_CONTROL_A14_HISTORIC_ROUTE_OVERLAP")
+        except (ValueError,OSError,subprocess.SubprocessError):
+            raise ScopeError("CI_CONTROL_A14_HISTORICAL_REPLAY") from None
     # Historical controls execute only in the exact reviewed old-main checkout.
     # They are not evidence of current application/host capability.
     # Execute historical checkout first; candidate tests cannot mutate the
@@ -675,7 +754,10 @@ def run_control_tests(root: Path, historical_root: Path | None = None) -> int:
             options = {"isolated": isolated}
             if isolated and moved:
                 options["moved"] = moved
+            if isolated and a14_proof is not None:
+                options["exact_nodes"]=current
             ran = _run_control_suite(suite_root, paths, **options)
+
         except ScopeError:
             failed = True
             print(f"{name}=RED|host=NO_VERIFICADO")
@@ -684,6 +766,12 @@ def run_control_tests(root: Path, historical_root: Path | None = None) -> int:
             print(f"{name}=GREEN|ran={ran}|skipped=0|host=NO_VERIFICADO")
     if failed:
         raise ScopeError("CI_CONTROL_PARTITION_FAILED")
+    if a14_proof is not None:
+        # Existing old-main replay and current exact JUnit both succeeded.
+        # Account older 95 historical moves separately from current execution.
+        a14_proof=a14.complete_current(a14_proof,role="control",
+                    executed=len(current)-len(moved),prior_historical=len(moved))
+        print("A14_SOURCE_ROUTE="+json.dumps(a14_proof,sort_keys=True,separators=(",",":")))
     return count
 
 
@@ -694,7 +782,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if argv == ["test-control"]:
         historical = os.environ.get("RC6_CONTROL_HISTORICAL_ROOT")
-        count = run_control_tests(Path.cwd(), Path(historical) if historical else None)
+        a14_history=os.environ.get("RC6_A14_HISTORICAL_ROOT")
+        a14_archive=os.environ.get("RC6_A14_PRIOR_EVIDENCE")
+        count = run_control_tests(Path.cwd(), Path(historical) if historical else None,
+                                  **({"a14_history":Path(a14_history)} if a14_history else {}),
+                                  **({"a14_archive":Path(a14_archive)} if a14_archive else {}))
         label = ("NOT_APPLICABLE" if classify(Path.cwd()) == "CONTROL_PLANE_ONLY"
                  else "NOT_RUN_BY_CONTROL_CI")
         print(f"CONTROL_PLANE_TESTS=GREEN|ran={count}|skipped=0|product_tests={label}")

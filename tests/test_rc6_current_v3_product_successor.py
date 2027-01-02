@@ -31,7 +31,11 @@ def test_current_exact_custody_preserves_legacy_and_remains_source_only():
     assert set(pins) == C.LEGACY_V2_TEST_PATHS
     assert len(pins) == 13
     assert not set(pins) & C.CURRENT_V3_TEST_PATHS
-    assert all(hashlib.sha256((ROOT / p).read_bytes()).hexdigest() == h for p, h in pins.items())
+    from scripts import rc6_a14_guard_transition as a14
+    for p,h in pins.items():
+        data=(ROOT/p).read_bytes()
+        if hashlib.sha256(data).hexdigest()!=h:data=a14.historical_adapter_bytes(ROOT,p)
+        assert hashlib.sha256(data).hexdigest()==h
     result = G.verify(ROOT)
     assert result["scope"] == "SOURCE_ONLY" and result["catalog_size"] == 23
     assert result["ancestor_boundary_v3_source_custody"] is True
@@ -65,7 +69,8 @@ def current_catalog(tmp_path):
     pins = {**C.legacy_fixture_pins(prior), **prior[A.PREVIOUS_REVISION]["new_files_sha256"],
             **A.HISTORICAL_SOURCE_PINS, **actor_row["new_files_sha256"], **row["new_files_sha256"],
             **row["current_source_sha256"], **row["selector_scope"]["selector_identity_source_sha256"]}
-    paths = set(pins) | set(G.SOURCE_HOLD_FIXTURE_FILES) | {".github/dependabot.yml",
+    from scripts import rc6_a14_guard_transition as a14
+    paths = set(pins) | set(a14.NEW_PINS) | set(a14.PIN_PAIRS) | set(a14.PROFILE_POST) | {a14.MODULE} | set(G.SOURCE_HOLD_FIXTURE_FILES) | {".github/dependabot.yml",
         "ops/policy/retired-workflows.json", "ops/policy/porota-policy.yaml"}
     paths |= {str(p.relative_to(ROOT)) for p in (ROOT / ".github/workflows").iterdir() if p.is_file()}
     for p in sorted(paths):

@@ -1,0 +1,62 @@
+"""Exact inverse for the two existing source CI jobs, source-only.
+No new workflow, role, release or admission privilege. Old V3 workflow
+semantics and bytes must be recovered exactly, never repinned in history.
+"""
+from copy import deepcopy
+import hashlib,json
+
+class Hold(ValueError):pass
+
+def need(ok,code):
+    if not ok:raise Hold("A14_CI_SOURCE_TRANSITION_"+code)
+
+def digest(raw):return hashlib.sha256(raw).hexdigest()
+def semantic(value):return digest(json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode("ascii"))
+
+OLD_RAW="832537daead07ffbbf8c8fd084ad86181474bd8738a24d6608625ba203d6eb18"
+NEW_RAW="c74dc9437fdd32e44eb4f22a580fab5e01852a0e10ea68f5b8608369f4aec864"
+OLD_SEM="6966438fbba98ae478b41e3b2548872c241da2a31a20d79fd6950e5741ddcd87"
+NEW_SEM="f6dd978cdf9a11030727e0e13011bdbc64f1d4da91a5f2020bdfd2c78d6a591a"
+
+# Exact line offsets and byte spans in the fixed current source, reviewed
+# against StageZI. Old V3 source bytes are preserved by inverse.
+HUNKS=((89, 92, b'    permissions:\n      contents: read\n      actions: read\n', b''), (131, 142, b'\n      - name: Acquire exact authenticated historical product source evidence\n        shell: bash\n        timeout-minutes: 5\n        env:\n          RC6_A14_PRIOR_TOKEN: ${{ github.token }}\n        run: |\n          set -Eeuo pipefail\n          umask 077\n          test "$(sha256sum scripts/rc6_a14_prior_acquisition.py | cut -d\' \' -f1)" = "5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4"\n          python -I -S scripts/rc6_a14_prior_acquisition.py product\n', b''), (253, 256, b'          # Copy only the already authenticated sanitized projection before dropping privileges.\n          install -m 0600 "$RUNNER_TEMP/rc6-a14-prior-product.json" "$scratch/a14-prior-product.json"\n          rm -- "$RUNNER_TEMP/rc6-a14-prior-product.json"\n', b''), (314, 315, b'          launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree" --a14-prior-evidence "$scratch/a14-prior-product.json"\n', b'          launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree"\n'), (321, 325, b'    timeout-minutes: 15\n    permissions:\n      contents: read\n      actions: read\n', b'    timeout-minutes: 10\n'), (371, 382, b'      - name: Acquire exact authenticated historical control source evidence\n        shell: bash\n        timeout-minutes: 5\n        env:\n          RC6_A14_PRIOR_TOKEN: ${{ github.token }}\n        run: |\n          set -Eeuo pipefail\n          umask 077\n          test "$(sha256sum scripts/rc6_a14_prior_acquisition.py | cut -d\' \' -f1)" = "5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4"\n          python -I -S scripts/rc6_a14_prior_acquisition.py control\n\n', b''), (399, 400, b'          RC6_A14_PRIOR_EVIDENCE: ${{ runner.temp }}/rc6-a14-prior-control.json\n', b''))
+
+def project_raw(raw):
+    need(type(raw) is bytes and digest(raw)==NEW_RAW,"CURRENT_RAW")
+    lines=raw.splitlines(keepends=True)
+    for start,end,after,before in reversed(HUNKS):
+        need(b"".join(lines[start:end])==after,"HUNK")
+        lines[start:end]=before.splitlines(keepends=True)
+    prior=b"".join(lines)
+    need(digest(prior)==OLD_RAW,"PREDECESSOR_RAW")
+    return prior
+
+def project_semantic(value):
+    need(type(value) is dict and semantic(value)==NEW_SEM,"CURRENT_SEMANTIC")
+    old=deepcopy(value)
+    jobs=old["jobs"]
+    for role in ("product","control"):
+        job=jobs[role+"-source"]
+        need(job.pop("permissions")=={"contents":"read","actions":"read"},"PERMISSIONS")
+        label="Acquire exact authenticated historical "+role+" source evidence"
+        steps=job["steps"];match=[i for i,s in enumerate(steps) if s["name"]==label]
+        need(len(match)==1,"ACQUISITION_STEP")
+        del steps[match[0]]
+    control=jobs["control-source"]
+    need(control["timeout-minutes"]==15,"TIMEOUT")
+    control["timeout-minutes"]=10
+    match=[s for s in control["steps"] if s["name"]=="Run discovered control-plane tests"]
+    need(len(match)==1 and match[0]["env"].pop("RC6_A14_PRIOR_EVIDENCE")=="${{ runner.temp }}/rc6-a14-prior-control.json","CONTROL_INPUT")
+    product=jobs["product-source"]
+    match=[s for s in product["steps"] if s["name"]=="Execute exact source product quorum in isolated hosted runner"]
+    need(len(match)==1,"PRODUCT_INPUT")
+    run=match[0]["run"]
+    extra='# Copy only the already authenticated sanitized projection before dropping privileges.\ninstall -m 0600 "$RUNNER_TEMP/rc6-a14-prior-product.json" "$scratch/a14-prior-product.json"\nrm -- "$RUNNER_TEMP/rc6-a14-prior-product.json"\n'
+    # YAML removes the 10-character indentation in the multiline script.
+    extra="\n".join(line.removeprefix("          ") for line in extra.split("\n"))
+    arg=' --a14-prior-evidence "$scratch/a14-prior-product.json"'
+    need(run.count(extra)==run.count(arg)==1,"PRODUCT_COMMAND")
+    match[0]["run"]=run.replace(extra,"",1).replace(arg,"",1)
+    need(semantic(old)==OLD_SEM,"PREDECESSOR_SEMANTIC")
+    return old

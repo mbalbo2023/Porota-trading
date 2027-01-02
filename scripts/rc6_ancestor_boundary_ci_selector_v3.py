@@ -245,11 +245,12 @@ def _summary(summary, paths, *, sources, pins):
          collection_sha256=summary["collection_sha256"])
 
 
-def exact_partition_pins(manifest, *, verification):
+def exact_partition_pins(manifest, *, verification,a14_transition=None):
     """Independent reviewed custody; no witness or report-supplied pins."""
     row, actor_row, _, prior = catalog.validate_row(manifest, **verification)
     merged={**actor_row["new_files_sha256"],**row["new_files_sha256"]}
-    current={p:merged[p] for p in CURRENT_PATHS}
+    from scripts import rc6_a14_guard_transition as a14
+    current=a14.effective({p:merged[p] for p in CURRENT_PATHS},a14_transition)
     historical=catalog.legacy_fixture_pins(prior)
     need(set(current)==set(CURRENT_PATHS) and set(historical)==set(HISTORICAL_PATHS), "DECLARATION_SCOPE")
     return {"historical":historical,"current":current}
@@ -275,8 +276,10 @@ def witness(expected, historical, current, *, sources, pins):
 def verify_witness(value, *, expected, manifest, verification, sources):
     """Re-derive exact source declarations from independent custody; not REST auth."""
     need(type(value) is dict and type(value.get("historical")) is dict and type(value.get("current")) is dict,"WITNESS")
+    from scripts import rc6_a14_guard_transition as a14
+    transition=a14.selector_transition(sources)
     need(canonical(value)==canonical(witness(expected,value["historical"],value["current"],sources=sources,
-         pins=exact_partition_pins(manifest,verification=verification))),"WITNESS_BINDING")
+         pins=exact_partition_pins(manifest,verification=verification,a14_transition=transition))),"WITNESS_BINDING")
     return {"state":"WITNESS_PINNED_DECLARATIONS_MATCH_ONLY","runtime":"NO_VERIFICADO",**dict.fromkeys(FALSE_FIELDS,False)}
 
 
@@ -416,10 +419,13 @@ def execute_runner():
     # The proposed module AND its tests must be independently pinned in the
     # future custody row before this executable runner can operate. Previous
     # local seal deliberately fails this check; do not auto-admit a module.
+    from scripts import rc6_a14_guard_transition as a14
+    transition=guard._a14_route_transition(current,managed=True)
+    effective=a14.effective(row["new_files_sha256"],transition)
     for path in (MODULE,TEST,catalog.DECLARATION_MODULE,catalog.REST_CONSUMER_MODULE):
-        pin=row["new_files_sha256"].get(path)
+        pin=effective.get(path)
         need(actor.hex_digest(pin) and hashlib.sha256(catalog._source_bytes(current,path,frozenset((MODULE,TEST,catalog.DECLARATION_MODULE,catalog.REST_CONSUMER_MODULE)))).hexdigest()==pin,"SELECTOR_SOURCE_PIN")
-    partition_pins=exact_partition_pins(manifest,verification=opts)
+    partition_pins=exact_partition_pins(manifest,verification=opts,a14_transition=transition)
     old_pins=partition_pins["historical"]
     sources={"historical":read_partition_sources(old,old_pins),
              "current":read_partition_sources(current,partition_pins["current"])}

@@ -44,11 +44,20 @@ def summarize(r, paths):
     return s.summarize_partition(r,paths,sources=sources,pins=pins)
 
 
+def historical_sources(mapping):
+    from scripts import rc6_a14_guard_transition as a14
+    sources=s.read_partition_sources(ROOT,mapping)
+    for path,pin in mapping.items():
+        if hashlib.sha256(sources[path]).hexdigest()!=pin:
+            sources[path]=a14.historical_adapter_bytes(ROOT,path)
+    return sources
+
+
 def actual_fixture():
     manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes())
     verification=g._ancestor_boundary_v3_validation(managed=True)
-    pins=s.exact_partition_pins(manifest,verification=verification)
-    sources={label:s.read_partition_sources(ROOT,mapping) for label,mapping in pins.items()}
+    pins=s.exact_partition_pins(manifest,verification=verification,a14_transition=g._a14_route_transition(ROOT,managed=True))
+    sources={"historical":historical_sources(pins["historical"]),"current":s.read_partition_sources(ROOT,pins["current"])}
     reports={}
     summaries={}
     for label,paths in (("historical",s.HISTORICAL_PATHS),("current",s.CURRENT_PATHS)):
@@ -481,10 +490,12 @@ class TestSelectorWitness(unittest.TestCase):
         raw=(ROOT/s.WORKFLOW).read_bytes();proposed=g._yaml(ROOT/s.WORKFLOW);base=s.project_previous_ci(proposed)
         self.assertEqual(__import__("hashlib").sha256(s.project_previous_ci_bytes(raw)).hexdigest(),s.PREVIOUS_CI_SHA256)
         with self.assertRaises(s.Hold):s.project_previous_ci_bytes(raw.replace(b"test \"$PRODUCT_RESULT\" = success", b"true",1))
-        self.assertEqual(s.extend_ci_workflow(base),proposed)
+        from scripts import rc6_a14_ci_workflow_transition as a14
+        historical=a14.project_semantic(proposed) if a14.semantic(proposed)==a14.NEW_SEM else proposed
+        self.assertEqual(s.extend_ci_workflow(base),historical)
         self.assertEqual(s.verify_ci_extension(base,proposed)["state"],"ADDITIVE_CI_WITNESS_SOURCE_MATCH_ONLY")
         for name,job in base["jobs"].items():
-            if name!="application":self.assertEqual(proposed["jobs"][name],job)
+            if name!="application":self.assertEqual(historical["jobs"][name],job)
         job=proposed["jobs"][s.JOB];self.assertEqual(job["permissions"],{"contents":"read"});self.assertNotIn("environment",job)
         self.assertEqual(job["steps"][1]["with"]["ref"],a.BASE_SOURCE);self.assertFalse(job["steps"][1]["with"]["persist-credentials"])
         self.assertEqual(proposed["jobs"]["application"]["needs"],base["jobs"]["application"]["needs"]+[s.JOB])
@@ -756,10 +767,17 @@ class DiagnosticReceiptTests(unittest.TestCase):
         workflow_id=DR.PRIOR_WORKFLOW_ID if prior else 9
         manifest=json.loads((ROOT/"ops/policy/retired-workflows.json").read_bytes());verification=g._ancestor_boundary_v3_validation(managed=True)
         _,_,_,historical_manifest=C.validate_row(manifest,**verification);oldpins=C.legacy_fixture_pins(historical_manifest)
-        source=s.read_partition_sources(ROOT,oldpins);sources={"current":source,"immutable":deepcopy(source)}
-        policy={"scope_raw":(ROOT/".github/control-ci-scopes.json").read_bytes(),"plan_raw":(ROOT/"ops/policy/rc6-dual-suite-plan-v1.json").read_bytes(),
+        source=historical_sources(oldpins);sources={"current":source,"immutable":deepcopy(source)}
+        from scripts import rc6_a14_guard_transition as source_transition
+        policy={"scope_raw":(ROOT/".github/control-ci-scopes.json").read_bytes(),"plan_raw":source_transition.project_v3_plan((ROOT/"ops/policy/rc6-dual-suite-plan-v1.json").read_bytes()),
                 "sdk_raw":(ROOT/"ops/policy/sdk-archive-tests.json").read_bytes()}
-        workflow_raw=(ROOT/s.WORKFLOW).read_bytes();base=s.project_previous_ci(g._yaml(ROOT/s.WORKFLOW));fixed=D.diagnostic_jobs(base)
+        # This synthetic REST fixture tests the ORIGINAL diagnostic producer
+        # and its immutable receipt. Reconstruct its exact source, not the
+        # new current CI job topology or the current successor witness.
+        from scripts import rc6_a14_ci_workflow_transition as a14
+        workflow_raw=(ROOT/s.WORKFLOW).read_bytes()
+        if a14.digest(workflow_raw)==a14.NEW_RAW:workflow_raw=a14.project_raw(workflow_raw)
+        base=s.project_previous_ci(g._ancestor_boundary_v3_yaml_bytes(workflow_raw));fixed=D.diagnostic_jobs(base)
         opts=dict(expected=expected,manifest=manifest,verification=verification,sources=sources,policy=policy,workflow_raw=workflow_raw)
         declarations=DR.independent_declarations(manifest,verification,sources,policy)
         prefix=f"/actions/runs/{run_id}";ap=prefix+f"/attempts/{attempt_id}";jp=ap+"/jobs?per_page=100";arp=prefix+"/artifacts?per_page=100"

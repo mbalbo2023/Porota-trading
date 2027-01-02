@@ -1,0 +1,107 @@
+"""Exact additive current source guard transition for existing CI role.
+The current code identity still requires protected GitHub review, same-run
+required CI and complete product/control result. No source pin is an approval,
+host/release authority, or a newly invented identity.
+"""
+from pathlib import Path
+import hashlib
+
+MARKER="ops/policy/rc6-a14-historical-current-route-intent.json"
+MODULE="scripts/rc6_a14_guard_transition.py"
+SELECTOR_TEST="tests/test_rc6_ancestor_boundary_ci_selector_v3.py"
+PIN_PAIRS={'.github/workflows/ci.yml': ('832537daead07ffbbf8c8fd084ad86181474bd8738a24d6608625ba203d6eb18', 'c74dc9437fdd32e44eb4f22a580fab5e01852a0e10ea68f5b8608369f4aec864'), '.github/workflows/porota-rootless-host-production.yml': ('eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d', '1a002542a18a33ad6b06a3403cd2db961bcd8a68d2c5c1bd5eca872a46b4512f'), 'ops/policy/rc6-dual-suite-plan-v1.json': ('8a8d02d938ef5f7a386a59ea9cdf2748c4f2ef945e0f3fc515f1ea28a3deaa51', 'd90d4dc7e71da96c7a6b57bcac3e782891cd6232cc4436681e2a23d645975760'), 'scripts/rc6_ancestor_boundary_catalog_custody_v3.py': ('48743282c2ee515970f57853840d7cfde7cfbe3aebf574b9712c24a68d4509e0', '663daa38987727eedf3563e38ef34cdb7dc298aa912f9208a7ecb94429162ce3'), 'scripts/rc6_ancestor_boundary_ci_selector_v3.py': ('f183385a007c78ec454194ee4fd17fe9be9e00b7f878ed155d9f622499b98835', '0c44df92985c69930aa203f675e40810dc8ef5baaaafeb4a58ef641b87d21486'), 'scripts/rc6_ancestor_boundary_ci_witness_receipt_v3.py': ('c25a69830df199d8318d3cc35f2d590a43ba1501286dd9f01eb6beec810a4f83', '8033a78f030468a95123cb551f7c2bba6d78a185235000adb9b0dc04b7fab34d'), 'scripts/rc6_ancestor_boundary_ci_workflow_contract_v3.py': ('0fc8875e8840ac7543348f22867366171c97896de34f3781d794811b310a83c7', '1b4ac4e339da0b95a9166a34be451906a6f0963dfedec54e2295bf4ccd1dea18'), 'scripts/rc6_ci_parallel_runner.py': ('fe415eb5838bb5283a520c2ec430cd9f244938f0d0fb0fb3d7fd88a78829c1d3', '07fe7cba6f2bd8ef8cbe9f30552ac51dbf6fdc7f64b311afced201d8cb2031b5'), 'scripts/rc6_ci_source_product.py': ('dcbb957f9e79a85b33c8d9b8b911274d5475714c68dabe6f613cac528df75071', '92668452d77a6793735f18d83e1620f1094703fc1c0edcc22ed207a73a1d323a'), 'scripts/rc6_main_ci_scope.py': ('f286baf65b426b6e59943e99888ee8a2990b7e75650f00c93b74abafbbb7197a', '3f0acf8feec83a200267c12808189ece8e79319d6611a8e3207b4ba57dce668a'), 'tests/rc6_v3_current_product_fixture.py': ('02831e0d9a5a0a21d55a9a38074e70088af7a32d8b5906a0e9eca98bff9d74eb', '6371aa3cff662ee02d0f5664b8c624078dbe76787debc02178bb9170d69a9f03'), 'tests/test_rc6_ancestor_boundary_catalog_custody_v3.py': ('0859e01780ea4fd70c8ca75659e72440e0ce720f0149e365b4cddad8d70b079a', 'e1cd40833be58caba1c0655a9ae070d0411a9456e898342c1f00fd4f76be5afe'), 'tests/test_rc6_ancestor_boundary_ci_selector_v3.py': ('69f20a3408464745811ff33e6a75bdadf9c47565b8c29bbf75592d4dcaf0b55d', '84062a9677f66d3f9708c18d415b641ec1ba3a23815c497b2a4f1e46f1ca9987'), 'tests/test_rc6_current_v3_product_successor.py': ('3912d4e7b2351e6c8a92f51b5f6569fd292f904e4d6ae6c14fc95f053e445605', '8acb34cddf7d77198aef8612add69b8b2b05839595161ba0029617952685fd6d'), 'tests/test_rc6_main_transition_guard.py': ('89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed', 'a74b48800747ffb4559113ba262435a75f7ab9931bffd014bec8063391c38c1f'), 'tests/test_rc6_retired_history_preclaim_readonly_v3_product_successor.py': ('def78bed29e9a9a8ca8fb3fbadc32f5ec05fdc06db1568e9cd7c4359f6223aac', 'a062bf7c98aa4871c1ec835d9c0af7c84f5ae4c718696d1c503304388da86861'), 'tests/test_rc6_workflow_authority_guard.py': ('953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71', 'e1d4f07633c8667ef82d4d70eae90705b4c76403a1148bcc15212488a9c680ed'), 'tests/test_rc6_workflow_authority_v3_successor.py': ('e1531f0f8e151bfed41e66a3746fa25925846352022fa6a20621fe633f5bf61d', 'a7afc9e5ab14a1952c51d7e6991608c350fed5d456956d62fa09cf27584cd75c')}
+NEW_PINS={'ops/policy/rc6-a14-historical-current-route-intent.json': '33b1d72114d428addfffe744a1c996a18408efba9a0ec8dd64e06ab41f3b695f', 'ops/policy/rc6-a14-historical-parent-phase-projection.json': 'd509d489ee5948259da3c2e95a1dcb9878d0fb13ea545225248c3cb486c45e16', 'scripts/rc6_a14_canonical_route.py': '4feb51fef044bff7a809f8d4612d20e7733ea4041a2daeaa3112f78bb49d8fe2', 'scripts/rc6_a14_ci_workflow_transition.py': '703da4d1fce37f27cf2ef0b1c442085ff74636dbc662ba7c1870163fe7f1516a', 'scripts/rc6_a14_phase_capture_plugin.py': '2ac11af9c30b1fc269d9fe874193647e64fff02bdad1f2bfa178fc1680ffbbf2', 'scripts/rc6_a14_prior_acquisition.py': '5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4', 'scripts/rc6_a14_prior_archive.py': '25f4351b3003accc9069038dada64620e533d983e764e0a932be94ccfd2d1274', 'scripts/rc6_managed_host_inspect.py': '26591a9fd1b86c8120223849f70b4c7235ba7778259968477fc27ce3a91f8ead', 'scripts/rc6_managed_inspect_authority.py': '19945abb8f2c63abe49da001a51104f2f292720de27ef7f1e8721765480fa343', 'tests/fixtures/rc6_exact_pre_inspect_hold_tests_20270101.json': '7bcff0c1536e8ce0e8ef126f2c37dda4c15c04cfed1213ad685de50dcadb7941', 'tests/fixtures/rc6_exact_rootless_hold_workflow_20270101.yml': 'eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d', 'tests/test_rc6_a14_canonical_route.py': 'd8512207b50d577190949be7331552fee3d603be35a1d3a28bafd6658e5be378', 'tests/test_rc6_a14_ci_workflow_transition.py': 'fc9c792d97e7e7c3e3af689c93eadab9e63ebcabd4832329610099e6a79c82eb', 'tests/test_rc6_a14_prior_acquisition.py': 'd8e74f0e2922abd91c26c9c329550c03c63c2d9e122689b4b59144ff6470a3f5', 'tests/test_rc6_managed_host_inspect.py': 'e3af94ec2cdfb8784c7bea2f923fa09aa64b2e2ba79a17adfd9a4f98709c72ad', 'tests/test_rc6_managed_inspect_authority.py': '272e8d6f9ca53abfffdd7bbb5223973dd138565cc65e351e7676fd32714ec78b'}
+PROFILE_PRE={'requirements.lock.txt': '03c171a82143478347887d9967ea9e5a1cb9c5ac', 'requirements.txt': '0d460c2193e9f4412d5dc216ef9f3325a86c4028', '.github/requirements-control-ci.txt': '4ed4fbd2a4a2b1c7f2e72257c4ac4ad6c4f17d36', '.github/control-ci-pytest.ini': 'a6f2135fcdd0ef65a793db0f1bf0f53aa2130201', 'scripts/porota_dependency_wheelhouse.py': 'f8dce00f0bbb08e317efac818977da7b9fde39f5', 'scripts/rc6_ci_pytest_identity.py': 'a56cbfb189b986288351c4b6a21bf22b22a01f27', 'scripts/rc6_ci_shard_quorum.py': 'd89c57a29dd62a1af75a06c9b6136f417cee5b80', 'scripts/rc6_ci_sdk_partition.py': '17ce30871e3aa1b6d8a37bff6162685c35b835da', 'ops/policy/sdk-archive-tests.json': '65860d30afa367498aba3ef79ebb318c7d3c3bcf', '_rc6_json_bound.c': 'a13eee8d6a1a8e34b77dde05ad4052e6e962567e', 'scripts/rc6_main_ci_scope.py': '88321928e4ddb4204bf31e68800ee3d4fa19051b', 'scripts/rc6_dual_suite_plan.py': 'fba6372885494b8ad91bd0d9683ac6d5ff7939b4', 'scripts/rc6_ci_parallel_runner.py': '506e8df5e13e8b52c79e76731e9883258aa51192', 'ops/policy/rc6-dual-suite-plan-v1.json': '8e8fa60346d1aed5b084c8ec1064c901a33fb37d', '.github/control-ci-scopes.json': '1329d31ed810826a5d89ba3390a44f75fcac8132', 'ops/policy/test-policy.yaml': '20c3ce3470c3e8e76a54ec6c387e03818ea9ae67', 'ops/policy/retired-release-tests.json': 'ee347ce58f9e6e1af23e2956450cec80df22023c', 'scripts/rc6_ci_source_product.py': '375e13979a2812469df24cf5d2218ba795c7144b'}
+PROFILE_POST={'requirements.lock.txt': '03c171a82143478347887d9967ea9e5a1cb9c5ac', 'requirements.txt': '0d460c2193e9f4412d5dc216ef9f3325a86c4028', '.github/requirements-control-ci.txt': '4ed4fbd2a4a2b1c7f2e72257c4ac4ad6c4f17d36', '.github/control-ci-pytest.ini': 'a6f2135fcdd0ef65a793db0f1bf0f53aa2130201', 'scripts/porota_dependency_wheelhouse.py': 'f8dce00f0bbb08e317efac818977da7b9fde39f5', 'scripts/rc6_ci_pytest_identity.py': 'a56cbfb189b986288351c4b6a21bf22b22a01f27', 'scripts/rc6_ci_shard_quorum.py': 'd89c57a29dd62a1af75a06c9b6136f417cee5b80', 'scripts/rc6_ci_sdk_partition.py': '17ce30871e3aa1b6d8a37bff6162685c35b835da', 'ops/policy/sdk-archive-tests.json': '65860d30afa367498aba3ef79ebb318c7d3c3bcf', '_rc6_json_bound.c': 'a13eee8d6a1a8e34b77dde05ad4052e6e962567e', 'scripts/rc6_main_ci_scope.py': '592690b7525317f0f3609571eaa647593464ddb8', 'scripts/rc6_dual_suite_plan.py': 'fba6372885494b8ad91bd0d9683ac6d5ff7939b4', 'scripts/rc6_ci_parallel_runner.py': '68a3cd120b03c1eecf55700214ba2673370c30f5', 'ops/policy/rc6-dual-suite-plan-v1.json': 'be9eb898d35e5703b3121dfa6f92c60d0a86b7b3', '.github/control-ci-scopes.json': '1329d31ed810826a5d89ba3390a44f75fcac8132', 'ops/policy/test-policy.yaml': '20c3ce3470c3e8e76a54ec6c387e03818ea9ae67', 'ops/policy/retired-release-tests.json': 'ee347ce58f9e6e1af23e2956450cec80df22023c', 'scripts/rc6_ci_source_product.py': '1f2008101aa542422f5175daa168eb4d768bd697'}
+
+class Hold(ValueError):pass
+
+def need(ok,code):
+    if not ok:raise Hold("A14_EXACT_SOURCE_TRANSITION_"+code)
+
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+def blob(raw):return hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+
+COMBINED_PLAN_SHA="d90d4dc7e71da96c7a6b57bcac3e782891cd6232cc4436681e2a23d645975760"
+
+def project_v3_plan(raw):
+    import json
+    from scripts import rc6_managed_inspect_authority as inspection
+    from scripts import rc6_ancestor_boundary_catalog_custody_v3 as v3
+    need(type(raw) is bytes and sha(raw)==COMBINED_PLAN_SHA,"COMBINED_PLAN_PIN")
+    doc=json.loads(raw);rows=doc["source_inventory"]
+    for old,new in inspection.PLAN_ROWS:
+        match=[i for i,r in enumerate(rows) if r["path"]==new["path"]]
+        need(len(match)==1 and rows[match[0]]==new,"INSPECT_PLAN_ROW")
+        rows[match[0]]=old
+    projected=(json.dumps(doc,sort_keys=True,indent=2,ensure_ascii=True)+"\n").encode("ascii")
+    need(sha(projected)==v3.DUAL_PLAN_CURRENT_SHA,"V3_PLAN_PREDECESSOR")
+    return projected
+
+def project_route_plan(raw):
+    import json
+    from scripts import rc6_managed_inspect_authority as inspection
+    from scripts import rc6_ancestor_boundary_catalog_custody_v3 as v3
+    need(type(raw) is bytes and sha(raw)==COMBINED_PLAN_SHA,"COMBINED_PLAN_PIN")
+    doc=json.loads(raw);rows=doc["source_inventory"]
+    match=[i for i,r in enumerate(rows) if r["path"]==v3.CURRENT_SCOPE_TEST]
+    need(len(match)==1,"V3_PLAN_ROW")
+    rows[match[0]]=dict(v3._DUAL_PLAN_PRIOR_SCOPE_ROW)
+    projected=(json.dumps(doc,sort_keys=True,indent=2,ensure_ascii=True)+"\n").encode("ascii")
+    inspection.project_plan(projected)
+    return projected
+
+def observe(root, *, managed, expected_module_sha256):
+    root=Path(root)
+    marker=root/MARKER
+    if not marker.exists() and not marker.is_symlink():return None
+    from scripts import rc6_ancestor_boundary_catalog_custody_v3 as custody
+    need(managed is True and custody.hex_digest(expected_module_sha256),"STAGE")
+    pins={MODULE:expected_module_sha256,**NEW_PINS,**{p:v[1] for p,v in PIN_PAIRS.items()}}
+    for p,expected in pins.items():
+        raw=custody._source_bytes(root,p,frozenset(pins))
+        need(sha(raw)==expected,"SOURCE_PIN")
+    # Enforce full existing current V3 profile with only exact changed runner
+    # postimages. Keep PROFILE_PINS of old diagnostic and history untouched.
+    for p,expected in PROFILE_POST.items():
+        raw=custody._source_bytes(root,p,frozenset(PROFILE_POST))
+        need(blob(raw)==expected,"PROFILE_SOURCE_PIN")
+    combined=custody._source_bytes(root,custody.DUAL_PLAN,frozenset({custody.DUAL_PLAN}))
+    project_v3_plan(combined);project_route_plan(combined)
+    return dict(PIN_PAIRS)
+
+def effective(pins,transition):
+    if transition is None:return pins
+    need(type(pins) is dict and type(transition) is dict and transition==PIN_PAIRS,"PIN_SCOPE")
+    selected=set(pins)&set(PIN_PAIRS)
+    need(all(pins[p]==PIN_PAIRS[p][0] for p in selected),"PREDECESSOR_PIN")
+    return {**pins,**{p:PIN_PAIRS[p][1] for p in selected}}
+
+def selector_transition(sources):
+    # Witness verification is not source admission. It may accept the exact
+    # pinned old or current selector test bytes; its remote consumer separately
+    # authenticates the corresponding old/new workflow bytes on tested SHA.
+    try:
+        raw=sources["current"][SELECTOR_TEST]
+        need(type(raw) is bytes,"SELECTOR_SOURCE")
+        if sha(raw)==PIN_PAIRS[SELECTOR_TEST][1]:return dict(PIN_PAIRS)
+        return None
+    except (KeyError,TypeError):raise Hold("A14_EXACT_SOURCE_TRANSITION_SELECTOR_SOURCE") from None
+
+
+def historical_adapter_bytes(root, path):
+    """Exact archived TEST FIXTURE, not a current source verification input."""
+    import base64,json,zlib
+    from scripts import rc6_managed_inspect_authority as inspection
+    fixture="tests/fixtures/rc6_exact_pre_inspect_hold_tests_20270101.json"
+    need(path in inspection.PAIRS and path.startswith("tests/"),"FIXTURE_PATH")
+    raw=(Path(root)/fixture).read_bytes()
+    need(sha(raw)==NEW_PINS[fixture],"FIXTURE_PIN")
+    row=json.loads(raw)["files"][path]
+    pin=inspection.PAIRS[path][0]
+    need(row["sha256"]==pin and type(row["size"]) is int and 0<row["size"]<=2*1024*1024,"FIXTURE_SCOPE")
+    inflater=zlib.decompressobj()
+    data=inflater.decompress(base64.b64decode(row["zlib_base64"],validate=True),row["size"]+1)
+    need(inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail and
+         len(data)==row["size"] and sha(data)==pin,"FIXTURE_BYTES")
+    return data

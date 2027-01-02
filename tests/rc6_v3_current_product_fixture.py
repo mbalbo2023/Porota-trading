@@ -29,6 +29,14 @@ def current_prior():
 def current_plan_transition():
     return _authenticated()[1]
 
+def current_a14_transition():
+    _authenticated()
+    transition=G._a14_route_transition(ROOT,managed=True)
+    if transition is None:
+        raise ValueError("A14_CURRENT_TEST_TRANSITION_REQUIRED")
+    return transition
+
+
 def current_host_transition(root):
     # Real source-only observation; private test fixtures must carry all seven
     # exact postimages and the same sealed transition intent.
@@ -65,4 +73,4 @@ def current_v2_catalog(root, manifest, *, yaml_load, **verification):
     G.pre_repair_v2_custody.validate_row(manifest, **verification)
     return G._v3_pre_repair_v2_catalog_extensions(root,manifest,
         v3_plan_transition=current_plan_transition(),managed=verification["managed_stage"],
-        host_transition=current_host_transition(root))
+        host_transition=current_host_transition(root), a14_transition=current_a14_transition())

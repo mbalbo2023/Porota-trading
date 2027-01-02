@@ -110,7 +110,8 @@ def verify_with_client(client, *, expected, manifest, verification, sources):
     try:
         selector.validate_identity(expected)
         row,_,_,_=catalog.validate_row(manifest,**verification)
-        ci_pin=row["current_source_sha256"][selector.WORKFLOW]
+        from scripts import rc6_a14_guard_transition as a14
+        ci_pin=a14.effective(row["current_source_sha256"],a14.selector_transition(sources))[selector.WORKFLOW]
         workflow=record(client,"/actions/workflows/ci.yml")
         need(selector.positive(workflow.get("id")) and fields(workflow,{"name":WORKFLOW_NAME,"path":selector.WORKFLOW,"state":"active"}),"WORKFLOW")
         workflow_id=workflow["id"]; run_path=f'/actions/runs/{expected["run_id"]}'

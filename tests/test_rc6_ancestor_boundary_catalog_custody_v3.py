@@ -25,7 +25,10 @@ def setup_fixture():
     files[A.WORKFLOW] = A.canonical(semantic)
     files[C.CI_WORKFLOW] = (ROOT / C.CI_WORKFLOW).read_bytes()
     files[C.CURRENT_SCOPE_TEST]=(ROOT/C.CURRENT_SCOPE_TEST).read_bytes()
-    files[C.DUAL_PLAN]=(ROOT/C.DUAL_PLAN).read_bytes()
+    from scripts import rc6_a14_guard_transition as a14
+    from scripts import rc6_a14_ci_workflow_transition as ci
+    files[C.CI_WORKFLOW]=ci.project_raw(files[C.CI_WORKFLOW])
+    files[C.DUAL_PLAN]=a14.project_v3_plan((ROOT/C.DUAL_PLAN).read_bytes())
     sha = lambda raw: hashlib.sha256(raw).hexdigest()
     arow = A.row_fields({p:sha(files[p]) for p in sorted(A.NEW_PATHS)}, A.digest_row(semantic))
     crow = C.row_fields(actor_sha256=A.digest_row(arow), new_pins={p:sha(files[p]) for p in sorted(C.NEW_PINS)},
@@ -36,6 +39,8 @@ def setup_fixture():
     result = {**deepcopy(base), A.REVISION: arow, C.REVISION: crow}
     for p, pin in {**C.legacy_fixture_pins(base), **base[A.PREVIOUS_REVISION]["new_files_sha256"], **A.HISTORICAL_SOURCE_PINS}.items():
         files[p] = (ROOT / p).read_bytes()
+        if sha(files[p]) != pin:
+            files[p]=a14.historical_adapter_bytes(ROOT,p)
         assert sha(files[p]) == pin, "historical fixture must not be rebased"
     files[C.IDENTITY_MODULE] = (ROOT/C.IDENTITY_MODULE).read_bytes()
     assert sha(files[C.IDENTITY_MODULE]) == C.IDENTITY_SHA256

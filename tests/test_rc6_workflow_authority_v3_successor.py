@@ -148,6 +148,29 @@ def restore_exact_pre_p1_b4_fixture(destination):
         (destination / name).write_bytes(data)
 
 
+def restore_exact_pre_inspect_fixture(destination):
+    from scripts import rc6_managed_inspect_authority as inspection
+    fixture_path = ROOT / "tests/fixtures/rc6_exact_pre_inspect_hold_tests_20270101.json"
+    raw = fixture_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != "7bcff0c1536e8ce0e8ef126f2c37dda4c15c04cfed1213ad685de50dcadb7941":
+        raise ValueError("PRE_INSPECT_FIXTURE_PIN")
+    payload = json.loads(raw)
+    expected = {p: pair[0] for p, pair in inspection.PAIRS.items() if p.startswith("tests/")}
+    if set(payload["files"]) != set(expected):
+        raise ValueError("PRE_INSPECT_FIXTURE_SCOPE")
+    for path,pin in expected.items():
+        row=payload["files"][path]
+        inflater=zlib.decompressobj()
+        data=inflater.decompress(base64.b64decode(row["zlib_base64"],validate=True),row["size"]+1)
+        if not inflater.eof or inflater.unused_data or inflater.unconsumed_tail or len(data)!=row["size"] or hashlib.sha256(data).hexdigest()!=pin:
+            raise ValueError("PRE_INSPECT_FIXTURE_BYTES")
+        (destination/path).write_bytes(data)
+    workflow=(ROOT/inspection.FIXTURE).read_bytes()
+    if hashlib.sha256(workflow).hexdigest()!=inspection.WORKFLOW_PREVIOUS_SHA256:
+        raise ValueError("PRE_INSPECT_WORKFLOW_BYTES")
+    (destination/inspection.WORKFLOW).write_bytes(workflow)
+
+
 @pytest.fixture
 def repo(tmp_path):
     work = tmp_path / guard.WORKFLOWS
@@ -168,6 +191,7 @@ def repo(tmp_path):
     restore_exact_hold_fixture(tmp_path)
     restore_exact_pre_v3_fixture(tmp_path)
     restore_exact_pre_p1_b4_fixture(tmp_path)
+    restore_exact_pre_inspect_fixture(tmp_path)
     # The historical HOLD catalogue has no V3 actor or custody row. Remove
     # only the one successor workflow from this synthetic temporary tree.
     (tmp_path / guard.ancestor_boundary_v3.WORKFLOW).unlink(missing_ok=True)
