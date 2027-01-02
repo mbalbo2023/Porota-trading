@@ -58,6 +58,12 @@ def restore_exact_hold_fixture(destination):
         assert inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail
         assert len(data) == size and hashlib.sha256(data).hexdigest() == expected_sha256
         (destination / name).write_bytes(data)
+    # The emergency diagnostic successor is independently sealed. The old
+    # HOLD fixture must restore exact predecessor workflow bytes rather
+    # than accidentally exercise a new active job on historical policy.
+    from scripts import rc6_root_storage_bootstrap_authority as bootstrap
+    workflow = destination / bootstrap.WORKFLOW
+    workflow.write_bytes(bootstrap.project_previous(workflow.read_bytes()))
 
 
 @pytest.fixture

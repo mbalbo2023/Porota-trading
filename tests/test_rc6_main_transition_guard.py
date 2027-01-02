@@ -389,7 +389,8 @@ class SourceBridgeControlTests(unittest.TestCase):
         with patch.object(hold.subprocess, "check_output", return_value="f" * 40 + "\n"):
             self.assertEqual(hold.authorize(root, "inspect", "refs/heads/main",
                                             g.OWNER, g.OWNER, base), "HOLD_LEGACY_CONTROL_SOURCE")
-        workflow = yaml.load((root / ".github/workflows/porota-rootless-host-production.yml").read_text(),
+        from scripts import rc6_root_storage_bootstrap_authority as bootstrap
+        workflow = yaml.load(bootstrap.project_previous((root / bootstrap.WORKFLOW).read_bytes()),
                              Loader=yaml.BaseLoader)
         steps = workflow["jobs"]["host"]["steps"]
         admission = next(i for i, s in enumerate(steps) if s.get("id") == "legacy_admission")

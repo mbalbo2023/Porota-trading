@@ -430,32 +430,40 @@ with open(sys.argv[2],'w') as handle:
     def test_sudo_like_child_closes_fd_then_parent_lost_keeps_barrier(self):
         # Synthetic SSH loss: the child retains no flock fd; the marker alone
         # prevents a second writer while that exact child is alive.
+        # Publish process identity from the creator, before it exits. Publish
+        # heartbeat snapshots atomically so a reader never observes truncation
+        # as either an invalid PID or evidence of progress.
+        child = ("import time,sys;from pathlib import Path;"
+                 "path=Path(sys.argv[1]);tmp=path.with_suffix('.tmp');"
+                 "[(tmp.write_text(str(i)),tmp.replace(path),time.sleep(.02)) for i in range(500)]")
         code = ('import os,subprocess,sys;from pathlib import Path;'
                 'from scripts import rc6_deploy_host_mutex as m;'
                 'root=Path(sys.argv[1]);fd=m.open_lock(root,os.getuid());'
                 'm._enter(root,(sys.argv[2],sys.argv[3],sys.argv[4]),"promotion");'
-                'p=subprocess.Popen([sys.executable,"-c",'
-                '"import os,time,sys;from pathlib import Path;Path(sys.argv[1]).write_text(str(os.getpid()));[(Path(sys.argv[2]).write_text(str(i)),time.sleep(.02)) for i in range(500)]",'
-                'sys.argv[5],sys.argv[6]],close_fds=True);os.close(fd);os._exit(0)')
+                f'p=subprocess.Popen([sys.executable,"-c",{child!r},sys.argv[6]],close_fds=True);'
+                'pid_path=Path(sys.argv[5]);tmp=pid_path.with_suffix(".pid.tmp");'
+                'tmp.write_text(str(p.pid));tmp.replace(pid_path);os.close(fd);os._exit(0)')
         pid_path = self.root / 'nested.pid'
         heartbeat = self.root / 'nested.heartbeat'
+        child_pid = None
         parent = subprocess.run(['python3', '-c', code, str(self.root), SHA, RUN,
                                  ATTEMPT, str(pid_path), str(heartbeat)], check=False, timeout=3)
-        self.assertEqual(parent.returncode, 0)
         try:
-            for _ in range(100):
-                if pid_path.exists(): break
-                import time; time.sleep(.01)
-            child_pid = int(pid_path.read_text())
+            if pid_path.exists():
+                child_pid = int(pid_path.read_text())
+                self.assertGreater(child_pid, 0)
+            self.assertEqual(parent.returncode, 0)
+            self.assertIsNotNone(child_pid)
             os.kill(child_pid, 0)
             for _ in range(100):
                 if heartbeat.exists(): break
                 import time; time.sleep(.01)
-            before = heartbeat.read_text()
+            before = int(heartbeat.read_text())
             for _ in range(100):
-                if heartbeat.read_text() != before: break
+                after = int(heartbeat.read_text())
+                if after != before: break
                 import time; time.sleep(.01)
-            self.assertNotEqual(heartbeat.read_text(), before)  # live child
+            self.assertGreater(after, before)  # live child; no empty-file race
             successor = self.acquire()  # fd was closed even though child lives
             try:
                 real_read = mutex._read_barrier
@@ -468,8 +476,11 @@ with open(sys.argv[2],'w') as handle:
             finally:
                 os.close(successor)
         finally:
-            if pid_path.exists():
-                os.kill(int(pid_path.read_text()), signal.SIGKILL)
+            if child_pid is not None and child_pid > 0:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # Fixture child already ended; do not mask original failure.
 
     def test_live_adopted_grandchild_blocks_normal_failed_exit_until_it_finishes(self):
         # Exercise the real Linux subreaper in an isolated process so pytest
