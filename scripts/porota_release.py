@@ -31,6 +31,14 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 MANAGED_POLICY_PATH = "ops/policy/porota-policy.yaml"
+A14_PLAN_PATH = "ops/policy/rc6-a14-historical-current-route-intent.json"
+A14_CERT_PATH = "ops/policy/rc6-a14-historical-parent-phase-projection.json"
+A14_SOURCE_CLOSURE = frozenset({
+    "scripts/porota_release.py", "scripts/porota_testing_scope.py", "scripts/porota_ci.py",
+    "scripts/rc6_a14_canonical_route.py", "scripts/rc6_a14_prior_archive.py",
+    "scripts/rc6_a14_prior_acquisition.py", "scripts/rc6_a14_phase_capture_plugin.py",
+    "scripts/rc6_a14_provisioner_supplement.py", "scripts/rc6_a14_provisioner_acquisition.py",
+})
 MANAGED_CI_SCHEMA = "rc6.managed-ci.v1"
 MANAGED_CI_REPOSITORY = "mbalbo2023/Porota-trading"
 MANAGED_CI_FIELDS = frozenset({
@@ -312,7 +320,91 @@ def _exact_governed_worker_receipt(receipt):
             and all(type(value) is int and 0 <= value <= 3600000 for value in phases.values()))
 
 
-def _verify_receipts(directory, release, *, sdk_policy_sha=None, managed_selected=False):
+def _verify_a14_bundle_closure(members):
+    """Bind locally loaded verifier closure to the immutable bundle's source.
+
+    Offhost git validation already binds archive bytes to commit/tree. On the
+    Droplet the helper is loaded from the transferred staged source without
+    Git; independently verify each required source/member before using it.
+    The two acquired private reports are NOT distributed in the release.
+    """
+    required = {A14_PLAN_PATH, A14_CERT_PATH}
+    present = required & set(members)
+    if not present:
+        return
+    _require(present == required and A14_SOURCE_CLOSURE <= set(members),
+             "A14_IMAGE_BUNDLE_CLOSURE")
+    root = Path(__file__).resolve().parents[1]
+    for name in sorted(A14_SOURCE_CLOSURE | required):
+        path = root / name
+        row = members[name]
+        _require(path.resolve(strict=True) == path and type(row) is dict
+                 and _regular(path) == row.get("bytes") and _hash(path) == row.get("sha256"),
+                 "A14_IMAGE_BUNDLE_SOURCE_DRIFT")
+
+
+def a14_product_receipt(proof, *, plan_sha, certificate_sha, executed, retired, globally_discovered):
+    """Verify exact route and algebra against immutable source metadata.
+    
+    A proof is not authority by itself: the protected workflow separately
+    acquires the historical archive and binds this receipt to the exact image.
+    No plan means no route; a certificate alone cannot enable routing.
+    """
+    observed = proof
+    _require(type(executed) is int and executed > 0 and type(retired) is int
+             and retired >= 0 and type(globally_discovered) is int,
+             "A14_IMAGE_PRODUCT_QUORUM")
+    if plan_sha is None:
+        _require(certificate_sha is None and observed is None, "A14_IMAGE_ROUTE_UNEXPECTED")
+        _require(globally_discovered == executed + retired, "MANAGED_CI_PRODUCT_QUORUM_UNVERIFIED")
+        return None
+    # Import only on the A14-bearing source; historical verifiers don't need
+    # these modules. Invoke from the verified release checkout.
+    from scripts import rc6_a14_canonical_route as route
+    from scripts import rc6_a14_prior_archive as prior
+    from scripts import rc6_a14_prior_acquisition as acquisition
+    from scripts import rc6_a14_provisioner_supplement as provisioner
+    history = {
+        "node_census_sha256": route.CENSUSES["product"][1],
+        "phase_sha256": acquisition.BASE_CONTEXT["product"][2],
+        "subtests_sha256": None,
+        "history_evidence": "ARCHIVED_PARENT_PHASES_PASS_NATIVE_SUBTESTS_NOT_SEPARATELY_RECORDED",
+        "historic_run_id": prior.RUN,
+        "historic_artifact_sha256": prior.PINS["product"][1],
+    }
+    _require(plan_sha == route.PLAN_SHA256 and certificate_sha == acquisition.CERT_SHA
+             and type(observed) is dict and observed.get("current_execution_verified") is True
+             and all(type(observed.get(k)) is type(v) and observed[k] == v for k, v in history.items()),
+             "A14_IMAGE_ROUTE_IDENTITY")
+    expected_fields = set(history) | {
+        "schema", "role", "history_sha", "history_tree", "historical_count", "routed",
+        "full_current", "current_selected", "route_plan_sha256", "current_execution_verified",
+        "release_authority", "automatic_go", "current_executed", "prior_historical_executed",
+        "supplemental_provisioner"}
+    routed = route.COUNTS["product"] + 1
+    _require(observed.get("supplemental_provisioner") == provisioner.acquired_receipt_fields(),
+             "A14_IMAGE_SUPPLEMENT_RECEIPT")
+    _require(set(observed) == expected_fields
+             and type(observed.get("prior_historical_executed")) is int
+             and observed["prior_historical_executed"] == 0
+             and type(observed.get("current_executed")) is int
+             and observed["current_executed"] == executed
+             and type(observed.get("current_selected")) is int
+             and type(observed.get("full_current")) is int
+             and observed["full_current"] == executed + routed
+             and globally_discovered == executed + retired + routed,
+             "A14_IMAGE_PRODUCT_QUORUM")
+    try:
+        checked = route.complete_current({**observed, "current_execution_verified": False},
+                                        role="product", executed=executed)
+    except (ValueError, TypeError):
+        raise ValueError("A14_IMAGE_ROUTE_INVALID") from None
+    _require(checked == observed, "A14_IMAGE_ROUTE_INVALID")
+    return observed
+
+
+def _verify_receipts(directory, release, *, sdk_policy_sha=None, managed_selected=False,
+                     a14_plan_sha=None, a14_certificate_sha=None):
     for name, schema in (("code-tests.json", "porota.code-tests.v1"), ("functional.json", "porota.functional.v1")):
         receipt = _read_json(directory / name)
         _require(receipt.get("schema") == schema and receipt.get("status") == "PASS" and
@@ -336,15 +428,22 @@ def _verify_receipts(directory, release, *, sdk_policy_sha=None, managed_selecte
                          and type(receipt.get("retired")) is list
                          and all(type(node) is str for node in receipt["retired"])
                          and receipt["retired"] == sorted(set(receipt["retired"]))
-                         and receipt["retired_testcases"] >= len(receipt["retired"])
-                         and receipt["globally_discovered"] == receipt["collected"] + receipt["retired_testcases"],
+                         and receipt["retired_testcases"] >= len(receipt["retired"]),
                          "MANAGED_CI_PRODUCT_QUORUM_UNVERIFIED")
+                _require(a14_plan_sha is None or receipt["execution_workers"] == 2,
+                         "A14_IMAGE_PRIVATE_LANES_REQUIRED")
+                a14_product_receipt(receipt.get("a14_route"), plan_sha=a14_plan_sha,
+                    certificate_sha=a14_certificate_sha, executed=receipt["collected"],
+                    retired=receipt["retired_testcases"], globally_discovered=receipt["globally_discovered"])
+                _require(("a14_route" in receipt) == (a14_plan_sha is not None), "A14_IMAGE_ROUTE_UNEXPECTED")
                 verify_managed_ci_receipt(receipt.get("managed_ci"),
                     expected_sha=release["source_sha"], expected_tree=release["source_tree"],
                     expected_predeploy_run_id=release["build_run_id"],
                     expected_predeploy_run_attempt=release["build_run_attempt"])
             else:
                 _require("managed_ci" not in receipt, "MANAGED_CI_POLICY_UNVERIFIED")
+                _require(a14_plan_sha is None and a14_certificate_sha is None and "a14_route" not in receipt,
+                         "A14_IMAGE_MANAGED_CI_REQUIRED")
             if sdk_policy_sha is not None:
                 proof = receipt.get("sdk_partition")
                 _require(isinstance(proof, dict) and proof.get("schema") == "rc6.ci.sdk-partition.v1"
@@ -362,6 +461,7 @@ def _verify_receipts(directory, release, *, sdk_policy_sha=None, managed_selecte
                          "SDK_PARTITION_PROOF_INCOMPLETE")
         else:
             _require("managed_ci" not in receipt, "MANAGED_CI_POLICY_UNVERIFIED")
+            _require("a14_route" not in receipt, "A14_IMAGE_ROUTE_UNEXPECTED")
             _require(receipt.get("paper_mode") == "PRODUCTION_PAPER" and
                      type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0 and
                      receipt.get("order_routes_blocked") is True and receipt.get("sqlite_integrity") == "ok" and
@@ -396,11 +496,14 @@ def verify_release(directory, *, expected_sha, expected_tree, expected_image_id=
         _require(_regular(path) == item["bytes"] and _hash(path) == item["sha256"], "MEMBER_DIGEST_MISMATCH")
     _verify_image(directory, release)
     bundle_members, managed_selected = _verify_bundle(directory, release, repository)
+    _verify_a14_bundle_closure(bundle_members)
     sdk_policy = bundle_members.get("ops/policy/sdk-archive-tests.json")
     # Legacy release receipts are still verifiable. A candidate containing the
     # reviewed split policy must include the bound exact JUnit partition proof.
     _verify_receipts(directory, release, sdk_policy_sha=sdk_policy["sha256"] if sdk_policy else None,
-                     managed_selected=managed_selected)
+                     managed_selected=managed_selected,
+                     a14_plan_sha=bundle_members.get(A14_PLAN_PATH, {}).get("sha256"),
+                     a14_certificate_sha=bundle_members.get(A14_CERT_PATH, {}).get("sha256"))
     return release
 
 

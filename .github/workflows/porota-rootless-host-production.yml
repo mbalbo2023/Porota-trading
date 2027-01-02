@@ -81,7 +81,8 @@ jobs:
           set -Eeuo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(sha256sum scripts/rc6_managed_root_disk_audit.py | cut -d' ' -f1)" = "dc1afe9beaad4e2ff0034091a728bcd5ea7351ec2b181cd84649684cf8dd4401"
+          test "$(sha256sum scripts/rc6_managed_root_disk_audit.py | cut -d' ' -f1)" = "bfaffed624a3887aa7b9771cf5c5e1395dd2007bc88792cfd7ad745c1ec3acf1"
+          python3 -B -m scripts.rc6_managed_inspect_authority --verify-diagnostic
 
       - name: Observe root storage through exact read-only authorization
         env:
@@ -94,13 +95,15 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          python3 -B -m scripts.rc6_managed_root_disk_audit --receipt "$RUNNER_TEMP/root-storage.json"
+          python3 -B -m scripts.rc6_managed_root_disk_audit --receipt "$RUNNER_TEMP/root-storage.json" --capacity-receipt "$RUNNER_TEMP/disk-capacity.json"
 
       - name: Preserve diagnostic storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: porota-root-storage-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/root-storage.json
+          path: |
+            ${{ runner.temp }}/root-storage.json
+            ${{ runner.temp }}/disk-capacity.json
           retention-days: 30
           if-no-files-found: error

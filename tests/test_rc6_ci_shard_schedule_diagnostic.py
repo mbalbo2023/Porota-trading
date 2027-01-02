@@ -89,7 +89,9 @@ class TimingContractTest(unittest.TestCase):
     def test_optional_cli_has_identical_stdout_and_only_typed_stderr(self):
         expected = {"status": "anything"}
         safe = {"schema": diag.SCHEMA, "scope": "OFFHOST_DIAGNOSTIC_ONLY"}
+        calls = []
         def run(*args, **kwargs):
+            calls.append(kwargs.get("a14_archive"))
             if sink := kwargs.get("schedule_diagnostic"):
                 sink(safe)
             return expected.copy()
@@ -97,16 +99,32 @@ class TimingContractTest(unittest.TestCase):
                 "--repo", str(REPO), "--shards", "16", "--output-junit", "/not-written"]
         from scripts import rc6_dual_suite_plan as dual
         from scripts import rc6_a14_prior_acquisition as acquisition
-        # Mocked runner only: exact committed sanitized certificate supplies
-        # the same historical-input validation, not a claim of hosted receipt.
-        args += ["--a14-prior-evidence", str(REPO/acquisition.CERT)]
+        from scripts import rc6_a14_provisioner_supplement as supplement
+        # Mocked runner only. Use the committed sanitized parent certificate
+        # and the exact real official member as private sibling files. This
+        # exercises actual route-input validation, not hosted acquisition.
         observed = []
-        with patch.object(dual, "source_engineering_retired", return_value=[]), patch.object(runner, "run", run):
-            for flag in ([], ["--schedule-diagnostic"]):
-                out, err = io.StringIO(), io.StringIO()
-                with redirect_stdout(out), redirect_stderr(err):
-                    self.assertEqual(runner.main(args + flag), 0)
-                observed.append((out.getvalue(), err.getvalue()))
+        with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as work:
+            temporary = Path(work).resolve()
+            certificate = temporary / Path(acquisition.CERT).name
+            certificate.write_bytes((REPO / acquisition.CERT).read_bytes())
+            certificate.chmod(0o600)
+            member = temporary / supplement.ACQUIRED_MEMBER_NAME
+            raw = (REPO / "tests/fixtures/rc6_a14_provisioner_official_member_18441744004.json").read_bytes()
+            args += ["--a14-prior-evidence", str(certificate)]
+            with patch.object(dual, "source_engineering_retired", return_value=[]), patch.object(runner, "run", run):
+                # Missing supplemental sibling remains fail-closed before the runner.
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(runner.main(args), 2)
+                self.assertEqual(calls, [])
+                member.write_bytes(raw)
+                member.chmod(0o600)
+                for flag in ([], ["--schedule-diagnostic"]):
+                    out, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        self.assertEqual(runner.main(args + flag), 0)
+                    observed.append((out.getvalue(), err.getvalue()))
+                self.assertEqual(calls, [certificate, certificate])
         self.assertEqual(observed[0][0], observed[1][0])
         self.assertEqual(observed[0][1], "")
         self.assertTrue(observed[1][1].startswith("RC6_SHARD_SCHEDULE_DIAGNOSTIC="))

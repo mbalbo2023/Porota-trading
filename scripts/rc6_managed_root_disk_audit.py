@@ -668,22 +668,80 @@ def exact_command(pin,size):
               "exec(compile(raw,'<reviewed-root-audit>','exec'),{'__name__':'__main__'})\n")
     return [*ROOT_COMMAND,launcher]
 
-def run_receipt(path):
-    from scripts import rc6_managed_inspect_authority as authority
+CAPACITY_SCHEMA="rc6.root-storage-capacity-cut.v1"
+CAPACITY_SCOPES=("root","data","rootless_store","release_state")
+
+
+def empty_capacity():
+    return {"schema":CAPACITY_SCHEMA,"state":"HOLD","reason":"CAPACITY_UNVERIFIED",
+            "account_verified":False,"host_mutations":0,"cleanup_authority":False,
+            "release_authority":False,"automatic_go":False,"artifact_required_bytes":"NO_VERIFICADO",
+            "filesystems":{key:{"state":"NO_VERIFICADO"} for key in CAPACITY_SCOPES}}
+
+
+def observe_capacity():
+    out=empty_capacity()
+    try:
+        need(os.getuid()==os.geteuid()==1000 and pwd.getpwuid(1000).pw_name=="porotaadmin","CAPACITY_ACCOUNT")
+        out["account_verified"]=True
+        for key in CAPACITY_SCOPES:
+            try:
+                fd=fixed_directory(SCOPES[key])
+                try:out["filesystems"][key]={"state":"OBSERVED",**capacity(fd)}
+                finally:os.close(fd)
+            except (OSError,ValueError,TypeError):continue
+        out["state"]="OBSERVED" if all(x["state"]=="OBSERVED" for x in out["filesystems"].values()) else "PARTIAL"
+        out["reason"]="CAPACITY_DIAGNOSTIC_ONLY"
+    except (OSError,ValueError,TypeError,KeyError):pass
+    return out
+
+
+def validate_capacity_receipt(out):
+    base=empty_capacity()
+    dynamic={"state","reason","account_verified","filesystems"}
+    need(type(out) is dict and set(out)==set(base) and all(type(out[k]) is type(base[k]) and out[k]==base[k] for k in set(base)-dynamic),"CAPACITY_FIELDS")
+    need(type(out["account_verified"]) is bool and type(out["filesystems"]) is dict and set(out["filesystems"])==set(CAPACITY_SCOPES),"CAPACITY_FIELDS")
+    if not out["account_verified"]:
+        need(out==base,"CAPACITY_UNVERIFIED")
+        return out
+    need(out["reason"]=="CAPACITY_DIAGNOSTIC_ONLY","CAPACITY_REASON")
+    for row in out["filesystems"].values():
+        if row=={"state":"NO_VERIFICADO"}:continue
+        nums=("device","mount_id","total_bytes","free_bytes","available_bytes","total_inodes","available_inodes")
+        need(type(row) is dict and set(row)==set((*nums,"state","floor_ok","inode_floor_ok")) and
+             row["state"]=="OBSERVED" and all(uint(row[k]) for k in nums) and row["total_bytes"]>0 and row["total_inodes"]>0 and
+             0<=row["available_bytes"]<=row["free_bytes"]<=row["total_bytes"] and
+             row["available_inodes"]<=row["total_inodes"] and
+             row["floor_ok"] is (row["available_bytes"]>=2*GIB) and
+             row["inode_floor_ok"] is (row["available_inodes"]*10>=row["total_inodes"]),"CAPACITY_ROW")
+    expected="OBSERVED" if all(x["state"]=="OBSERVED" for x in out["filesystems"].values()) else "PARTIAL"
+    need(out["state"]==expected,"CAPACITY_STATE")
+    return out
+
+
+def run_receipt(path,capacity_path):
+    from scripts import rc6_root_storage_bootstrap_authority as authority
     from scripts.porota_actions_host import connection,ssh_run,decode_receipt
     raw=Path(__file__).read_bytes()
-    out=empty()
+    out=empty();cut=empty_capacity()
     try:
         pin=authority.ROOT_AUDIT_SHA256
         need(len(raw)==authority.ROOT_AUDIT_SIZE and hashlib.sha256(raw).hexdigest()==pin,"PIN")
         command=exact_command(pin,len(raw))
         with connection(os.environ) as (ssh,_scp,_target):
+            # Even without sudo authority, preserve a strict non-root actual capacity cut.
+            try:
+                capacity_result=ssh_run(ssh,["/usr/bin/python3","-I","-S","-B","-","--capacity"],data=raw,timeout=15)
+                need(capacity_result.returncode==0 and len(capacity_result.stdout)<=MAX_OUTPUT,"CAPACITY_TRANSPORT")
+                cut=validate_capacity_receipt(decode_receipt(capacity_result.stdout))
+            except (OSError,ValueError,TypeError,KeyError):pass
             query=ssh_run(ssh,["/usr/bin/sudo","-n","-l","--",*command],timeout=12)
             need(query.returncode==0,"SUDO_EXACT_COMMAND_NOT_AUTHORIZED")
             done=ssh_run(ssh,["/usr/bin/sudo","-n","--",*command],data=raw,timeout=110)
             need(done.returncode==0 and len(done.stdout)<=MAX_OUTPUT,"ROOT_EXECUTION_UNVERIFIED")
             out=validate_root_receipt(decode_receipt(done.stdout))
     except (OSError,ValueError,TypeError,KeyError):pass
+    capacity_path.write_text(json.dumps(cut,sort_keys=True)+"\n",encoding="utf-8")
     path.write_text(json.dumps(out,sort_keys=True)+"\n",encoding="utf-8")
     print("RC6_ROOT_DISK_AUDIT="+out["state"]+"|diagnostic_only|automatic_go=NO")
     return 0 if out["state"] in ("OBSERVED","PARTIAL") and out["root_effective_verified"] else 2
@@ -792,11 +850,19 @@ def main():
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--observe",action="store_true")
     group.add_argument("--receipt",type=Path)
+    group.add_argument("--capacity",action="store_true")
+    parser.add_argument("--capacity-receipt",type=Path)
     a=parser.parse_args()
+    if a.capacity:
+        if a.capacity_receipt is not None:parser.error("capacity receipt is runner-only")
+        try:cut=validate_capacity_receipt(observe_capacity())
+        except (ValueError,OSError,TypeError,KeyError):cut=empty_capacity()
+        print(json.dumps(cut,sort_keys=True,separators=(",",":")));return 0
     if a.observe:
         try:result=validate_root_receipt(observe_root())
         except (ValueError,OSError,TypeError,KeyError):result=empty()
         print(json.dumps(result,sort_keys=True,separators=(",",":")));return 0
-    return run_receipt(a.receipt)
+    if a.capacity_receipt is None:parser.error("--capacity-receipt required with --receipt")
+    return run_receipt(a.receipt,a.capacity_receipt)
 
 if __name__=="__main__":raise SystemExit(main())

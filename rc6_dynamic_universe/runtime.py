@@ -272,7 +272,12 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 if not r["trade_at"] or not r["book_at"]:
                     continue
                 try:
-                    current_fresh = 0 <= (at-stamp(r["trade_at"])).total_seconds() <= 120
+                    trade_at = stamp(r["trade_at"])
+                    current_fresh = 0 <= (at-trade_at).total_seconds() <= 120
+                    if current_scope:
+                        # Persisted invalid quotes can be tombstones. A last
+                        # trade cannot be known before its source event.
+                        current_fresh = current_fresh and trade_at <= stamp(r["observed_at"]) <= at
                     book_fresh = (0 <= (at-stamp(r["book_at"])).total_seconds() <= 120 and
                         stamp(r["book_at"]) <= stamp(r["observed_at"]) and
                         0 < float(r["bid"]) <= float(r["ask"]) and

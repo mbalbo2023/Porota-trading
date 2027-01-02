@@ -334,12 +334,25 @@ class PaperSelectionCore:
             return (not current_scope or
                     o.get("source") in ("IOL_REST", "BYMA_PUBLIC_SCRAPER"))
 
+        def causal(o):
+            if not current_scope:
+                return True
+            try:
+                return stamp(o["source_at"]) <= stamp(o["received_at"]) <= at
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                return False
+
+        clock_lineage = "SOURCE_LE_RECEIPT_LE_DECISION_V1"
         old_points = old.get("points", [])
-        mixed = current_scope and any(not accepted(o) for o in old_points)
+        # Prior counters cannot be authenticated under the stronger clock
+        # predicate. Retain valid original observations, but do not carry
+        # over cumulative trades or rewrite the immutable preopen snapshot.
+        mixed = current_scope and (old.get("clock_lineage") != clock_lineage
+                                  or any(not accepted(o) or not causal(o) for o in old_points))
         points = {}
         for o in old_points:
-            # Exclude retired rows before inspecting their clocks or fields.
-            if not accepted(o) or not cutoff <= stamp(o["source_at"]) <= at:
+            # Exclude retired/noncausal rows before inspecting their fields.
+            if not accepted(o) or not causal(o) or not cutoff <= stamp(o["source_at"]) <= at:
                 continue
             if current_scope and (mixed or o.get("source") != "IOL_REST"):
                 fields = {**o.get("fields", {})}
@@ -351,7 +364,7 @@ class PaperSelectionCore:
         # per-session counters. Do not try to reconstruct missing prior data.
         counters = {} if mixed else dict(old.get("counters", {}))
         last = {} if mixed else dict(old.get("last_trade", {}))
-        for o in sorted((r for r in observations if accepted(r)),
+        for o in sorted((r for r in observations if accepted(r) and causal(r)),
                         key=lambda r: (r["source_at"], r["received_at"])):
             if not o.get("useful") or o.get("endpoint") not in {"current", "radar"}:
                 continue
@@ -377,7 +390,10 @@ class PaperSelectionCore:
                     if native_trade else "NATIVE_SOURCE_FIELDS_ONLY; no inferred trade count")}
         if len(points) > self.row_limit:
             raise ValueError("PAPER_RADAR_CAPACITY_REACHED")
-        return {"points": list(points.values()), "counters": counters, "last_trade": last}
+        result = {"points": list(points.values()), "counters": counters, "last_trade": last}
+        if current_scope:
+            result["clock_lineage"] = clock_lineage
+        return result
 
     def tick(self, as_of, *, planned_attempt=None):
         # Safety clock bounds the optional causal trace within the native poll.

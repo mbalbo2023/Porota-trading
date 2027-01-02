@@ -25,7 +25,7 @@ PR = 1499
 TOKEN = "RC6_A14_SUPPLEMENT_TOKEN"
 PINS = {
     "rc6_a14_phase_capture_plugin": "2ac11af9c30b1fc269d9fe874193647e64fff02bdad1f2bfa178fc1680ffbbf2",
-    "rc6_a14_provisioner_supplement": "fe1c4e48f27906c43edb25b2a5252bb2e05b84144ec615ac02e5aff9ae81025a",
+    "rc6_a14_provisioner_supplement": "03b7277369218873285db6f0e080de6b07df802f9f3fa48d5f324c2f98a1c82a",
     "rc6_a14_prior_acquisition": "5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4",
 }
 WORKFLOWS = (".github/workflows/ci.yml", ".github/workflows/porota-predeploy-v2.yml")

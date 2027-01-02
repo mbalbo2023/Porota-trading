@@ -154,6 +154,64 @@ class RootDiskAudit(unittest.TestCase):
                 t["rootless_json_logs"]["raw_name"]="SECRET"
                 with self.assertRaises(ValueError):d.validate_root_receipt(t)
             finally:os.close(fd)
+    def test_unprivileged_capacity_cut_independent_of_sudo_and_no_artifact_go(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            with patch.dict(d.SCOPES,{key:str(p) for key in d.CAPACITY_SCOPES}),patch.object(d.os,"getuid",return_value=1000),patch.object(d.os,"geteuid",return_value=1000),patch.object(d.pwd,"getpwuid",return_value=type("P",(),{"pw_name":"porotaadmin"})()),patch.object(d,"mount_call") as mount:
+                cut=d.observe_capacity()
+                self.assertEqual(cut["state"],"OBSERVED")
+                self.assertEqual(d.validate_capacity_receipt(cut),cut)
+                self.assertFalse(cut["automatic_go"])
+                self.assertEqual(cut["artifact_required_bytes"],"NO_VERIFICADO")
+                mount.assert_not_called()
+                cut["filesystems"]["data"]["floor_ok"]=not cut["filesystems"]["data"]["floor_ok"]
+                with self.assertRaises(ValueError):d.validate_capacity_receipt(cut)
+        self.assertEqual(d.validate_capacity_receipt(d.empty_capacity()),d.empty_capacity())
+    def test_sudo_denial_retains_independent_capacity_receipt(self):
+        import json
+        from contextlib import contextmanager
+        from scripts import porota_actions_host as h
+        @contextmanager
+        def connection(_):
+            yield ["fixture-ssh"],[],"fixture"
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            with patch.dict(d.SCOPES,{key:str(p) for key in d.CAPACITY_SCOPES}),patch.object(d.os,"getuid",return_value=1000),patch.object(d.os,"geteuid",return_value=1000),patch.object(d.pwd,"getpwuid",return_value=type("P",(),{"pw_name":"porotaadmin"})()):
+                cut=d.observe_capacity()
+            cap=subprocess.CompletedProcess([],0,json.dumps(cut).encode(),b"")
+            deny=subprocess.CompletedProcess([],1,b"",b"")
+            with patch.object(h,"connection",connection),patch.object(h,"ssh_run",side_effect=[cap,deny]) as ssh:
+                self.assertEqual(d.run_receipt(p/"root.json",p/"cut.json"),2)
+                self.assertEqual(json.loads((p/"cut.json").read_text()),cut)
+                self.assertEqual(json.loads((p/"root.json").read_text())["state"],"HOLD")
+                self.assertEqual(ssh.call_count,2)
+    def test_exact_bootstrap_ancestor_and_current_verify_diagnostic(self):
+        self.assertEqual(a.verify_bootstrap_ancestor(ROOT),{"scope":"HISTORICAL_PROPOSAL_SOURCE_ONLY","runtime":"NO_VERIFICADO"})
+        self.assertEqual(a.verify_diagnostic_sources(ROOT)["automatic_go"],False)
+    def test_bootstrap_module_mutation_and_cache_cannot_grant_authority(self):
+        import shutil,types
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for file in (a.BOOTSTRAP_MODULE,a.BOOTSTRAP_FIXTURE,a.ROOT_AUDIT,a.BOOTSTRAP_MUTEX):
+                destination=root/file;destination.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(ROOT/file,destination)
+            path=root/a.BOOTSTRAP_MODULE;marker=root/"UNTRUSTED_MUST_NOT_RUN"
+            original=path.read_bytes()
+            path.write_text("from pathlib import Path\nPath("+repr(str(marker))+").touch()\n")
+            with self.assertRaises(a.Hold):a.verify_bootstrap_ancestor(root)
+            self.assertFalse(marker.exists())
+            path.unlink();target=root/"alias.py";target.write_bytes(original)
+            path.symlink_to(target)
+            with self.assertRaises(a.Hold):a.verify_bootstrap_ancestor(root)
+            path.unlink();os.link(target,path)
+            with self.assertRaises(a.Hold):a.verify_bootstrap_ancestor(root)
+            path.unlink();path.write_bytes(original)
+            fake=types.ModuleType("scripts.rc6_root_storage_bootstrap_authority")
+            fake.project_previous=lambda raw: (_ for _ in ()).throw(AssertionError("CACHE_EXECUTION"))
+            with patch.dict(sys.modules,{"scripts.rc6_root_storage_bootstrap_authority":fake}):
+                self.assertEqual(a.verify_bootstrap_ancestor(root)["runtime"],"NO_VERIFICADO")
+            fixture=root/a.BOOTSTRAP_FIXTURE;fixture.write_bytes(fixture.read_bytes()+b"\n")
+            with self.assertRaises(a.Hold):a.verify_bootstrap_ancestor(root)
     def test_worker_timeout_no_result_reuse(self):
         import time
         result=d.bounded_worker(lambda:time.sleep(1),0.05)

@@ -79,8 +79,14 @@ def _receipt_queries(columns):
     has_spot = terms | {"fill_id", "basis"} <= spot and has_fills
     has_native = has_fills and terms | {"fill_id", "applied_at", "settlement_basis"} <= columns("paper_fi_native_sales")
     if terms | {"basis", "currency"} <= columns("paper_sale_receivables"):
-        exclude = (" AND NOT EXISTS (SELECT 1 FROM paper_spot_sales s WHERE s.paper_id=p.paper_id)"
-                   if "paper_id" in spot else "")
+        # A spot row replaces the position-level receipt only if the spot
+        # arm can actually publish its exact linked SELL. An orphan, BUY,
+        # cross-position fill or incomplete schema must not hide the receipt.
+        exclude = (""" AND NOT EXISTS (
+                SELECT 1 FROM paper_spot_sales s
+                JOIN paper_fills f ON f.id=s.fill_id AND f.paper_id=s.paper_id
+                WHERE s.paper_id=p.paper_id AND f.side='SELL_SIMULATED')"""
+                   if has_spot else "")
         if has_native:
             # Older restarts could also backfill a position-level receipt for
             # a native SELL. Prefer the same linked fills as the native arm,

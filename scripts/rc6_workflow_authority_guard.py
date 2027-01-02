@@ -406,6 +406,19 @@ CHECKPOINT_SCOPE_EXPANSION_HUNKS = (
     (b'          def main():\n', b'          def verify_current_snapshot(event, current):\n              pr = event["pull_request"]\n              if any(current[side]["sha"] != pr[side]["sha"] for side in ("base", "head")):\n                  raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")\n              # PR metadata/roster may change without advancing either Git SHA.\n              # The expanded scope requires an unchanged authenticated snapshot.\n              if unified_scope(pr) and (\n                      not unified_scope(current)\n                      or type(current.get("changed_files")) is not int\n                      or any(current.get(key) != pr.get(key)\n                             for key in ("number", "changed_files", "body"))):\n                  raise ValueError("MAIN_PR_UNIFIED_METADATA_DRIFT")\n\n\n          def main():\n'),
     (b'              if any(current[side]["sha"] != event["pull_request"][side]["sha"] for side in ("base", "head")):\n                  raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")\n', b'              verify_current_snapshot(event, current)\n'),
 )
+# Exact ownership-epoch successor: reverse only the reviewed new bytes
+# onto the previous scope projection, then retain every historical pin.
+CHECKPOINT_SCOPE_EXPANSION_EPOCH_NEW_SHA256 = '7d679c4cdf812bbe5e2dcc047b2358dcb7a63e2f888c270ca73c904671f82fdc'
+CHECKPOINT_SCOPE_EXPANSION_EPOCH_SOURCE_PINS = {'scripts/rc6_ownership_ledger_epoch.py': 'd81bb865b763d8375ec59f876e860f3f0ac8a13eba4130ad903073856076e179', 'tests/test_rc6_ownership_ledger_epoch.py': 'e103455ba92a1a740dfe7e90409614090336d44b6d2632dc14cda23c5af134f7'}
+CHECKPOINT_SCOPE_EXPANSION_EPOCH_HUNKS = (
+    (b"            test -f tests/test_rc6_main_transition_guard.py\n            python3 -m unittest discover -s tests -p 'test_rc6_main_transition_guard.py'\n          fi\n      - name: Require current main PR workstream declaration\n        if: github.event.pull_request.base.ref == 'main'\n        shell: bash\n", b'            test -f tests/test_rc6_main_transition_guard.py\n            python3 -m unittest discover -s tests -p \'test_rc6_main_transition_guard.py\'\n          fi\n          # Only the exact first-adoption predecessor lacks the epoch files.\n          # Every later trusted base must run the epoch regression.\n          if test "$(git rev-parse HEAD)" != \'cff39c62a762b2a8fe1d3fe9502ca2aefe24c9ad\'; then\n            test -f scripts/rc6_ownership_ledger_epoch.py\n            test -f tests/test_rc6_ownership_ledger_epoch.py\n            python3 -m unittest discover -s tests -p \'test_rc6_ownership_ledger_epoch.py\'\n          fi\n      - name: Require current main PR workstream declaration\n        if: github.event.pull_request.base.ref == \'main\'\n        shell: bash\n'),
+    (b'          UNIFIED_WORKSTREAM = "RC6_323_STAGEZP_UNIFIED_FIX_FORWARD_20270101"\n          UNIFIED_REPOSITORY_ID = 1338680554\n          PAGE_SIZE = 100\n\n\n          def field(body, name):\n', b'          UNIFIED_WORKSTREAM = "RC6_323_STAGEZP_UNIFIED_FIX_FORWARD_20270101"\n          UNIFIED_REPOSITORY_ID = 1338680554\n          PAGE_SIZE = 100\n          # Exact sealed predecessor census and authentic successor; only\n          # the protected trusted-base checkout may select this policy.\n          OWNERSHIP_EPOCH_POLICY = {\'schema\': \'rc6.ownership-ledger-epoch.v1\', \'closed\': [{\'number\': 980, \'issue_id\': 6216186179, \'count\': 2500, \'sha256\': \'6cf7bd88041ac6224086ef74f555776357f0048205d3fa988c0da81fc75ee168\'}], \'active_number\': 1502, \'active_issue_id\': 7442707285}\n\n\n          def field(body, name):\n'),
+    (b'              raise ValueError("MAIN_PR_COMMENTS_BUDGET_EXCEEDED")\n\n\n          def validate_lease(event, receipt, comments, changed):\n              body = receipt.get("body") or ""\n              if (receipt.get("issue_url", "").rsplit("/", 1)[-1] != "980"\n                      or receipt.get("user", {}).get("login") != OWNER\n                      or type(receipt.get("id")) is not int\n                      or field(body, "Ownership status") != "ACTIVE"):\n', b'              raise ValueError("MAIN_PR_COMMENTS_BUDGET_EXCEEDED")\n\n\n          def validate_lease(event, receipt, comments, changed, *, active_issue=980):\n              body = receipt.get("body") or ""\n              if (receipt.get("issue_url", "").rsplit("/", 1)[-1] != str(active_issue)\n                      or receipt.get("user", {}).get("login") != OWNER\n                      or type(receipt.get("id")) is not int\n                      or field(body, "Ownership status") != "ACTIVE"):\n'),
+    (b'                      raise ValueError("MAIN_PR_OVERLAPPING_ACTIVE_LEASE")\n\n\n          def verify_current_snapshot(event, current):\n              pr = event["pull_request"]\n              if any(current[side]["sha"] != pr[side]["sha"] for side in ("base", "head")):\n                  raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")\n', b'                      raise ValueError("MAIN_PR_OVERLAPPING_ACTIVE_LEASE")\n\n\n          def verify_current_snapshot(event, current, *, epoch_active=False):\n              pr = event["pull_request"]\n              if any(current[side]["sha"] != pr[side]["sha"] for side in ("base", "head")):\n                  raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")\n'),
+    (b'                      or any(current.get(key) != pr.get(key)\n                             for key in ("number", "changed_files", "body"))):\n                  raise ValueError("MAIN_PR_UNIFIED_METADATA_DRIFT")\n\n\n          def main():\n', b'                      or any(current.get(key) != pr.get(key)\n                             for key in ("number", "changed_files", "body"))):\n                  raise ValueError("MAIN_PR_UNIFIED_METADATA_DRIFT")\n              if epoch_active and (\n                      type(current.get("changed_files")) is not int\n                      or any(current.get(key) != pr.get(key)\n                             for key in ("number", "changed_files", "body"))\n                      or current.get("state") != "open"\n                      or current["base"].get("ref") != "main"\n                      or any(current[side].get("ref") != pr[side].get("ref")\n                             or any(not isinstance(source[side].get("repo"), dict)\n                                    or source[side]["repo"].get("full_name") != REPO\n                                    or type(source[side]["repo"].get("id")) is not int\n                                    or source[side]["repo"]["id"] != UNIFIED_REPOSITORY_ID\n                                    for source in (current, pr)) for side in ("head", "base"))):\n                  raise ValueError("MAIN_PR_LEDGER_METADATA_DRIFT")\n\n\n          def main():\n'),
+    (b'              number = event["pull_request"].get("number")\n              if type(number) is not int or number < 1:\n                  raise ValueError("MAIN_PR_NUMBER_INVALID")\n              comments = owner_comments(lambda page: fetch_json(\n                  api + "/issues/980/comments?per_page=100&page=" + str(page), token, 6 * 1024 * 1024))\n              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":\n                  # The bridge is evaluated ONLY by trusted-base code and\n                  # bounded authenticated Git trees, never PR-proposed code.\n                  sys.path.insert(0, str(Path("trusted-base").resolve()))\n', b'              number = event["pull_request"].get("number")\n              if type(number) is not int or number < 1:\n                  raise ValueError("MAIN_PR_NUMBER_INVALID")\n              epoch = None\n              if OWNERSHIP_EPOCH_POLICY is not None:\n                  # Only code checked out at exact trusted-base ref may name\n                  # the active epoch. No issue ID is sourced from the PR body.\n                  sys.path.insert(0, str(Path("trusted-base").resolve()))\n                  from scripts.rc6_ownership_ledger_epoch import load_ledger\n                  epoch = load_ledger(OWNERSHIP_EPOCH_POLICY,\n                                      lambda path, bound: fetch_json(api + path, token, bound))\n                  epoch.verify_current_receipt(receipt)\n                  comments = epoch.comments\n              else:\n                  comments = owner_comments(lambda page: fetch_json(\n                      api + "/issues/980/comments?per_page=100&page=" + str(page), token, 6 * 1024 * 1024))\n              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":\n                  if epoch is not None:\n                      raise ValueError("MAIN_PR_LEDGER_HISTORICAL_BRIDGE_REPLAY")\n                  # The bridge is evaluated ONLY by trusted-base code and\n                  # bounded authenticated Git trees, never PR-proposed code.\n                  sys.path.insert(0, str(Path("trusted-base").resolve()))\n'),
+    (b'                      api + "/pulls/" + str(number) + "/files?per_page=100&page=" + str(page),\n                      token, 6 * 1024 * 1024))\n                  workstream = validate(event, receipt, changed)\n                  validate_lease(event, receipt, comments, changed)\n              current = fetch_json(api + "/pulls/" + str(number), token, 1024 * 1024)\n              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":\n                  bridge.verify_current_refs(event, current, lambda path: fetch_json(api + path, token, 1024 * 1024))\n              verify_current_snapshot(event, current)\n              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":\n                  print("RC6_MAIN_BRIDGE=GREEN|scope=SOURCE_ONLY|deploy_authorized=false|runtime=NO_VERIFICADO")\n              print("MAIN_PR_OWNERSHIP_METADATA=GREEN|workstream=" + workstream)\n', b'                      api + "/pulls/" + str(number) + "/files?per_page=100&page=" + str(page),\n                      token, 6 * 1024 * 1024))\n                  workstream = validate(event, receipt, changed)\n                  validate_lease(event, receipt, comments, changed,\n                                 active_issue=epoch.current.number if epoch is not None else 980)\n              if epoch is not None:\n                  epoch.verify_current_unchanged(lambda path, bound: fetch_json(api + path, token, bound))\n                  print("OWNERSHIP_LEDGER_ROTATION=" + epoch.rotation_status())\n              current = fetch_json(api + "/pulls/" + str(number), token, 1024 * 1024)\n              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":\n                  bridge.verify_current_refs(event, current, lambda path: fetch_json(api + path, token, 1024 * 1024))\n              if epoch is None:\n                  verify_current_snapshot(event, current)\n              else:\n                  verify_current_snapshot(event, current, epoch_active=True)\n              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":\n                  print("RC6_MAIN_BRIDGE=GREEN|scope=SOURCE_ONLY|deploy_authorized=false|runtime=NO_VERIFICADO")\n              print("MAIN_PR_OWNERSHIP_METADATA=GREEN|workstream=" + workstream)\n'),
+)
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -515,7 +528,8 @@ SOURCE_HOLD_FIXTURE_FILES = tuple(sorted(set(SOURCE_HOLD_FIXTURE_FILES)
     | set(pre_repair_custody.NEW_PINS)
     | set(ancestor_pre_repair_authority_v2.NEW_PATHS)
     | set(pre_repair_v2_custody.NEW_PINS)
-    | {fci_namespace_authority_v2.PLAN, CHECKPOINT_SCOPE_EXPANSION_TEST_PATH}))
+    | {fci_namespace_authority_v2.PLAN, CHECKPOINT_SCOPE_EXPANSION_TEST_PATH}
+    | set(CHECKPOINT_SCOPE_EXPANSION_EPOCH_SOURCE_PINS)))
 
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
 MANAGED_MAIN_GATE = (
@@ -1420,6 +1434,12 @@ def _managed_checkout(step):
 
 def _managed_role(role, doc):
     is_predeploy = role == "EXACT_PREDEPLOY"
+    if is_predeploy:
+        # Current exact source extension is projected independently; old
+        # historical role fixtures use the unchanged reviewed contract.
+        from scripts import rc6_a14_predeploy_workflow_transition as image_route
+        if image_route.semantic(doc)==image_route.CURRENT_SEM:
+            doc=image_route.project_semantic(doc)
     require(role in {"EXACT_PREDEPLOY", "PROMOTE"}, "MANAGED_ROLE_INVALID")
     require(set(doc) == {"name", "on", "permissions", "concurrency", "jobs"}, "MANAGED_WORKFLOW_SHAPE")
     _managed_permissions(doc["permissions"], issues=not is_predeploy)
@@ -1656,9 +1676,9 @@ def _a14_route_transition(root, *, managed):
     except (ValueError,OSError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_A14_EXACT_SOURCE_TRANSITION_DENIED") from None
 
-MANAGED_INSPECT_AUTHORITY_SHA256="fc6ab3fee20b9c1bfe1a25a8809ee51faa5ec56b4429fa5f8646a8392b956631"
+MANAGED_INSPECT_AUTHORITY_SHA256="3a8d4d64b7c99128076f5817d8a0dc98bb8d1c3e42fde9f8caf07747a2d82771"
 MANAGED_INSPECTOR_SHA256="26591a9fd1b86c8120223849f70b4c7235ba7778259968477fc27ce3a91f8ead"
-A14_ROUTE_TRANSITION_SHA256="b4444344b2dbc38e19b72f114a45e78f507c20424f03fccf12bf99b527956770"
+A14_ROUTE_TRANSITION_SHA256="673c32d1324719b89ea734f43f7fa0aa7348112c23992a77fc7906c455c89e80"
 
 def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
     # Authenticate the entire successor and exact pinned source before any
@@ -1770,7 +1790,13 @@ def _managed_schedule_diagnostic_effective_pins(root, manifest, previous, *, man
                     "MANAGED_SCHEDULE_DIAGNOSTIC_SOURCE_BYTES_DRIFT")
     except OSError:
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_MANAGED_SCHEDULE_DIAGNOSTIC_SOURCE_BYTES_DRIFT") from None
-    return dict(previous, **row["current_sha256"])
+    effective = dict(previous, **row["current_sha256"])
+    if a14_transition is not None:
+        from scripts import rc6_a14_predeploy_workflow_transition as image_route
+        require(effective[MANAGED_PREDEPLOY] == image_route.PREVIOUS_RAW,
+                "MANAGED_PREDEPLOY_A14_PREDECESSOR")
+        effective[MANAGED_PREDEPLOY] = image_route.CURRENT_RAW
+    return effective
 
 
 def _preclaim_expected_workflow():
@@ -2102,8 +2128,13 @@ def _checkpoint_scope_expansion_project(root, path, expected):
     require(path.is_file() and not path.is_symlink() and fixture.is_file()
             and not fixture.is_symlink(), "CHECKPOINT_SCOPE_SOURCE")
     raw = path.read_bytes()
-    require(hashlib.sha256(raw).hexdigest() == CHECKPOINT_SCOPE_EXPANSION_NEW_SHA256,
+    require(hashlib.sha256(raw).hexdigest() == CHECKPOINT_SCOPE_EXPANSION_EPOCH_NEW_SHA256,
             "RETAINED_BYTES_DRIFT")
+    for old, new in reversed(CHECKPOINT_SCOPE_EXPANSION_EPOCH_HUNKS):
+        require(raw.count(new) == 1, "CHECKPOINT_EPOCH_HUNK")
+        raw = raw.replace(new, old, 1)
+    require(hashlib.sha256(raw).hexdigest() == CHECKPOINT_SCOPE_EXPANSION_NEW_SHA256,
+            "CHECKPOINT_EPOCH_PREDECESSOR_BYTES")
     require(hashlib.sha256(fixture.read_bytes()).hexdigest() == CHECKPOINT_SCOPE_EXPANSION_TEST_SHA256,
             "CHECKPOINT_SCOPE_TEST_BYTES_DRIFT")
     for old, new in reversed(CHECKPOINT_SCOPE_EXPANSION_HUNKS):
@@ -2111,6 +2142,16 @@ def _checkpoint_scope_expansion_project(root, path, expected):
         raw = raw.replace(new, old, 1)
     require(hashlib.sha256(raw).hexdigest() == expected, "CHECKPOINT_SCOPE_PREDECESSOR_BYTES")
     return raw
+
+
+def _checkpoint_epoch_source_pins(root):
+    # Complete-tree custody: pure raw projector tests remain isolated;
+    # actual source verification pins both new executable/test bytes.
+    for name, sha in CHECKPOINT_SCOPE_EXPANSION_EPOCH_SOURCE_PINS.items():
+        source = Path(root) / name
+        require(source.is_file() and not source.is_symlink()
+                and hashlib.sha256(source.read_bytes()).hexdigest() == sha,
+                "CHECKPOINT_EPOCH_SOURCE_BYTES_DRIFT")
 
 
 def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=False,
@@ -2764,13 +2805,26 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                     raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_MANAGED_INSPECT_SOURCE_DENIED") from None
                 expected=inspection.WORKFLOW_CURRENT_SHA256
             elif managed and path.name in managed_pins:
-                _managed_role(role, _yaml(path))
                 expected = managed_pins[path.name]
+                if role == "EXACT_PREDEPLOY" and a14_transition is not None:
+                    from scripts import rc6_a14_predeploy_workflow_transition as image_route
+                    raw = path.read_bytes()
+                    require(hashlib.sha256(raw).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
+                    try:
+                        prior_raw = image_route.project_raw(raw)
+                        projected = image_route.project_semantic(_ancestor_boundary_v3_yaml_bytes(raw))
+                        require(projected == _ancestor_boundary_v3_yaml_bytes(prior_raw),
+                                "MANAGED_PREDEPLOY_A14_PROJECTION")
+                    except (ValueError,OSError,TypeError,KeyError):
+                        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_PREDEPLOY_A14_SOURCE_DENIED") from None
+                _managed_role(role, _yaml(path))
             else:
                 _compact_role(role, _yaml(path))
             if role == "CI_OFFHOST":
                 _toolchain_measurement_contract(_yaml(path))
                 _control_custody_observation_contract(_yaml(path))
+            if role == "CHECKPOINT_ATTESTATION":
+                _checkpoint_epoch_source_pins(root)
             verified_bytes = (_checkpoint_scope_expansion_project(root, path, expected)
                               if role == "CHECKPOINT_ATTESTATION" else path.read_bytes())
             require(hashlib.sha256(verified_bytes).hexdigest() == expected, "RETAINED_BYTES_DRIFT")

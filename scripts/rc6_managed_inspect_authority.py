@@ -17,12 +17,17 @@ MODULE="scripts/rc6_managed_inspect_authority.py"
 REGRESSION="tests/test_rc6_managed_inspect_authority.py"
 WORKFLOW_PREVIOUS_SHA256="eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d"
 WORKFLOW_INSPECT_ONLY_SHA256="1a002542a18a33ad6b06a3403cd2db961bcd8a68d2c5c1bd5eca872a46b4512f"
-WORKFLOW_CURRENT_SHA256="8ec55a7aae91fc6d81b2fd240a05ddc0410890a77b8f634f998c90fc0e6b7e9c"
+WORKFLOW_CURRENT_SHA256="0dc5d767ec363c26e3c19ca4af7167f266fb57ef84a8f585fb47251499653325"
 ROOT_AUDIT="scripts/rc6_managed_root_disk_audit.py"
-ROOT_AUDIT_SHA256="dc1afe9beaad4e2ff0034091a728bcd5ea7351ec2b181cd84649684cf8dd4401"
-ROOT_AUDIT_SIZE=46108
+ROOT_AUDIT_SHA256="bfaffed624a3887aa7b9771cf5c5e1395dd2007bc88792cfd7ad745c1ec3acf1"
+ROOT_AUDIT_SIZE=50023
 ROOT_AUDIT_TEST="tests/test_rc6_managed_root_disk_audit.py"
-ROOT_AUDIT_TEST_SHA256="e62677215f4abf8e94529054384c5d3dd476129c28c074bc4d429b9696b10527"
+BOOTSTRAP_MUTEX='tests/test_rc6_deploy_host_mutex.py'
+BOOTSTRAP_MODULE='scripts/rc6_root_storage_bootstrap_authority.py'
+BOOTSTRAP_MODULE_SHA256='e473538106aef33fe66644b896d681bb7117f4e7f59d871453953f2ceaf45aa4'
+BOOTSTRAP_FIXTURE='tests/fixtures/rc6_exact_root_storage_bootstrap_postimages_20270102.json'
+BOOTSTRAP_FIXTURE_SHA256='8b48ca6e597b91eb8b1cc44bd6e1adea76b6cf2e22b121be42a8359ed20f273b'
+ROOT_AUDIT_TEST_SHA256="8967e675318d1114ec6917cfef9686011e7b004c9b8ec2b3514ea750685cf699"
 REGRESSION_SHA256="272e8d6f9ca53abfffdd7bbb5223973dd138565cc65e351e7676fd32714ec78b"
 PAIRS={'tests/test_rc6_main_transition_guard.py': ('89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed', 'a74b48800747ffb4559113ba262435a75f7ab9931bffd014bec8063391c38c1f'), 'tests/test_rc6_workflow_authority_guard.py': ('953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71', 'e1d4f07633c8667ef82d4d70eae90705b4c76403a1148bcc15212488a9c680ed'), 'ops/policy/rc6-dual-suite-plan-v1.json': ('5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf', '03d7496b55498b95bd667947f303f1b726a06f8f090e86cd5c46437e4ddf3459')}
 PLAN_ROWS=(({'classification': 'CONTROL_ONLY_SOURCE_BOUND', 'declared_selector_count': 51, 'declared_selector_sha256': '135f1c73a03b576b789b052c094cf49b6bad80284a4aaa77b8b4a4aab0eae4d9', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_main_transition_guard.py', 'source_blob': 'ff22765ec5ddcade4195ae9569e9048fd8ff8eb3', 'source_sha256': '89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed', 'whole_historical': False}, {'classification': 'CONTROL_ONLY_SOURCE_BOUND', 'declared_selector_count': 51, 'declared_selector_sha256': 'e27008365600fc2449026d4f3c13bbf4f4a4719af68a3ac11ba68b95adbd10c9', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_main_transition_guard.py', 'source_blob': 'c7147d39b5ab45ea4d9449c22f68b9b429440f34', 'source_sha256': 'a74b48800747ffb4559113ba262435a75f7ab9931bffd014bec8063391c38c1f', 'whole_historical': False}), ({'classification': 'PRODUCT_APPLICATION_DISCOVERY_PRESERVED', 'declared_selector_count': 98, 'declared_selector_sha256': '41f35a7623436156382b09b0ab0f6c16a0f3e9a385299faef0459441ffa68249', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_workflow_authority_guard.py', 'source_blob': '80dc04a3e22d699c8813b2f3d15ddeaa7ed2c97b', 'source_sha256': '953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71', 'whole_historical': False}, {'classification': 'PRODUCT_APPLICATION_DISCOVERY_PRESERVED', 'declared_selector_count': 98, 'declared_selector_sha256': '41f35a7623436156382b09b0ab0f6c16a0f3e9a385299faef0459441ffa68249', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_workflow_authority_guard.py', 'source_blob': 'fe9cbfbddbcd885f706a8a8efebcd31e592e2590', 'source_sha256': 'e1d4f07633c8667ef82d4d70eae90705b4c76403a1148bcc15212488a9c680ed', 'whole_historical': False}))
@@ -39,12 +44,12 @@ def root_storage_successor():
     job=deepcopy(EXPECTED["jobs"]["host"])
     job["if"]=job["if"].replace("inputs.operation == 'inspect'","inputs.operation == 'inspect-root-storage'")
     job["steps"][1]["name"]="Verify exact root audit source before host credentials"
-    job["steps"][1]["run"]+='test "$(sha256sum scripts/rc6_managed_root_disk_audit.py | cut -d\' \' -f1)" = "'+ROOT_AUDIT_SHA256+'"\n'
+    job["steps"][1]["run"]+='test "$(sha256sum scripts/rc6_managed_root_disk_audit.py | cut -d\' \' -f1)" = "'+ROOT_AUDIT_SHA256+'"\npython3 -B -m scripts.rc6_managed_inspect_authority --verify-diagnostic\n'
     job["steps"][2]["name"]="Observe root storage through exact read-only authorization"
-    job["steps"][2]["run"]=job["steps"][2]["run"].replace("scripts.rc6_managed_host_inspect","scripts.rc6_managed_root_disk_audit").replace("rootless-host.json","root-storage.json")
+    job["steps"][2]["run"]=job["steps"][2]["run"].replace("scripts.rc6_managed_host_inspect","scripts.rc6_managed_root_disk_audit").replace("rootless-host.json","root-storage.json").rstrip("\n")+' --capacity-receipt "$RUNNER_TEMP/disk-capacity.json"\n'
     job["steps"][3]["name"]="Preserve diagnostic storage evidence"
     job["steps"][3]["with"]["name"]="porota-root-storage-${{ github.run_id }}-${{ github.run_attempt }}"
-    job["steps"][3]["with"]["path"]="${{ runner.temp }}/root-storage.json"
+    job["steps"][3]["with"]["path"]="${{ runner.temp }}/root-storage.json\n${{ runner.temp }}/disk-capacity.json\n"
     d["jobs"]["root-storage"]=job
     return d
 
@@ -96,7 +101,7 @@ def verify_document(doc):
 def read(root,name):
     # Descriptor-relative, no symlink/alias or FIFO while verifying the
     # exact active source bytes. Caller has no arbitrary paths.
-    allowed={WORKFLOW,FIXTURE,INSPECTOR,INSPECTOR_TEST,MODULE,REGRESSION,ROOT_AUDIT,ROOT_AUDIT_TEST,*PAIRS}
+    allowed={WORKFLOW,FIXTURE,INSPECTOR,INSPECTOR_TEST,MODULE,REGRESSION,ROOT_AUDIT,ROOT_AUDIT_TEST,BOOTSTRAP_MODULE,BOOTSTRAP_FIXTURE,BOOTSTRAP_MUTEX,*PAIRS}
     need(name in allowed,"PATH")
     root=Path(root).absolute()
     need(not any(p.is_symlink() for p in (root,*root.parents)),"ROOT")
@@ -148,7 +153,65 @@ def observe(root, *, managed, inspector_sha256, module_sha256, yaml_load):
     for name,pin in pins.items():
         need(type(pin) is str and len(pin)==64 and all(c in "0123456789abcdef" for c in pin)
              and sha(read(root,name))==pin,"PIN")
+    verify_bootstrap_ancestor(root)
     project_inspect_workflow_bytes(read(root,WORKFLOW))
     verify_document(yaml_load(root/WORKFLOW))
     project_plan(read(root,"ops/policy/rc6-dual-suite-plan-v1.json"))
     return dict(PAIRS)
+
+def verify_bootstrap_ancestor(root):
+    """Bind reviewed support postimages without admitting them as current source."""
+    import base64,types,zlib
+    helper_raw=read(root,BOOTSTRAP_MODULE)
+    fixture_raw=read(root,BOOTSTRAP_FIXTURE)
+    need(sha(helper_raw)==BOOTSTRAP_MODULE_SHA256 and sha(fixture_raw)==BOOTSTRAP_FIXTURE_SHA256,"BOOTSTRAP_PIN")
+    # No module cache or import path can furnish pre-pin code.
+    helper=types.ModuleType("_rc6_pinned_bootstrap_ancestor")
+    exec(compile(helper_raw,"<pinned-storage-bootstrap-ancestor>","exec"),helper.__dict__)
+    fixture=json.loads(fixture_raw)
+    need(type(fixture) is dict and set(fixture)=={"schema","base_main_sha","support_head","support_tree","files"}
+         and fixture["schema"]=="rc6.root-storage-bootstrap-proposal.v1"
+         and fixture["base_main_sha"]=="80585afce2887328bb4e4448e096856375199c1b"
+         and fixture["support_head"]=="2b57bfaa0604884aabbc8197e826eb1b47d5e3e6"
+         and fixture["support_tree"]=="941868ed16a721b88c67199ebb70b3880cebfa20","BOOTSTRAP_FIXTURE")
+    files=fixture["files"]
+    need(type(files) is dict and set(files)=={helper.WORKFLOW,helper.ROOT_AUDIT_TEST,*helper.PIN_PAIRS,ROOT_AUDIT,BOOTSTRAP_MODULE,BOOTSTRAP_MUTEX,"scripts/rc6_workflow_authority_guard.py"},"BOOTSTRAP_SCOPE")
+    decoded={}
+    for name,row in files.items():
+        need(type(row) is dict and set(row)=={"blob","sha256","size","zlib_base64"}
+             and type(row["size"]) is int and 0<row["size"]<=2*1024*1024,"BOOTSTRAP_ROW")
+        inflater=zlib.decompressobj()
+        raw=inflater.decompress(base64.b64decode(row["zlib_base64"],validate=True),row["size"]+1)
+        need(inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail
+             and len(raw)==row["size"] and sha(raw)==row["sha256"]
+             and hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()==row["blob"],"BOOTSTRAP_BYTES")
+        decoded[name]=raw
+    for name in helper.PIN_PAIRS:helper.project_source(name,decoded[name])
+    need(sha(helper.project_previous(decoded[helper.WORKFLOW]))==WORKFLOW_PREVIOUS_SHA256
+         and sha(decoded[helper.ROOT_AUDIT_TEST])==helper.ROOT_AUDIT_TEST_SHA256
+         and sha(read(root,ROOT_AUDIT))==helper.ROOT_AUDIT_SHA256==ROOT_AUDIT_SHA256
+         and len(read(root,ROOT_AUDIT))==helper.ROOT_AUDIT_SIZE==ROOT_AUDIT_SIZE
+         and decoded[ROOT_AUDIT]==read(root,ROOT_AUDIT)
+         and decoded[BOOTSTRAP_MODULE]==helper_raw
+         and decoded[BOOTSTRAP_MUTEX]==read(root,BOOTSTRAP_MUTEX),"BOOTSTRAP_ANCESTRY")
+    return {"scope":"HISTORICAL_PROPOSAL_SOURCE_ONLY","runtime":"NO_VERIFICADO"}
+
+
+def verify_diagnostic_sources(root):
+    """Credential-free exact source gate; no host or release authority."""
+    pins={WORKFLOW:WORKFLOW_CURRENT_SHA256,FIXTURE:WORKFLOW_PREVIOUS_SHA256,
+          ROOT_AUDIT:ROOT_AUDIT_SHA256,ROOT_AUDIT_TEST:ROOT_AUDIT_TEST_SHA256,
+          BOOTSTRAP_MODULE:BOOTSTRAP_MODULE_SHA256,BOOTSTRAP_FIXTURE:BOOTSTRAP_FIXTURE_SHA256}
+    for name,pin in pins.items():need(sha(read(root,name))==pin,"DIAGNOSTIC_PIN")
+    project_inspect_workflow_bytes(read(root,WORKFLOW))
+    verify_bootstrap_ancestor(root)
+    return {"scope":"DIAGNOSTIC_SOURCE_ONLY","runtime":"NO_VERIFICADO","automatic_go":False}
+
+
+if __name__=="__main__":
+    import argparse
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--verify-diagnostic",action="store_true",required=True)
+    parser.parse_args()
+    verify_diagnostic_sources(Path.cwd())
+    print("RC6_ROOT_STORAGE_DIAGNOSTIC_SOURCE=GREEN|diagnostic_only|automatic_go=NO")

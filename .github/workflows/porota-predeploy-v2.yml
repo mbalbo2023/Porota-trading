@@ -155,6 +155,41 @@ jobs:
           python3 -B -m scripts.rc6_compose_contract_guard --repo-root .
           python3 -B scripts/porota_secret_scan.py --repo-root .
 
+      - name: Acquire exact authenticated historical product source evidence for image
+        if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+        env:
+          RC6_A14_PRIOR_TOKEN: ${{ github.token }}
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -Eeuo pipefail
+          plan=ops/policy/rc6-a14-historical-current-route-intent.json
+          if [[ -e "$plan" || -L "$plan" ]]; then
+            test -f "$plan" && ! test -L "$plan"
+            test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+            printf '%s\n' '5ff19fb4275aa0b8f4bac11ec251402b4e4a584af41b275a3cba891b505e10d4  scripts/rc6_a14_prior_acquisition.py' | sha256sum -c -
+            python -I -S -B scripts/rc6_a14_prior_acquisition.py product
+            test -f "$RUNNER_TEMP/rc6-a14-prior-product.json"
+          fi
+
+      - name: Acquire exact supplemental provisioner archive for image
+        if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+        env:
+          RC6_A14_SUPPLEMENT_TOKEN: ${{ github.token }}
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          plan=ops/policy/rc6-a14-historical-current-route-intent.json
+          if [[ -e "$plan" || -L "$plan" ]]; then
+            test -f "$plan" && ! test -L "$plan"
+            test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+            test "$(sha256sum scripts/rc6_a14_provisioner_acquisition.py | cut -d' ' -f1)" = "58a329ace6e042d443b852d848c52f3398985fa1ba1424d63ac45a0997d12ea7"
+            python -I -S -B scripts/rc6_a14_provisioner_acquisition.py
+            test -f "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json"
+          fi
+
       - name: Select a digest-verified BuildKit origin
         id: buildkit_origin
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
@@ -342,8 +377,38 @@ jobs:
           jq -e '.schema == "porota.python.archive-sdk-parity.v1" and .status == "PASS" and .semantic_status == "PASS" and .python == "3.12.16" and .sdk_scope == "PINNED_OFFHOST_OVERLAY_ONLY"' "$STAGE/python-archive-parity.json" >/dev/null
           # Metadata omitted from the image is mounted read-only. Runtime source,
           # dependencies and the native backend are always the immutable image.
+          A14_MOUNT=()
+          A14_ARGS=()
+          plan=ops/policy/rc6-a14-historical-current-route-intent.json
+          if [[ -e "$plan" || -L "$plan" ]]; then
+            test -f "$plan" && ! test -L "$plan"
+            prior="$RUNNER_TEMP/rc6-a14-prior-product.json"
+            supplemental="$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json"
+            for report in "$prior" "$supplemental"; do
+              test -f "$report" && ! test -L "$report"
+              test "$(stat -c '%u:%a:%h' "$report")" = "$(id -u):600:1"
+            done
+            printf '%s\n' "d509d489ee5948259da3c2e95a1dcb9878d0fb13ea545225248c3cb486c45e16  $prior" | sha256sum -c -
+            printf '%s\n' "9c541fd378fbb1eae1ff42ad701ec46bf870373563e91deef18ce785aa5f24e7  $supplemental" | sha256sum -c -
+            # Dockerfile uses numeric UID/GID1000. Only bounded install changes
+            # ownership; the container rechecks the strict 0600 private member.
+            sudo install -o 1000 -g 1000 -m 0600 "$prior" "$STAGE/a14-prior-product.json"
+            sudo install -o 1000 -g 1000 -m 0600 "$supplemental" "$STAGE/a14-provisioner-supplement.json"
+            for report in "$STAGE/a14-prior-product.json" "$STAGE/a14-provisioner-supplement.json"; do
+              test -f "$report" && ! test -L "$report"
+              test "$(stat -c '%u:%g:%a:%h' "$report")" = '1000:1000:600:1'
+            done
+            rm -- "$prior" "$supplemental"
+            A14_MOUNT=(--mount "type=bind,src=$STAGE/a14-prior-product.json,dst=/run/rc6-a14-prior-product.json,readonly"
+                       --mount "type=bind,src=$STAGE/a14-provisioner-supplement.json,dst=/run/a14-provisioner-supplement.json,readonly")
+            A14_ARGS=(--a14-prior-evidence /run/rc6-a14-prior-product.json)
+          elif [[ -e "$RUNNER_TEMP/rc6-a14-prior-product.json" || -L "$RUNNER_TEMP/rc6-a14-prior-product.json" ||
+                  -e "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json" || -L "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json" ]]; then
+            exit 2
+          fi
           code="$(docker create "${common[@]}" \
             --mount "type=bind,src=$STAGE/managed-ci.json,dst=/run/rc6-managed-ci.json,readonly" \
+            "${A14_MOUNT[@]}" \
             --mount "type=bind,src=$ARCHIVE_SDK_OVERLAY,dst=/run/rc6-archive-sdk,readonly" \
             --mount "type=bind,src=$PWD/tests/fixtures/archive,dst=/app/tests/fixtures/archive,readonly" \
             --mount "type=bind,src=$PWD/.git,dst=/app/.git,readonly" \
@@ -358,7 +423,7 @@ jobs:
             --entrypoint python "$IMAGE_ID" -B scripts/porota_ci.py \
             --output /tmp/code-tests.json --source-sha "$CANDIDATE_SHA" \
             --source-tree "$CANDIDATE_TREE_SHA" --image-id "$IMAGE_ID" \
-            --managed-ci-receipt /run/rc6-managed-ci.json)"
+            --managed-ci-receipt /run/rc6-managed-ci.json "${A14_ARGS[@]}")"
           OWNED_CIDS+=("$code")
           owned "$code"
           set +e
@@ -392,6 +457,11 @@ jobs:
           # Preserve only summaries. Never upload raw logs, datasets or JUnit.
           cat "$STAGE/release/functional.json"
           test "$code_result" -eq 0
+          if (( ${#A14_ARGS[@]} )); then
+            jq -e '.a14_route.current_execution_verified == true and .a14_route.role == "product" and .a14_route.routed == 354 and .a14_route.supplemental_provisioner.historic_run_id == 53240979217 and .a14_route.supplemental_provisioner.historic_artifact_id == 18441744004 and .a14_route.supplemental_provisioner.member_sha256 == "9c541fd378fbb1eae1ff42ad701ec46bf870373563e91deef18ce785aa5f24e7" and .a14_route.release_authority == false and .a14_route.automatic_go == false and .execution_workers == 2 and .globally_discovered == (.executed + .retired_testcases + .a14_route.routed)' "$STAGE/release/code-tests.json" >/dev/null
+          else
+            jq -e 'has("a14_route") | not' "$STAGE/release/code-tests.json" >/dev/null
+          fi
           jq -e '.sdk_partition.schema == "rc6.ci.sdk-partition.v1" and .sdk_partition.active_scope_verified == "SDK_ABSENT" and .sdk_partition.archive_scope_verified == "PINNED_OFFHOST_OVERLAY_ONLY" and .sdk_partition.discovery_scope_verified == "ARCHIVE_DISCOVERY_ONLY" and .sdk_partition.active_collected_executed > 0 and .sdk_partition.archive_collected_executed > 0 and (.sdk_partition.active_collected_executed + .sdk_partition.archive_collected_executed) == .collected and .executed == .collected' "$STAGE/release/code-tests.json" >/dev/null
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$code")" = '0|false'
           jq -e -n --slurpfile focus "$STAGE/isolated-replay.json" --slurpfile code "$STAGE/release/code-tests.json" '
@@ -497,7 +567,7 @@ jobs:
             --manifest-out "$RELEASE_DIR/porota-deploy-bundle-v2-manifest.json" > "$RUNNER_TEMP/bundle-summary.log"
           test "$(docker image inspect -f '{{.Id}}' "$IMAGE_ID")" = "$IMAGE_ID"
           docker save "$IMAGE_ID" | gzip -1 > "$RELEASE_DIR/porota-predeploy-image.tar.gz"
-          python3 -B scripts/porota_release.py create --directory "$RELEASE_DIR" --repository . \
+          python3 -B -m scripts.porota_release create --directory "$RELEASE_DIR" --repository . \
             --image-id "$IMAGE_ID" --image-size-bytes "$(docker image inspect -f '{{.Size}}' "$IMAGE_ID")" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
 

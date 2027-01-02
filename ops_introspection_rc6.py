@@ -651,10 +651,15 @@ def enqueue_critical(result, stamp):
     with connect(readonly=False) as c:
         if not table(c, "paper_notification_outbox"):
             return False
+        event_key = f"introspection-{FILE_TAG}:{stamp}"
+        # Retain distinct report stamps and exact body handling. An exact
+        # replay must not allocate another AUTOINCREMENT id or dirty the WAL.
         return bool(c.execute("""INSERT OR IGNORE INTO paper_notification_outbox
           (event_key,kind,body,priority,created_at,next_attempt_at)
-          VALUES(?,?,?,?,?,?)""", (f"introspection-{FILE_TAG}:{stamp}", "INTROSPECTION",
-          body[:3000], 0, result["timestamp"], result["timestamp"])).rowcount)
+          SELECT ?,?,?,?,?,? WHERE NOT EXISTS (
+            SELECT 1 FROM paper_notification_outbox WHERE event_key=?)""",
+          (event_key, "INTROSPECTION", body[:3000], 0,
+           result["timestamp"], result["timestamp"], event_key)).rowcount)
 
 
 def render(result):
