@@ -149,7 +149,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           umask 077
-          test "$(sha256sum scripts/rc6_a14_provisioner_acquisition.py | cut -d' ' -f1)" = "fc1cd933c15bb1d6dbd9823f99a866987afd3e4807d39af90cd9f0291f581a11"
+          test "$(sha256sum scripts/rc6_a14_provisioner_acquisition.py | cut -d' ' -f1)" = "df3f40d61d3f963e394aad470022b9af15da8e1eab34f35dea4ef25733917d13"
           python -I -S scripts/rc6_a14_provisioner_acquisition.py
 
       - name: Execute exact source product quorum in isolated hosted runner

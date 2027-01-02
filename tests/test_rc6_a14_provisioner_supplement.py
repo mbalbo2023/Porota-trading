@@ -242,7 +242,7 @@ def rest_fixture():
          "repository":repo,"head_repository":repo,"run_started_at":"2026-12-31T00:00:00Z",
          "updated_at":"2026-12-31T00:20:00Z",
          "pull_requests":[{"number":supplement.PR,"head":{"ref":supplement.HEAD_REF,"sha":ctx["candidate_sha"],"repo":{"id":supplement.REPO_ID}},
-                           "base":{"ref":"main","repo":{"id":supplement.REPO_ID}}}]}
+                           "base":{"ref":"main","sha":"e"*40,"repo":{"id":supplement.REPO_ID}}}]}
     job={"id":jid,"run_id":rid,"run_attempt":1,"head_sha":ctx["candidate_sha"],"status":"completed","conclusion":"success",
          "name":supplement.JOB_NAME,"started_at":"2026-12-31T00:01:00Z","completed_at":"2026-12-31T00:15:00Z",
          "steps":[{"name":supplement.CAPTURE_STEP,"status":"completed","conclusion":"success","number":4},
@@ -295,6 +295,52 @@ def test_rest_private_format_fixture_never_admits_route_or_bootstraps_seal(monke
     with pytest.raises(supplement.Hold):
         supplement.acquire_official(client)
     assert client.archive_calls==1
+
+
+def test_rest_historical_run_head_is_not_mutable_pr_head():
+    client,seal,p=rest_fixture()
+    run=client.records[p["run"]]
+    # Match the real API shape observed at run 53240979217: top-level
+    # historical head is immutable while nested PR head advanced after the run.
+    # These mutable refs are merely test geometry, never the official seal.
+    run["pull_requests"][0]["head"]["sha"]="7a8713800b84f1a0bac850ed706fce37f1eb3e01"
+    run["pull_requests"][0]["base"]["sha"]="80585afce2887328bb4e4448e096856375199c1b"
+    assert run["head_sha"]==seal["context"]["candidate_sha"]
+    assert run["pull_requests"][0]["head"]["sha"]!=run["head_sha"]
+    row=supplement._rest_archive(client,seal)
+    assert row["route_admission"] is row["automatic_go"] is row["release_authority"] is False
+    assert client.archive_calls==1
+
+
+@pytest.mark.parametrize("defect",("run_head","head_ref","base_ref","head_repo","base_repo",
+                                  "head_sha","base_sha","head_sha_missing","pr_reread_drift"))
+def test_rest_mutable_pr_metadata_does_not_relax_historical_pins(defect):
+    client,seal,p=rest_fixture()
+    run=client.records[p["run"]]
+    pr=run["pull_requests"][0]
+    pr["head"]["sha"]="7a8713800b84f1a0bac850ed706fce37f1eb3e01"
+    if defect=="run_head":
+        run["head_sha"]=pr["head"]["sha"]
+    elif defect in ("head_ref","base_ref"):
+        pr[defect.split("_")[0]]["ref"]="other"
+    elif defect in ("head_repo","base_repo"):
+        pr[defect.split("_")[0]]["repo"]["id"]=999
+    elif defect in ("head_sha","base_sha"):
+        pr[defect.split("_")[0]]["sha"]="not-a-sha"
+    elif defect=="head_sha_missing":
+        del pr["head"]["sha"]
+    else:
+        original=client.get
+        def get(path):
+            value=original(path)
+            if path==p["run"] and client.archive_calls:
+                value["pull_requests"][0]["head"]["sha"]="f"*40
+            return value
+        client.get=get
+    with pytest.raises(supplement.Hold,match=("REST_RUN" if defect=="run_head" else
+                       "REST_DRIFT" if defect=="pr_reread_drift" else "REST_PR")):
+        supplement._rest_archive(client,seal)
+    assert client.archive_calls==(1 if defect=="pr_reread_drift" else 0)
 
 
 @pytest.mark.parametrize("defect",("wrong_run_attempt","wrong_repo","wrong_pr","wrong_job",

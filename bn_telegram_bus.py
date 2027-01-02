@@ -122,9 +122,14 @@ def enqueue(c, key, kind, body, at, priority=30):
     """El llamador aporta SU transacción; no hay commit ni captura de errores."""
     if not key or not body or len(body.encode('utf-16-le')) // 2 > 3500:
         raise ValueError("Aviso vacío o demasiado largo")
+    # Skip an existing UNIQUE key before AUTOINCREMENT allocates an id.
+    # Keep the check and insert in one statement and preserve OR IGNORE for
+    # the original constraint semantics; never commit the caller's transaction.
     return c.execute("""INSERT OR IGNORE INTO paper_notification_outbox
-      (event_key,kind,body,priority,created_at,next_attempt_at) VALUES(?,?,?,?,?,?)""",
-      (key,kind,body,priority,at,at)).rowcount == 1
+      (event_key,kind,body,priority,created_at,next_attempt_at)
+      SELECT ?,?,?,?,?,? WHERE NOT EXISTS (
+        SELECT 1 FROM paper_notification_outbox WHERE event_key=?)""",
+      (key,kind,body,priority,at,at,key)).rowcount == 1
 
 
 class DeliveryError(Exception):

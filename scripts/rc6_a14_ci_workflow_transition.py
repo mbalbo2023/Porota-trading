@@ -15,7 +15,7 @@ def semantic(value):return digest(json.dumps(value,sort_keys=True,separators=(",
 
 OLD_RAW="832537daead07ffbbf8c8fd084ad86181474bd8738a24d6608625ba203d6eb18"
 SOURCE_ROUTE_RAW="c74dc9437fdd32e44eb4f22a580fab5e01852a0e10ea68f5b8608369f4aec864"
-NEW_RAW="5d9c13181b3acbddd256c301e210175d1f4881b1aa443cdf0eb03afcecea6a57"
+NEW_RAW="b87ac105a9c038feafc8eae28ffb75b64cdc9eb5262022d73c2df3af7630a4e5"
 SUPPLEMENT_JOB="a14-provisioner-history"
 LEGACY_DIAGNOSTIC_SOURCE="c5d37e95ca89a77c6171a21d4e50ea40492c9647"
 LEGACY_DIAGNOSTIC_JOBS=("ancestor-boundary-v3-product-route-diagnostic","ancestor-boundary-v3-control-route-diagnostic")
@@ -23,7 +23,7 @@ LEGACY_APPLICABILITY_SUFFIX=" && github.event.pull_request.head.sha == '"+LEGACY
 SUPPLEMENT_RAW="7ef37240edc1398b9811e27103b0b76f996bf6ea59a0c0baf78772185229f228"
 OLD_SEM="6966438fbba98ae478b41e3b2548872c241da2a31a20d79fd6950e5741ddcd87"
 SOURCE_ROUTE_SEM="f6dd978cdf9a11030727e0e13011bdbc64f1d4da91a5f2020bdfd2c78d6a591a"
-NEW_SEM="e1d444a8c0974e7912f005a020d2fb9b7b182e0fec5fffbacab3f6d21169b7ed"
+NEW_SEM="c86b14bf659caf37e09677abcccb0301f05bd1a3a94104f118d76349b67be4dc"
 
 # Exact line offsets and byte spans in the fixed current source, reviewed
 # against StageZI. Old V3 source bytes are preserved by inverse.
@@ -96,9 +96,9 @@ OBSERVATION_RAW='861b5f770820206dc9ffb86115ab1b41415578a7477d891a3588cdba9ec3d31
 OBSERVATION_SEM='35976c861303be11001be9b5de9c6f7a3ef21dfd1cca6e0146f39bd60f552839'
 SEALED_PRODUCER='897f0ca063ce0384973bc192510256cbe8e65ada'
 SEALED_PRODUCER_SUFFIX=" && github.event.pull_request.head.sha == '897f0ca063ce0384973bc192510256cbe8e65ada'"
-ACQUIRE_SUPPLEMENT_RAW=b'\n      - name: Acquire exact supplemental provisioner archive only\n        shell: bash\n        timeout-minutes: 5\n        env:\n          RC6_A14_SUPPLEMENT_TOKEN: ${{ github.token }}\n        run: |\n          set -Eeuo pipefail\n          umask 077\n          test "$(sha256sum scripts/rc6_a14_provisioner_acquisition.py | cut -d\' \' -f1)" = "fc1cd933c15bb1d6dbd9823f99a866987afd3e4807d39af90cd9f0291f581a11"\n          python -I -S scripts/rc6_a14_provisioner_acquisition.py\n'
+ACQUIRE_SUPPLEMENT_RAW=b'\n      - name: Acquire exact supplemental provisioner archive only\n        shell: bash\n        timeout-minutes: 5\n        env:\n          RC6_A14_SUPPLEMENT_TOKEN: ${{ github.token }}\n        run: |\n          set -Eeuo pipefail\n          umask 077\n          test "$(sha256sum scripts/rc6_a14_provisioner_acquisition.py | cut -d\' \' -f1)" = "df3f40d61d3f963e394aad470022b9af15da8e1eab34f35dea4ef25733917d13"\n          python -I -S scripts/rc6_a14_provisioner_acquisition.py\n'
 COPY_SUPPLEMENT_RAW=b'          install -m 0600 "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json" "$scratch/a14-provisioner-supplement.json"\n          rm -- "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json"\n'
-ACQUIRE_SUPPLEMENT_STEP={'name': 'Acquire exact supplemental provisioner archive only', 'shell': 'bash', 'timeout-minutes': 5, 'env': {'RC6_A14_SUPPLEMENT_TOKEN': '${{ github.token }}'}, 'run': 'set -Eeuo pipefail\numask 077\ntest "$(sha256sum scripts/rc6_a14_provisioner_acquisition.py | cut -d\' \' -f1)" = "fc1cd933c15bb1d6dbd9823f99a866987afd3e4807d39af90cd9f0291f581a11"\npython -I -S scripts/rc6_a14_provisioner_acquisition.py\n'}
+ACQUIRE_SUPPLEMENT_STEP={'name': 'Acquire exact supplemental provisioner archive only', 'shell': 'bash', 'timeout-minutes': 5, 'env': {'RC6_A14_SUPPLEMENT_TOKEN': '${{ github.token }}'}, 'run': 'set -Eeuo pipefail\numask 077\ntest "$(sha256sum scripts/rc6_a14_provisioner_acquisition.py | cut -d\' \' -f1)" = "df3f40d61d3f963e394aad470022b9af15da8e1eab34f35dea4ef25733917d13"\npython -I -S scripts/rc6_a14_provisioner_acquisition.py\n'}
 COPY_SUPPLEMENT_SEM='install -m 0600 "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json" "$scratch/a14-provisioner-supplement.json"\nrm -- "$RUNNER_TEMP/rc6-a14-prior-provisioner-supplement.json"\n'
 
 def project_observation_raw(raw):

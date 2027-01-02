@@ -1658,7 +1658,7 @@ def _a14_route_transition(root, *, managed):
 
 MANAGED_INSPECT_AUTHORITY_SHA256="fc6ab3fee20b9c1bfe1a25a8809ee51faa5ec56b4429fa5f8646a8392b956631"
 MANAGED_INSPECTOR_SHA256="26591a9fd1b86c8120223849f70b4c7235ba7778259968477fc27ce3a91f8ead"
-A14_ROUTE_TRANSITION_SHA256="fae6a921885c51afff0b2f75d215092f222af7d5ae6bcd69787891e9eedaa84d"
+A14_ROUTE_TRANSITION_SHA256="b4444344b2dbc38e19b72f114a45e78f507c20424f03fccf12bf99b527956770"
 
 def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
     # Authenticate the entire successor and exact pinned source before any

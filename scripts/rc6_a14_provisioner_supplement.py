@@ -471,10 +471,16 @@ def _rest_archive(client, seal):
                       "event": "pull_request", "status": "completed", "conclusion": seal["run_conclusion"]})
          and matches(run.get("repository"), {"id": REPO_ID, "full_name": REPO})
          and matches(run.get("head_repository"), {"id": REPO_ID, "full_name": REPO}), "REST_RUN")
+    # GitHub returns the current mutable PR branch pointers even on an old
+    # completed run. Authenticate PR identity and ref shape, not their value
+    # as historical identity. The immutable run/job/artifact heads and exact
+    # commit/tree/workflow/member pins below remain mandatory, and the second
+    # complete REST read must still match (including both live PR pointers).
     prs = run.get("pull_requests")
     need(type(prs) is list and len(prs) == 1 and matches(prs[0], {"number": PR})
-         and matches(prs[0].get("head"), {"ref": HEAD_REF, "sha": c["candidate_sha"]})
+         and matches(prs[0].get("head"), {"ref": HEAD_REF})
          and matches(prs[0].get("base"), {"ref": "main"})
+         and hex40(prs[0]["head"].get("sha")) and hex40(prs[0]["base"].get("sha"))
          and matches(prs[0]["head"].get("repo"), {"id": REPO_ID})
          and matches(prs[0]["base"].get("repo"), {"id": REPO_ID}), "REST_PR")
 

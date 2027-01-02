@@ -1467,7 +1467,7 @@ class DiffAwareScopeTests(unittest.TestCase):
                          [{prior.TOKEN:'${{ github.token }}'}])
         supplement=workflow['jobs'][a14.SUPPLEMENT_JOB]
         self.assertEqual(supplement['permissions'],{'contents':'read'})
-        self.assertEqual(supplement['if'],diagnostic.PULL_ONLY_IF)
+        self.assertEqual(supplement['if'],diagnostic.PULL_ONLY_IF[:-3]+a14.SEALED_PRODUCER_SUFFIX+' }}')
         self.assertEqual(supplement['needs'],'infrastructure')
         self.assertNotIn('environment',supplement);self.assertNotIn('outputs',supplement)
         self.assertNotIn(a14.SUPPLEMENT_JOB,workflow['jobs']['application']['needs'])
