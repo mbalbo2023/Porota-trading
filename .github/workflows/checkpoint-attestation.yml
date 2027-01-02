@@ -71,6 +71,13 @@ jobs:
             test -f tests/test_rc6_main_transition_guard.py
             python3 -m unittest discover -s tests -p 'test_rc6_main_transition_guard.py'
           fi
+          # Only the exact first-adoption predecessor lacks the epoch files.
+          # Every later trusted base must run the epoch regression.
+          if test "$(git rev-parse HEAD)" != 'cff39c62a762b2a8fe1d3fe9502ca2aefe24c9ad'; then
+            test -f scripts/rc6_ownership_ledger_epoch.py
+            test -f tests/test_rc6_ownership_ledger_epoch.py
+            python3 -m unittest discover -s tests -p 'test_rc6_ownership_ledger_epoch.py'
+          fi
       - name: Require current main PR workstream declaration
         if: github.event.pull_request.base.ref == 'main'
         shell: bash
@@ -124,6 +131,9 @@ jobs:
           UNIFIED_WORKSTREAM = "RC6_323_STAGEZP_UNIFIED_FIX_FORWARD_20270101"
           UNIFIED_REPOSITORY_ID = 1338680554
           PAGE_SIZE = 100
+          # Exact sealed predecessor census and authentic successor; only
+          # the protected trusted-base checkout may select this policy.
+          OWNERSHIP_EPOCH_POLICY = {'schema': 'rc6.ownership-ledger-epoch.v1', 'closed': [{'number': 980, 'issue_id': 6216186179, 'count': 2500, 'sha256': '6cf7bd88041ac6224086ef74f555776357f0048205d3fa988c0da81fc75ee168'}], 'active_number': 1502, 'active_issue_id': 7442707285}
 
 
           def field(body, name):
@@ -266,9 +276,9 @@ jobs:
               raise ValueError("MAIN_PR_COMMENTS_BUDGET_EXCEEDED")
 
 
-          def validate_lease(event, receipt, comments, changed):
+          def validate_lease(event, receipt, comments, changed, *, active_issue=980):
               body = receipt.get("body") or ""
-              if (receipt.get("issue_url", "").rsplit("/", 1)[-1] != "980"
+              if (receipt.get("issue_url", "").rsplit("/", 1)[-1] != str(active_issue)
                       or receipt.get("user", {}).get("login") != OWNER
                       or type(receipt.get("id")) is not int
                       or field(body, "Ownership status") != "ACTIVE"):
@@ -328,7 +338,7 @@ jobs:
                       raise ValueError("MAIN_PR_OVERLAPPING_ACTIVE_LEASE")
 
 
-          def verify_current_snapshot(event, current):
+          def verify_current_snapshot(event, current, *, epoch_active=False):
               pr = event["pull_request"]
               if any(current[side]["sha"] != pr[side]["sha"] for side in ("base", "head")):
                   raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")
@@ -340,6 +350,19 @@ jobs:
                       or any(current.get(key) != pr.get(key)
                              for key in ("number", "changed_files", "body"))):
                   raise ValueError("MAIN_PR_UNIFIED_METADATA_DRIFT")
+              if epoch_active and (
+                      type(current.get("changed_files")) is not int
+                      or any(current.get(key) != pr.get(key)
+                             for key in ("number", "changed_files", "body"))
+                      or current.get("state") != "open"
+                      or current["base"].get("ref") != "main"
+                      or any(current[side].get("ref") != pr[side].get("ref")
+                             or any(not isinstance(source[side].get("repo"), dict)
+                                    or source[side]["repo"].get("full_name") != REPO
+                                    or type(source[side]["repo"].get("id")) is not int
+                                    or source[side]["repo"]["id"] != UNIFIED_REPOSITORY_ID
+                                    for source in (current, pr)) for side in ("head", "base"))):
+                  raise ValueError("MAIN_PR_LEDGER_METADATA_DRIFT")
 
 
           def main():
@@ -356,9 +379,22 @@ jobs:
               number = event["pull_request"].get("number")
               if type(number) is not int or number < 1:
                   raise ValueError("MAIN_PR_NUMBER_INVALID")
-              comments = owner_comments(lambda page: fetch_json(
-                  api + "/issues/980/comments?per_page=100&page=" + str(page), token, 6 * 1024 * 1024))
+              epoch = None
+              if OWNERSHIP_EPOCH_POLICY is not None:
+                  # Only code checked out at exact trusted-base ref may name
+                  # the active epoch. No issue ID is sourced from the PR body.
+                  sys.path.insert(0, str(Path("trusted-base").resolve()))
+                  from scripts.rc6_ownership_ledger_epoch import load_ledger
+                  epoch = load_ledger(OWNERSHIP_EPOCH_POLICY,
+                                      lambda path, bound: fetch_json(api + path, token, bound))
+                  epoch.verify_current_receipt(receipt)
+                  comments = epoch.comments
+              else:
+                  comments = owner_comments(lambda page: fetch_json(
+                      api + "/issues/980/comments?per_page=100&page=" + str(page), token, 6 * 1024 * 1024))
               if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
+                  if epoch is not None:
+                      raise ValueError("MAIN_PR_LEDGER_HISTORICAL_BRIDGE_REPLAY")
                   # The bridge is evaluated ONLY by trusted-base code and
                   # bounded authenticated Git trees, never PR-proposed code.
                   sys.path.insert(0, str(Path("trusted-base").resolve()))
@@ -376,11 +412,18 @@ jobs:
                       api + "/pulls/" + str(number) + "/files?per_page=100&page=" + str(page),
                       token, 6 * 1024 * 1024))
                   workstream = validate(event, receipt, changed)
-                  validate_lease(event, receipt, comments, changed)
+                  validate_lease(event, receipt, comments, changed,
+                                 active_issue=epoch.current.number if epoch is not None else 980)
+              if epoch is not None:
+                  epoch.verify_current_unchanged(lambda path, bound: fetch_json(api + path, token, bound))
+                  print("OWNERSHIP_LEDGER_ROTATION=" + epoch.rotation_status())
               current = fetch_json(api + "/pulls/" + str(number), token, 1024 * 1024)
               if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
                   bridge.verify_current_refs(event, current, lambda path: fetch_json(api + path, token, 1024 * 1024))
-              verify_current_snapshot(event, current)
+              if epoch is None:
+                  verify_current_snapshot(event, current)
+              else:
+                  verify_current_snapshot(event, current, epoch_active=True)
               if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
                   print("RC6_MAIN_BRIDGE=GREEN|scope=SOURCE_ONLY|deploy_authorized=false|runtime=NO_VERIFICADO")
               print("MAIN_PR_OWNERSHIP_METADATA=GREEN|workstream=" + workstream)
