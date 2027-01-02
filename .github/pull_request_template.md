@@ -7,7 +7,10 @@ Describir el problema, el cambio y el comportamiento resultante.
 ## Ownership
 
 Completar estos campos con el scope de esta PR y la declaración activa en
-[el registro de ownership](https://github.com/mbalbo2023/Porota-trading/issues/980).
+[el registro de ownership vigente](https://github.com/mbalbo2023/Porota-trading/issues/1502).
+El [registro histórico #980](https://github.com/mbalbo2023/Porota-trading/issues/980)
+queda sellado; consultar siempre la época vigente fijada por el workflow de main
+protegido. Un recibo de una época anterior no autoriza una nueva PR.
 La lista de paths incluye archivos eliminados y ambos lados de un rename.
 
 Workstream ID: [identificador]
