@@ -668,17 +668,24 @@ class DispatcherTests(unittest.TestCase):
     @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_inmarket_uses_the_sample_source_of_the_verified_release(self):
         (self.identity.state / "inmarket-baseline-20260917").write_text("42\n")
-        for profile, source, baseline in (({"market_provider": "IOL_REST"}, "IOL_REST_TRADE_SAMPLE", ()),
-                                          ({"market_provider": "PPI"}, "PPI_GUARDED_CURRENT", ("--baseline-cursor", "42")),
-                                          ({}, "PPI_GUARDED_CURRENT", ("--baseline-cursor", "42"))):
+        with patch.object(jobs, "verified_host", return_value=(
+                self.manager, self.current | {"market_provider": "IOL_REST"}, {})), \
+             patch.object(jobs, "database_snapshot", return_value={}):
+            receipt = jobs.run_job(jobs.INMARKET, root=self.root, identity=self.identity)
+            self.assertEqual(receipt["exit_code"], 0)
+            self.assertEqual(self.calls, [("container", "exec", self.current["roles"]["observer"],
+                "python", "/app/scripts/rc6_candle_inmarket_evidence.py",
+                "--sample-source", "IOL_REST_TRADE_SAMPLE", "--summary-path",
+                "/app/data/validation/candle_inmarket_latest.json", "--journal-receipt")])
+        for profile in ({"market_provider": "PPI"}, {}):
+            self.calls.clear()
             with self.subTest(profile=profile), \
                  patch.object(jobs, "verified_host", return_value=(self.manager, self.current | profile, {})), \
-                 patch.object(jobs, "database_snapshot", return_value={}):
-                jobs.run_job(jobs.INMARKET, root=self.root, identity=self.identity)
-                self.assertEqual(self.calls[-1], ("container", "exec", self.current["roles"]["observer"],
-                    "python", "/app/scripts/rc6_candle_inmarket_evidence.py", *baseline,
-                    "--sample-source", source, "--summary-path", "/app/data/validation/candle_inmarket_latest.json",
-                    "--journal-receipt"))
+                 patch.object(jobs, "database_snapshot", return_value={}), \
+                 patch.object(jobs, "read_regular", side_effect=AssertionError("unexpected legacy baseline")):
+                with self.assertRaisesRegex(host.Hold, "INMARKET_MARKET_PROVIDER_UNVERIFIED"):
+                    jobs.run_job(jobs.INMARKET, root=self.root, identity=self.identity)
+                self.assertEqual(self.calls, [])
 
     @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_inmarket_iol_does_not_need_a_legacy_baseline_file(self):

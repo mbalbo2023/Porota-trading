@@ -528,3 +528,110 @@ def test_preopen_source_requires_exact_ledger_zero(tmp_path, rows):
         db.executemany("INSERT INTO observer_state VALUES(?,?,?)", rows)
     with pytest.raises(ValueError, match="^PAPER_SAFETY_REQUIRED$"):
         _read(source)
+
+
+# IOL cutover (2026-12-26 ART) is a source boundary, not a purge of history.
+@pytest.mark.parametrize("origin", ["production_history", "historical_raw_archive"])
+def test_preopen_retired_daily_provider_excluded_before_limit(origin):
+    key = A
+    sessions = {"2026-12-23", "2026-12-30"}
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("CREATE TABLE production_history(symbol,instrument_type,settlement,downloaded_at,row_count,payload_json)")
+        connection.execute("CREATE TABLE historical_raw_archive(id INTEGER PRIMARY KEY,origin,recorded_at,body_json)")
+        for day in sorted(sessions):
+            data = [{**key, "date": day+"T20:00:00Z", "volume": 100, "volume_unit": "SHARES"}]
+            received = day+"T22:00:00Z"
+            if origin == "production_history":
+                connection.execute("INSERT INTO production_history VALUES(?,?,?,?,?,?)", (
+                    key["ticker"], key["instrument_type"], key["settlement"], received, 1, json.dumps(data)))
+            else:
+                wrapper = {"metadata": key, "payload_json": json.dumps(data)}
+                connection.execute("INSERT INTO historical_raw_archive VALUES(NULL,'PPI_HISTORY',?,?)",
+                                   (received, json.dumps(wrapper)))
+        connection.execute("PRAGMA query_only=ON")
+        quality = {"source_rows_read": {}, "truncated_sources": []}
+        rows = preopen._read_daily(connection, {origin}, preopen._identity_indexes([key], [key]),
+            sessions, preopen.stamp("2026-12-30T23:00:00Z"), quality, Counter(), 1, monotonic()+1)
+    assert [(r["session"], r["source"]) for r in rows] == [("2026-12-23", "PPI_PRODUCTION_HISTORY")]
+    assert quality["truncated_sources"] == []
+
+
+def test_preopen_retired_history_version_excluded_before_limit():
+    key = A
+    day = "2026-12-30"
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("""CREATE TABLE history_versions_v2(id INTEGER PRIMARY KEY,
+          symbol,instrument_type,market,currency,settlement,date,source,adjusted,observed_at,
+          version_known_at,metadata_json,volume)""")
+        for source, minute, volume in (("IOL_REST", "00", 50), ("PPI_API", "30", 1000)):
+            received = day+f"T22:{minute}:00Z"
+            metadata = {"source_at": day+"T20:00:00Z", "currency": "ARS", "volume_unit": "SHARES"}
+            connection.execute("INSERT INTO history_versions_v2 VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (*tuple(key[name] for name in preopen.IDENTITY_FIELDS), day, source, 0, received, received,
+                 json.dumps(metadata), volume))
+        connection.execute("PRAGMA query_only=ON")
+        quality = {"source_rows_read": {}, "truncated_sources": []}
+        rows = preopen._read_history_versions(connection, {"history_versions_v2"},
+            preopen._identity_indexes([key], [key]), [day], preopen.stamp(day+"T23:00:00Z"),
+            quality, Counter(), 1, monotonic()+1)
+    assert [(r["source"], r["volume"]) for r in rows] == [("IOL_REST", 50)]
+    assert quality["truncated_sources"] == []
+
+
+def test_preopen_retired_daily_choice_respects_market_cutover():
+    def row(day, received, source, volume):
+        return {**A, "session": day, "source": source, "observed_at": day+"T20:00:00Z",
+                "published_at": received, "volume": volume}
+    before = "2026-12-23"
+    after = "2026-12-30"
+    old = row(before, "2026-12-23T21:00:00Z", "PPI_API", 10)
+    native = row(after, "2026-12-30T21:00:00Z", "IOL_REST", 50)
+    retired = row(after, "2026-12-30T22:00:00Z", "PPI_API", 1000)
+    late_replay = row(before, "2026-12-26T03:00:00Z", "PPI_API", 999)
+    assert preopen._chosen_daily([native, retired, late_replay, old]) == [old, native]
+
+
+def test_preopen_retired_daily_art_boundary_uses_receipt_not_session():
+    key = A
+    day = "2026-12-23"
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("CREATE TABLE production_history(symbol,instrument_type,settlement,downloaded_at,row_count,payload_json)")
+        # One second before midnight ART is archive evidence. At midnight ART
+        # the provider is retired even when its event/session is from earlier.
+        for received, volume in (("2026-12-26T02:59:59Z", 10), ("2026-12-26T00:00:00-03:00", 999)):
+            body = [{**key, "date": day+"T20:00:00Z", "volume": volume, "volume_unit": "SHARES"}]
+            connection.execute("INSERT INTO production_history VALUES(?,?,?,?,?,?)",
+                              (key["ticker"], key["instrument_type"], key["settlement"], received, 1, json.dumps(body)))
+        connection.execute("PRAGMA query_only=ON")
+        quality = {"source_rows_read": {}, "truncated_sources": []}
+        rows = preopen._read_daily(connection, {"production_history"}, preopen._identity_indexes([key], [key]),
+            {day}, preopen.stamp("2026-12-30T23:00:00Z"), quality, Counter(), 1, monotonic()+1)
+    assert [(r["session"], r["volume"]) for r in rows] == [(day, 10)]
+    assert quality["truncated_sources"] == []
+
+
+def test_preopen_retired_history_late_explicit_publication_is_not_archive():
+    key = A
+    day = "2026-12-23"
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("""CREATE TABLE history_versions_v2(id INTEGER PRIMARY KEY,
+          symbol,instrument_type,market,currency,settlement,date,source,adjusted,observed_at,
+          version_known_at,metadata_json,volume)""")
+        received = "2026-12-23T22:00:00Z"
+        metadata = {"source_at": day+"T20:00:00Z", "provider_published_at": "2026-12-26T03:00:00Z",
+                    "currency": "ARS", "volume_unit": "SHARES"}
+        connection.execute("INSERT INTO history_versions_v2 VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (*tuple(key[name] for name in preopen.IDENTITY_FIELDS), day, "PPI_API", 0, received, received,
+             json.dumps(metadata), 999))
+        connection.execute("PRAGMA query_only=ON")
+        quality = {"source_rows_read": {}, "truncated_sources": []}
+        rejected = Counter()
+        rows = preopen._read_history_versions(connection, {"history_versions_v2"},
+            preopen._identity_indexes([key], [key]), [day], preopen.stamp("2026-12-30T23:00:00Z"),
+            quality, rejected, 10, monotonic()+1)
+    assert rows == []
+    assert rejected["RETIRED_DAILY_SOURCE_AFTER_CUTOVER"] == 1
