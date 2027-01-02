@@ -359,11 +359,15 @@ def test_managed_ci_job_policy_covers_exact_reviewed_workflow():
     assert set(managed.CI_PUSH_SKIPPED_OBSERVATIONS) == {
         'Observe V3 legacy product routes only (HOLD)',
         'Observe V3 legacy control routes only (HOLD)',
-        'Authenticate prior exact V3 route diagnostics (HOLD)'}
+        'Authenticate prior exact V3 route diagnostics (HOLD)',
+        'Observe supplemental provisioner history only (HOLD)'}
     for name in managed.CI_PUSH_SKIPPED_OBSERVATIONS:
         predicate = names[name]['if']
         assert "github.event_name == 'pull_request'" in predicate
         assert 'github.event.pull_request.draft == true' in predicate
+    supplement = names['Observe supplemental provisioner history only (HOLD)']
+    assert supplement['permissions'] == {'contents': 'read'}
+    assert 'environment' not in supplement and 'outputs' not in supplement
     for name, steps in managed.CI_REQUIRED.items():
         declared = [step.get('name') for step in names[name]['steps']]
         assert tuple(step for step in declared if step in steps) == steps
@@ -379,7 +383,8 @@ def test_managed_ci_job_policy_covers_exact_reviewed_workflow():
     ('selector_late', 'CI_SUMMARY_ORDER'), ('product_acquisition_skipped', 'STEP_RESULT'),
     ('control_acquisition_skipped', 'STEP_RESULT'), ('missing_draft_job', 'JOB_SET'),
     ('draft_job_succeeded', 'OBSERVATION_JOB_RESULT'), ('draft_job_failed', 'OBSERVATION_JOB_RESULT'),
-    ('unknown_job', 'JOB_IDENTITY'), ('duplicate_draft_job', 'JOB_IDENTITY'),
+    ('supplement_missing', 'JOB_SET'), ('supplement_succeeded', 'OBSERVATION_JOB_RESULT'),
+    ('supplement_failed', 'OBSERVATION_JOB_RESULT'), ('unknown_job', 'JOB_IDENTITY'), ('duplicate_draft_job', 'JOB_IDENTITY'),
 ])
 def test_control_denies_inexact_current_ci_roster_and_selector(fixture, defect, reason):
     kwargs = common(fixture, in_progress=True)
@@ -403,6 +408,12 @@ def test_control_denies_inexact_current_ci_roster_and_selector(fixture, defect, 
     elif defect == 'missing_draft_job': jobs.remove(draft); rows['total_count'] -= 1
     elif defect == 'draft_job_succeeded': draft['conclusion'] = 'success'
     elif defect == 'draft_job_failed': draft['conclusion'] = 'failure'
+    elif defect.startswith('supplement_'):
+        supplement = next(j for j in jobs if j['name'] == 'Observe supplemental provisioner history only (HOLD)')
+        if defect == 'supplement_missing':
+            jobs.remove(supplement); rows['total_count'] -= 1
+        else:
+            supplement['conclusion'] = 'success' if defect == 'supplement_succeeded' else 'failure'
     elif defect == 'unknown_job': draft['name'] = 'Unreviewed observation'
     elif defect == 'duplicate_draft_job': draft['name'] = next(
         j['name'] for j in jobs if j is not draft and j['name'] in managed.CI_PUSH_SKIPPED_OBSERVATIONS)

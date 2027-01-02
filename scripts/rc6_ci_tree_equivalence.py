@@ -86,8 +86,12 @@ def _analyze(s):
     require(all(run[key] == attempt[key] for key in ('created_at', 'run_started_at', 'updated_at')) and
             created <= managed._timestamp(run['created_at']) <= first <= last <= merged,
             'RUN_WINDOW')
+    # This is a PR diagnostic, not protected-main admission. Its complete
+    # exact job roster includes the draft-only observations; those may be
+    # successful or skipped, while every required primary job must succeed.
+    pr_observations = managed.CI_OBSERVATIONS | managed.CI_PUSH_SKIPPED_OBSERVATIONS
     jobs, _ = managed._jobs(SnapshotJobs(s['jobs'], run_id), run_id, head_sha,
-                            managed.CI_REQUIRED, managed.CI_OBSERVATIONS, (first, last))
+                            managed.CI_REQUIRED, pr_observations, (first, last))
     summary_name = 'Repository tests / application when present'
     require(all(managed._timestamp(jobs[name]['completed_at']) <=
                 managed._timestamp(jobs[summary_name]['started_at'])

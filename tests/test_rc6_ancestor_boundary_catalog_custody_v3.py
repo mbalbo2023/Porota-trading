@@ -27,6 +27,7 @@ def setup_fixture():
     files[C.CURRENT_SCOPE_TEST]=(ROOT/C.CURRENT_SCOPE_TEST).read_bytes()
     from scripts import rc6_a14_guard_transition as a14
     from scripts import rc6_a14_ci_workflow_transition as ci
+    files[C.CURRENT_SCOPE_TEST]=a14.project_v3_scope_test(files[C.CURRENT_SCOPE_TEST])
     files[C.CI_WORKFLOW]=ci.project_raw(files[C.CI_WORKFLOW])
     files[C.DUAL_PLAN]=a14.project_v3_plan((ROOT/C.DUAL_PLAN).read_bytes())
     sha = lambda raw: hashlib.sha256(raw).hexdigest()

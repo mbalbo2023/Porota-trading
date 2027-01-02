@@ -1656,9 +1656,9 @@ def _a14_route_transition(root, *, managed):
     except (ValueError,OSError,TypeError,KeyError):
         raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_A14_EXACT_SOURCE_TRANSITION_DENIED") from None
 
-MANAGED_INSPECT_AUTHORITY_SHA256="19945abb8f2c63abe49da001a51104f2f292720de27ef7f1e8721765480fa343"
+MANAGED_INSPECT_AUTHORITY_SHA256="fc6ab3fee20b9c1bfe1a25a8809ee51faa5ec56b4429fa5f8646a8392b956631"
 MANAGED_INSPECTOR_SHA256="26591a9fd1b86c8120223849f70b4c7235ba7778259968477fc27ce3a91f8ead"
-A14_ROUTE_TRANSITION_SHA256="df628f2accda5cc4e36d914069c9347ca8f065e8e474eb22c0d9797299f21fde"
+A14_ROUTE_TRANSITION_SHA256="c6cb9cd559810e70d2639c92ded56d6c8957fb4f3e35249847a5c0e6f21a30f4"
 
 def _ancestor_boundary_v3_projection(root, manifest, actual, *, managed):
     # Authenticate the entire successor and exact pinned source before any
@@ -2707,6 +2707,9 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
         # previous measurement pin and reobserving the current pinned bytes.
         path=ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST
         prior_pin,current_pin=v3_scope_test_transition
+        if a14_transition is not None:
+            from scripts import rc6_a14_guard_transition as a14
+            current_pin=a14.effective({path:current_pin},a14_transition)[path]
         require(v3_ci_projection is not None and managed
                 and measurement_pins[path]==prior_pin==ancestor_boundary_v3_custody.CURRENT_SCOPE_TEST_PRIOR_SHA
                 and ancestor_boundary_v3.hex_digest(current_pin) and current_pin!=prior_pin

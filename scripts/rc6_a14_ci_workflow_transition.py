@@ -15,12 +15,15 @@ def semantic(value):return digest(json.dumps(value,sort_keys=True,separators=(",
 
 OLD_RAW="832537daead07ffbbf8c8fd084ad86181474bd8738a24d6608625ba203d6eb18"
 SOURCE_ROUTE_RAW="c74dc9437fdd32e44eb4f22a580fab5e01852a0e10ea68f5b8608369f4aec864"
-NEW_RAW="7186d8b661a2b872339ad5ed78cad6539bcb4fd21e2fb114849f7659b72989bc"
+NEW_RAW="861b5f770820206dc9ffb86115ab1b41415578a7477d891a3588cdba9ec3d31d"
 SUPPLEMENT_JOB="a14-provisioner-history"
-SUPPLEMENT_RAW="b27aec82a1188f509482cb20273722d307c5e8255166e074555f555d2ef14c2c"
+LEGACY_DIAGNOSTIC_SOURCE="c5d37e95ca89a77c6171a21d4e50ea40492c9647"
+LEGACY_DIAGNOSTIC_JOBS=("ancestor-boundary-v3-product-route-diagnostic","ancestor-boundary-v3-control-route-diagnostic")
+LEGACY_APPLICABILITY_SUFFIX=" && github.event.pull_request.head.sha == '"+LEGACY_DIAGNOSTIC_SOURCE+"'"
+SUPPLEMENT_RAW="7ef37240edc1398b9811e27103b0b76f996bf6ea59a0c0baf78772185229f228"
 OLD_SEM="6966438fbba98ae478b41e3b2548872c241da2a31a20d79fd6950e5741ddcd87"
 SOURCE_ROUTE_SEM="f6dd978cdf9a11030727e0e13011bdbc64f1d4da91a5f2020bdfd2c78d6a591a"
-NEW_SEM="148ffbe0f53ef663bd917da470f61d8efcc5cbabf46ee5e51bc3e47337644c7f"
+NEW_SEM="35976c861303be11001be9b5de9c6f7a3ef21dfd1cca6e0146f39bd60f552839"
 
 # Exact line offsets and byte spans in the fixed current source, reviewed
 # against StageZI. Old V3 source bytes are preserved by inverse.
@@ -34,6 +37,14 @@ def project_raw(raw):
     left=raw.index(first); right=raw.index(last)
     need(digest(raw[left:right])==SUPPLEMENT_RAW,"SUPPLEMENT_RAW")
     raw=raw[:left]+raw[right:]
+    suffix=LEGACY_APPLICABILITY_SUFFIX.encode("ascii")
+    for job in LEGACY_DIAGNOSTIC_JOBS:
+        marker=b"  "+job.encode("ascii")+b":\n"
+        need(raw.count(marker)==1,"LEGACY_JOB")
+        left=raw.index(marker); right=raw.index(b"\n    runs-on:",left)
+        head=raw[left:right]
+        need(head.count(suffix)==1,"LEGACY_APPLICABILITY")
+        raw=raw[:left]+head.replace(suffix,b"",1)+raw[right:]
     need(digest(raw)==SOURCE_ROUTE_RAW,"SOURCE_ROUTE_PREDECESSOR")
     lines=raw.splitlines(keepends=True)
     for start,end,after,before in reversed(HUNKS):
@@ -49,6 +60,10 @@ def project_semantic(value):
     jobs=old["jobs"]
     need(SUPPLEMENT_JOB in jobs and SUPPLEMENT_JOB not in jobs["application"]["needs"],"SUPPLEMENT_NON_AUTHORIZING")
     del jobs[SUPPLEMENT_JOB]
+    for name in LEGACY_DIAGNOSTIC_JOBS:
+        gate=jobs[name]["if"]
+        need(gate.count(LEGACY_APPLICABILITY_SUFFIX)==1,"LEGACY_APPLICABILITY")
+        jobs[name]["if"]=gate.replace(LEGACY_APPLICABILITY_SUFFIX,"",1)
     need(semantic(old)==SOURCE_ROUTE_SEM,"SOURCE_ROUTE_PREDECESSOR")
     for role in ("product","control"):
         job=jobs[role+"-source"]

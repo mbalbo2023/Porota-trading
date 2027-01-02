@@ -1610,8 +1610,10 @@ def _validate_runtime_future_cash_event(connection, row, amount, *, collateral=N
         raise ValueError("FUTURES_RUNTIME_FINANCIAL_DETAIL_UNVERIFIED") from exc
     if state == "ADMIN_CANCEL":
         metadata = json.loads(row["metadata_json"] or "{}")
+        # Exactly three events are admissible; a fourth row proves overflow
+        # without hydrating the rest of an already-invalid immutable history.
         history = connection.execute("""SELECT from_state,to_state,amount,event_id,occurred_at
-            FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid""",
+            FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 4""",
             (row["lifecycle_id"],)).fetchall()
         ledger = connection.execute("""SELECT state,ledger_total FROM paper_family_lifecycle
             WHERE lifecycle_id=?""", (row["lifecycle_id"],)).fetchone()
@@ -1795,8 +1797,9 @@ def plan_open_future_admin(connection, lifecycle_id, at):
     if row is None or row['status'] != 'ACTIVE':
         raise ValueError('FUTURES_ADMIN_ACTIVE_POSITION_REQUIRED')
     contract = future_position_contract(row)
+    # Exactly two events are admissible; keep the third as an overflow witness.
     events = connection.execute('''SELECT * FROM paper_family_lifecycle_events
-        WHERE lifecycle_id=? ORDER BY rowid''', (str(lifecycle_id),)).fetchall()
+        WHERE lifecycle_id=? ORDER BY rowid LIMIT 3''', (str(lifecycle_id),)).fetchall()
     parent = connection.execute('''SELECT * FROM paper_family_lifecycle
         WHERE lifecycle_id=?''', (str(lifecycle_id),)).fetchone()
     if not parent or parent['family'] != 'FUTUROS' or (

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Read-only rootless physical inspection
+        description: Read-only rootless or root storage inspection
         type: choice
-        options: [inspect]
+        options: [inspect, inspect-root-storage]
         default: inspect
         required: true
 
@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: porota-inspect-${{ github.run_id }}
+  group: ${{ inputs.operation == 'inspect-root-storage' && 'rc6-unified-paper-deploy' || format('porota-inspect-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -58,5 +58,49 @@ jobs:
         with:
           name: porota-rootless-host-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rootless-host.json
+          retention-days: 30
+          if-no-files-found: error
+
+  root-storage:
+    environment: production
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.operation == 'inspect-root-storage' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout exact inspected source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact root audit source before host credentials
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(sha256sum scripts/rc6_managed_root_disk_audit.py | cut -d' ' -f1)" = "dc1afe9beaad4e2ff0034091a728bcd5ea7351ec2b181cd84649684cf8dd4401"
+
+      - name: Observe root storage through exact read-only authorization
+        env:
+          DO_HOST: ${{ secrets.RC6_PRODUCTION_HOST }}
+          DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
+          DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
+          RC6_EXPECTED_DO_ID: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}
+          RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -B -m scripts.rc6_managed_root_disk_audit --receipt "$RUNNER_TEMP/root-storage.json"
+
+      - name: Preserve diagnostic storage evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: porota-root-storage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/root-storage.json
           retention-days: 30
           if-no-files-found: error

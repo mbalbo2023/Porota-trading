@@ -3,6 +3,7 @@
 Immutable historical manifest and fixture retain old pins. No operation
 prepare, repair, release, mutation or admission is granted by static checks.
 """
+from copy import deepcopy
 from pathlib import Path
 from contextlib import ExitStack
 import hashlib,json,os,stat
@@ -15,11 +16,65 @@ INSPECTOR_TEST_SHA256="e3af94ec2cdfb8784c7bea2f923fa09aa64b2e2ba79a17adfd9a4f987
 MODULE="scripts/rc6_managed_inspect_authority.py"
 REGRESSION="tests/test_rc6_managed_inspect_authority.py"
 WORKFLOW_PREVIOUS_SHA256="eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d"
-WORKFLOW_CURRENT_SHA256="1a002542a18a33ad6b06a3403cd2db961bcd8a68d2c5c1bd5eca872a46b4512f"
+WORKFLOW_INSPECT_ONLY_SHA256="1a002542a18a33ad6b06a3403cd2db961bcd8a68d2c5c1bd5eca872a46b4512f"
+WORKFLOW_CURRENT_SHA256="8ec55a7aae91fc6d81b2fd240a05ddc0410890a77b8f634f998c90fc0e6b7e9c"
+ROOT_AUDIT="scripts/rc6_managed_root_disk_audit.py"
+ROOT_AUDIT_SHA256="dc1afe9beaad4e2ff0034091a728bcd5ea7351ec2b181cd84649684cf8dd4401"
+ROOT_AUDIT_SIZE=46108
+ROOT_AUDIT_TEST="tests/test_rc6_managed_root_disk_audit.py"
+ROOT_AUDIT_TEST_SHA256="e62677215f4abf8e94529054384c5d3dd476129c28c074bc4d429b9696b10527"
 REGRESSION_SHA256="272e8d6f9ca53abfffdd7bbb5223973dd138565cc65e351e7676fd32714ec78b"
 PAIRS={'tests/test_rc6_main_transition_guard.py': ('89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed', 'a74b48800747ffb4559113ba262435a75f7ab9931bffd014bec8063391c38c1f'), 'tests/test_rc6_workflow_authority_guard.py': ('953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71', 'e1d4f07633c8667ef82d4d70eae90705b4c76403a1148bcc15212488a9c680ed'), 'ops/policy/rc6-dual-suite-plan-v1.json': ('5360ac47bfb8a94771e752a117053cee0a8c812ec1589c0160bab976e796cecf', '03d7496b55498b95bd667947f303f1b726a06f8f090e86cd5c46437e4ddf3459')}
 PLAN_ROWS=(({'classification': 'CONTROL_ONLY_SOURCE_BOUND', 'declared_selector_count': 51, 'declared_selector_sha256': '135f1c73a03b576b789b052c094cf49b6bad80284a4aaa77b8b4a4aab0eae4d9', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_main_transition_guard.py', 'source_blob': 'ff22765ec5ddcade4195ae9569e9048fd8ff8eb3', 'source_sha256': '89ad1da25f71fb616e0b7e4628bb7f534dba442fba39ed339c420904a3f511ed', 'whole_historical': False}, {'classification': 'CONTROL_ONLY_SOURCE_BOUND', 'declared_selector_count': 51, 'declared_selector_sha256': 'e27008365600fc2449026d4f3c13bbf4f4a4719af68a3ac11ba68b95adbd10c9', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_main_transition_guard.py', 'source_blob': 'c7147d39b5ab45ea4d9449c22f68b9b429440f34', 'source_sha256': 'a74b48800747ffb4559113ba262435a75f7ab9931bffd014bec8063391c38c1f', 'whole_historical': False}), ({'classification': 'PRODUCT_APPLICATION_DISCOVERY_PRESERVED', 'declared_selector_count': 98, 'declared_selector_sha256': '41f35a7623436156382b09b0ab0f6c16a0f3e9a385299faef0459441ffa68249', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_workflow_authority_guard.py', 'source_blob': '80dc04a3e22d699c8813b2f3d15ddeaa7ed2c97b', 'source_sha256': '953321159541ac48574f033e8a97d36a664bf9a488a3987ae1b5f3fb3d365a71', 'whole_historical': False}, {'classification': 'PRODUCT_APPLICATION_DISCOVERY_PRESERVED', 'declared_selector_count': 98, 'declared_selector_sha256': '41f35a7623436156382b09b0ab0f6c16a0f3e9a385299faef0459441ffa68249', 'historical_exact_nodes': [], 'path': 'tests/test_rc6_workflow_authority_guard.py', 'source_blob': 'fe9cbfbddbcd885f706a8a8efebcd31e592e2590', 'source_sha256': 'e1d4f07633c8667ef82d4d70eae90705b4c76403a1148bcc15212488a9c680ed', 'whole_historical': False}))
 EXPECTED={'name': 'Porota rootless host', 'on': {'workflow_dispatch': {'inputs': {'operation': {'description': 'Read-only rootless physical inspection', 'type': 'choice', 'options': ['inspect'], 'default': 'inspect', 'required': True}}}}, 'permissions': {'contents': 'read'}, 'concurrency': {'group': 'porota-inspect-${{ github.run_id }}', 'cancel-in-progress': False}, 'jobs': {'host': {'environment': 'production', 'if': "${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.operation == 'inspect' }}", 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, 'steps': [{'name': 'Checkout exact inspected source', 'uses': 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683', 'timeout-minutes': 2, 'with': {'ref': '${{ github.sha }}', 'fetch-depth': 1, 'persist-credentials': False}}, {'name': 'Verify source before host credentials', 'shell': 'bash', 'run': 'set -Eeuo pipefail\ntest "$RUNNER_ENVIRONMENT" = github-hosted\ntest "$(git rev-parse HEAD)" = "$GITHUB_SHA"\n'}, {'name': 'Observe rootless host without mutation', 'env': {'DO_HOST': '${{ secrets.RC6_PRODUCTION_HOST }}', 'DO_USER': '${{ secrets.RC6_PRODUCTION_USER }}', 'DO_SSH_KEY': '${{ secrets.RC6_PRODUCTION_SSH_KEY }}', 'DO_KNOWN_HOSTS': '${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}', 'RC6_EXPECTED_DO_ID': '${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}', 'RC6_EXPECTED_DO_REGION': '${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}'}, 'shell': 'bash', 'run': 'set -Eeuo pipefail\npython3 -B -m scripts.rc6_managed_host_inspect --receipt "$RUNNER_TEMP/rootless-host.json"\n'}, {'name': 'Preserve bounded inspection evidence', 'if': 'always()', 'uses': 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', 'with': {'name': 'porota-rootless-host-${{ github.run_id }}-${{ github.run_attempt }}', 'path': '${{ runner.temp }}/rootless-host.json', 'retention-days': 30, 'if-no-files-found': 'error'}}]}}}
+
+def root_storage_successor():
+    # Existing inspected graph is preserved untouched. Add only a separately
+    # dispatched, read-only root diagnostics operation and global deploy mutex.
+    d=deepcopy(EXPECTED)
+    operation=d["on"]["workflow_dispatch"]["inputs"]["operation"]
+    operation["description"]="Read-only rootless or root storage inspection"
+    operation["options"]=["inspect","inspect-root-storage"]
+    d["concurrency"]["group"]="${{ inputs.operation == 'inspect-root-storage' && 'rc6-unified-paper-deploy' || format('porota-inspect-{0}', github.run_id) }}"
+    job=deepcopy(EXPECTED["jobs"]["host"])
+    job["if"]=job["if"].replace("inputs.operation == 'inspect'","inputs.operation == 'inspect-root-storage'")
+    job["steps"][1]["name"]="Verify exact root audit source before host credentials"
+    job["steps"][1]["run"]+='test "$(sha256sum scripts/rc6_managed_root_disk_audit.py | cut -d\' \' -f1)" = "'+ROOT_AUDIT_SHA256+'"\n'
+    job["steps"][2]["name"]="Observe root storage through exact read-only authorization"
+    job["steps"][2]["run"]=job["steps"][2]["run"].replace("scripts.rc6_managed_host_inspect","scripts.rc6_managed_root_disk_audit").replace("rootless-host.json","root-storage.json")
+    job["steps"][3]["name"]="Preserve diagnostic storage evidence"
+    job["steps"][3]["with"]["name"]="porota-root-storage-${{ github.run_id }}-${{ github.run_attempt }}"
+    job["steps"][3]["with"]["path"]="${{ runner.temp }}/root-storage.json"
+    d["jobs"]["root-storage"]=job
+    return d
+
+def project_inspect_workflow_bytes(raw):
+    # Raw successor seal plus exact inverse of only three reviewed header
+    # changes and one trailing job. Prior inspect and older held SHA remain.
+    need(type(raw) is bytes and sha(raw)==WORKFLOW_CURRENT_SHA256,"WORKFLOW_CURRENT")
+    boundary=b"\n  root-storage:\n"
+    need(raw.count(boundary)==1,"ROOT_STORAGE_BOUNDARY")
+    predecessor=raw.split(boundary,1)[0]
+    for current,prior in (
+        (b"Read-only rootless or root storage inspection",b"Read-only rootless physical inspection"),
+        (b"options: [inspect, inspect-root-storage]",b"options: [inspect]"),
+        (b"${{ inputs.operation == 'inspect-root-storage' && 'rc6-unified-paper-deploy' || format('porota-inspect-{0}', github.run_id) }}",b"porota-inspect-${{ github.run_id }}"),
+    ):
+        need(predecessor.count(current)==1,"ROOT_STORAGE_INVERSE")
+        predecessor=predecessor.replace(current,prior,1)
+    need(sha(predecessor)==WORKFLOW_INSPECT_ONLY_SHA256,"WORKFLOW_INSPECT_PREDECESSOR")
+    return predecessor
+
+
+def project_inspect_only(doc):
+    # Check complete successor first, then exact inverse of new operation.
+    need(type(doc) is dict and canonical(doc)==canonical(root_storage_successor()),"ROOT_STORAGE_SEMANTICS")
+    old=deepcopy(doc)
+    del old["jobs"]["root-storage"]
+    old["on"]["workflow_dispatch"]["inputs"]["operation"]=deepcopy(EXPECTED["on"]["workflow_dispatch"]["inputs"]["operation"])
+    old["concurrency"]=deepcopy(EXPECTED["concurrency"])
+    need(canonical(old)==canonical(EXPECTED),"INSPECT_PREDECESSOR")
+    return old
 
 class Hold(ValueError):pass
 
@@ -33,7 +88,7 @@ def verify_document(doc):
     # Exact expected graph, including types, actor/ref, operation choice,
     # pinned action SHAs, four ordered steps, only six step-local aliases,
     # exact inspect command, bounded receipt and independent per-run mutex.
-    need(type(doc) is dict and canonical(doc)==canonical(EXPECTED),"WORKFLOW_SEMANTICS")
+    project_inspect_only(doc)
     return {"scope":"MANAGED_SOURCE_INSPECTION_ONLY","release_authority":False,
             "mutation_authority":False,"artifact_admission":False,"automatic_go":False,
             "runtime":"NO_VERIFICADO"}
@@ -41,7 +96,7 @@ def verify_document(doc):
 def read(root,name):
     # Descriptor-relative, no symlink/alias or FIFO while verifying the
     # exact active source bytes. Caller has no arbitrary paths.
-    allowed={WORKFLOW,FIXTURE,INSPECTOR,INSPECTOR_TEST,MODULE,REGRESSION,*PAIRS}
+    allowed={WORKFLOW,FIXTURE,INSPECTOR,INSPECTOR_TEST,MODULE,REGRESSION,ROOT_AUDIT,ROOT_AUDIT_TEST,*PAIRS}
     need(name in allowed,"PATH")
     root=Path(root).absolute()
     need(not any(p.is_symlink() for p in (root,*root.parents)),"ROOT")
@@ -88,10 +143,12 @@ def observe(root, *, managed, inspector_sha256, module_sha256, yaml_load):
     need(managed is True,"STAGE")
     pins={WORKFLOW:WORKFLOW_CURRENT_SHA256,FIXTURE:WORKFLOW_PREVIOUS_SHA256,
           INSPECTOR:inspector_sha256,INSPECTOR_TEST:INSPECTOR_TEST_SHA256,MODULE:module_sha256,REGRESSION:REGRESSION_SHA256,
+          ROOT_AUDIT:ROOT_AUDIT_SHA256,ROOT_AUDIT_TEST:ROOT_AUDIT_TEST_SHA256,
           **{name:pair[1] for name,pair in PAIRS.items()}}
     for name,pin in pins.items():
         need(type(pin) is str and len(pin)==64 and all(c in "0123456789abcdef" for c in pin)
              and sha(read(root,name))==pin,"PIN")
+    project_inspect_workflow_bytes(read(root,WORKFLOW))
     verify_document(yaml_load(root/WORKFLOW))
     project_plan(read(root,"ops/policy/rc6-dual-suite-plan-v1.json"))
     return dict(PAIRS)

@@ -246,6 +246,7 @@ def verify_sources(root, manifest, *, yaml_load_bytes, expected_a14_module_sha25
             test_raw = raw
     if a14_present:
         plan_raw=a14.project_v3_plan(plan_raw)
+        test_raw=a14.project_v3_scope_test(test_raw)
     project_previous_dual_plan(plan_raw,test_raw)
     # Parse exact pinned bytes, never reopen a potentially changed path.
     try:

@@ -40,6 +40,12 @@ class ExactExistingCI(unittest.TestCase):
         self.assertIn("launch offline",capture["run"])
         self.assertIn("scripts.rc6_a14_provisioner_supplement",capture["run"])
         self.assertIn("sudo unshare --net --fork",capture["run"])
+        private_reads=[line for line in capture["run"].splitlines()
+                       if 'sha256sum "$repo/scripts/' in line]
+        self.assertEqual(len(private_reads),2)
+        self.assertTrue(all('launch offline /usr/bin/sha256sum ' in line for line in private_reads))
+        self.assertIn('test "$actual_uid" = 1000',capture["run"])
+        self.assertIn('test "$actual_gid" = 1000',capture["run"])
         self.assertNotIn('repo="$scratch/legacy"\n',capture["run"])
         self.assertEqual(upload["with"]["name"],"rc6-a14-provisioner-supplement-${{ github.run_id }}-${{ github.run_attempt }}")
         self.assertEqual(upload["with"]["path"],"${{ runner.temp }}/rc6-a14-provisioner-supplement.json")
@@ -48,8 +54,16 @@ class ExactExistingCI(unittest.TestCase):
             if "run" in step:
                 self.assertEqual(subprocess.run(["bash","-n","-c",step["run"]],capture_output=True).returncode,0)
         self._assert_actual_source_plan_and_both_historical_inverses()
+        from scripts import rc6_a14_prior_archive as prior
+        self.assertEqual(t.LEGACY_DIAGNOSTIC_SOURCE,prior.SOURCE)
         for name in actual["jobs"]:
-            if name not in ("control-source","product-source",t.SUPPLEMENT_JOB):
+            if name in t.LEGACY_DIAGNOSTIC_JOBS:
+                job=deepcopy(actual["jobs"][name])
+                self.assertIn(t.LEGACY_APPLICABILITY_SUFFIX,job["if"])
+                job["if"]=job["if"].replace(t.LEGACY_APPLICABILITY_SUFFIX,"",1)
+                self.assertEqual(job,previous["jobs"][name])
+                self.assertNotIn(name,actual["jobs"]["application"]["needs"])
+            elif name not in ("control-source","product-source",t.SUPPLEMENT_JOB):
                 self.assertEqual(actual["jobs"][name],previous["jobs"][name])
         for name in ("control-source","product-source"):
             self.assertEqual(actual["jobs"][name]["permissions"],{"contents":"read","actions":"read"})
@@ -69,8 +83,12 @@ class ExactExistingCI(unittest.TestCase):
         self.assertEqual(dual.strict_json(raw),dual._source_bound_plan(ROOT))
         previous_v3=a14.project_v3_plan(raw)
         previous_route=a14.project_route_plan(raw)
-        self.assertEqual(custody.project_previous_dual_plan(previous_v3,(ROOT/custody.CURRENT_SCOPE_TEST).read_bytes()),
+        scope_raw=(ROOT/custody.CURRENT_SCOPE_TEST).read_bytes()
+        previous_scope=a14.project_v3_scope_test(scope_raw)
+        self.assertEqual(hashlib.sha256(previous_scope).hexdigest(),a14.SCOPE_TEST_PREVIOUS_SHA)
+        self.assertEqual(custody.project_previous_dual_plan(previous_v3,previous_scope),
                          inspection.project_plan(previous_route))
+        with self.assertRaises(a14.Hold):a14.project_v3_scope_test(scope_raw+b" ")
         for prev,current in a14.FIX_FORWARD_PLAN_ROWS:
             self.assertEqual(prev["declared_selector_count"],current["declared_selector_count"])
             self.assertEqual(prev["classification"],current["classification"])
@@ -86,7 +104,8 @@ class ExactExistingCI(unittest.TestCase):
             with self.assertRaises(t.Hold):t.project_raw(bad)
         for defect in ("permissions","aggregate","condition","token","archive","workflow",
                        "supplement_gate","supplement_authority","supplement_host","supplement_missing",
-                       "supplement_archive","supplement_skip"):
+                       "supplement_archive","supplement_skip","supplement_wrong_uid",
+                       "legacy_widen","legacy_sha","legacy_authorize"):
             changed=deepcopy(actual);job=changed["jobs"]["product-source"]
             step=next(s for s in job["steps"] if "Acquire exact authenticated" in s["name"])
             if defect=="permissions":job["permissions"]["actions"]="write"
@@ -103,6 +122,14 @@ class ExactExistingCI(unittest.TestCase):
                 if defect=="supplement_missing": del changed["jobs"][t.SUPPLEMENT_JOB]
                 if defect=="supplement_archive": observer["steps"][-1]["with"]["overwrite"]=True
                 if defect=="supplement_skip": observer["steps"][-2]["continue-on-error"]=True
+                if defect=="supplement_wrong_uid":
+                    observer["steps"][-2]["run"]=observer["steps"][-2]["run"].replace(
+                        "launch offline /usr/bin/sha256sum", "sha256sum", 1)
+            if defect.startswith("legacy_"):
+                historical=changed["jobs"][t.LEGACY_DIAGNOSTIC_JOBS[0]]
+                if defect=="legacy_widen": historical["if"]=historical["if"].replace(t.LEGACY_APPLICABILITY_SUFFIX,"")
+                if defect=="legacy_sha": historical["if"]=historical["if"].replace(t.LEGACY_DIAGNOSTIC_SOURCE,"a"*40)
+                if defect=="legacy_authorize": changed["jobs"]["application"]["needs"].append(t.LEGACY_DIAGNOSTIC_JOBS[0])
             with self.subTest(defect=defect),self.assertRaises(t.Hold):t.project_semantic(changed)
 
     def test_only_a14_exact_current_suite_gets_bounded_longer_timeout(self):

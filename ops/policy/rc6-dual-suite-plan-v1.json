@@ -1010,11 +1010,11 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 60,
-      "declared_selector_sha256": "811dae7bec7c5c13c552c3ae4ed78186aa0dd5e3ab7e631aecc91c060b5b47ac",
+      "declared_selector_sha256": "802f630129b4a27b74ab473db8b33762a055d38f3cd5fdf052357eb7126d5fae",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_ci_scope.py",
-      "source_blob": "2a4791ff29e03485fc84013161199346fd0bc99f",
-      "source_sha256": "14e1e26724117e6fc7281c77573d103cfc71f4429f7ce63b6f0157c3163d0453",
+      "source_blob": "9531dfece6e1c444763978e287d6818ad56a0900",
+      "source_sha256": "ca6963f06ea51ba8e0f099b1a00de74a4628735e9c5194f8402884763f2bf254",
       "whole_historical": false
     },
     {

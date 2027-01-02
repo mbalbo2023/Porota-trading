@@ -679,7 +679,7 @@ jobs:
 
   ancestor-boundary-v3-product-route-diagnostic:
     name: Observe V3 legacy product routes only (HOLD)
-    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 }}
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 && github.event.pull_request.head.sha == 'c5d37e95ca89a77c6171a21d4e50ea40492c9647' }}
     runs-on: ubuntu-24.04
     needs: infrastructure
     timeout-minutes: 80
@@ -906,7 +906,7 @@ jobs:
       contents: read
   ancestor-boundary-v3-control-route-diagnostic:
     name: Observe V3 legacy control routes only (HOLD)
-    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 }}
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.event_name == 'pull_request' && github.event.pull_request.number == 1499 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.id == 1338680554 && github.event.pull_request.head.ref == 'rc6/323-integracion-unica-fix-forward-20261231' && github.event.pull_request.base.ref == 'main' && github.run_attempt == 1 && github.event.pull_request.head.sha == 'c5d37e95ca89a77c6171a21d4e50ea40492c9647' }}
     runs-on: ubuntu-latest
     needs: infrastructure
     timeout-minutes: 35
@@ -1495,8 +1495,8 @@ jobs:
         launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so
         # Unlike the old diagnostic, the historic checkout must stay byte-clean.
         test -z "$(launch offline /usr/bin/git -C "$scratch/legacy" status --porcelain --untracked-files=all)"
-        test "$(sha256sum "$repo/scripts/rc6_a14_provisioner_supplement.py" | cut -d' ' -f1)" = "067e50c0738607bbd96b4a2ef9c03a5b40af1b460a22947bcb37d5ad0dd983c7"
-        test "$(sha256sum "$repo/scripts/rc6_a14_phase_capture_plugin.py" | cut -d' ' -f1)" = "2ac11af9c30b1fc269d9fe874193647e64fff02bdad1f2bfa178fc1680ffbbf2"
+        test "$(launch offline /usr/bin/sha256sum "$repo/scripts/rc6_a14_provisioner_supplement.py" | cut -d' ' -f1)" = "067e50c0738607bbd96b4a2ef9c03a5b40af1b460a22947bcb37d5ad0dd983c7"
+        test "$(launch offline /usr/bin/sha256sum "$repo/scripts/rc6_a14_phase_capture_plugin.py" | cut -d' ' -f1)" = "2ac11af9c30b1fc269d9fe874193647e64fff02bdad1f2bfa178fc1680ffbbf2"
         diagnostic="$RUNNER_TEMP/rc6-a14-provisioner-supplement.json"
         test ! -e "$diagnostic"; test ! -L "$diagnostic"
         launch offline "$vpy" -B -m scripts.rc6_a14_provisioner_supplement --source "$sha" --tree "$tree" --workflow-sha "$GITHUB_WORKFLOW_SHA" --event "$GITHUB_EVENT_NAME" --job "$GITHUB_JOB" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" > "$diagnostic"

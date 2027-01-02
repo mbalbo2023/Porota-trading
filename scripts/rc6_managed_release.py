@@ -66,7 +66,8 @@ CI_OBSERVATIONS = frozenset(('Observe control dependency bytes only (HOLD)',
 # reviewed job predicates. They must never run on the protected-main push
 # whose completed CI result authorizes managed release admission.
 CI_PUSH_SKIPPED_OBSERVATIONS = frozenset(('Observe V3 legacy product routes only (HOLD)',
-    'Observe V3 legacy control routes only (HOLD)', 'Authenticate prior exact V3 route diagnostics (HOLD)'))
+    'Observe V3 legacy control routes only (HOLD)', 'Authenticate prior exact V3 route diagnostics (HOLD)',
+    'Observe supplemental provisioner history only (HOLD)'))
 PREDEPLOY_REQUIRED = {
     ADMIT: ('Verify exact protected-main CI quorum',),
     ARTIFACT_GATE: ('Build candidate exactly once', 'Test code and actual PAPER HTTP behavior on the same image',
